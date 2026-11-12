@@ -1,0 +1,1008 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
+from 83a944ce + docs/qemu-patches (0001-0009, in order).
+Origin: Velxio
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 525d21ffe85c9e745e1115ac1acae5671cd589e0 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Thu, 12 Nov 2026 13:58:24 +0000
+Subject: [PATCH 9/9] hw/riscv: esp32c6-picsimlab machine for PICSimLab / Velxio
+
+esp32c6-picsimlab: the esp32c6 machine with the host hooks esp32c3-picsimlab
+has, for PICSimLab / Velxio's worker:
+ - GPIO (0002's model, 31 pads) at 0x60091000 on interrupt source 30, IO_MUX at
+   0x60090000 with pad pulls, the GPIO-matrix sync line, pin out/dir/in through
+   the host's pinmap;
+ - UART0/1 on host uart ids 0/1, the USB-Serial-JTAG CDC port (0008) on id 0x10:
+   TX -> picsimlab_uart_tx_event(0x10, byte), qemu_picsimlab_uart_receive(0x10)
+   -> its RX FIFO; source 48 wired;
+ - APB_SARADC (the C3 model, same one-shot registers) at 0x6000E000 on source
+   60, fed by qemu_picsimlab_set_apin; without it an IDF 5.5.1 app (MicroPython)
+   spun forever on APB_SARADC_INT_RAW in its first one-shot read;
+ - without an eFuse file, DIS_USB_SERIAL_JTAG_ROM_PRINT is set, so the ROM and
+   the 2nd-stage bootloader print on UART0 only and the host, which shows UART0
+   and the USB port together, does not get them twice;
+ - capability marker `velxio_cap_c6` (revision 1).
+
+The qemu_picsimlab_* exports and picsimlab_* callback pointers stay defined
+once, in hw/riscv/esp32c3_picsimlab.c: a machine registers its handlers with
+esp_picsimlab_set_machine_ops() (include/hw/riscv/esp_picsimlab.h) and the
+exports forward to them while it runs. The C3 path is unchanged.
+---
+ hw/riscv/esp32c3_picsimlab.c     |  41 +-
+ hw/riscv/esp32c6_picsimlab.c     | 792 +++++++++++++++++++++++++++++++
+ hw/riscv/meson.build             |   1 +
+ include/hw/riscv/esp_picsimlab.h |  46 ++
+ 4 files changed, 879 insertions(+), 1 deletion(-)
+ create mode 100644 hw/riscv/esp32c6_picsimlab.c
+ create mode 100644 include/hw/riscv/esp_picsimlab.h
+
+diff --git a/hw/riscv/esp32c3_picsimlab.c b/hw/riscv/esp32c3_picsimlab.c
+index 348c5c8..2d162fe 100644
+--- a/hw/riscv/esp32c3_picsimlab.c
++++ b/hw/riscv/esp32c3_picsimlab.c
+@@ -57,6 +57,7 @@
+ #include "hw/irq.h"
+ #include "hw/misc/unimp.h"
+ #include "hw/i2c/esp32_i2c.h"
++#include "hw/riscv/esp_picsimlab.h"
+ 
+ #include "hw/misc/esp32c3_wifi.h"
+ #include "hw/misc/esp32_phya.h"
+@@ -210,7 +211,18 @@ void qemu_picsimlab_uart_receive(const int id, const uint8_t *buf, int size);
+ #define QEMU_INTERNAL_UART0_BAUD 7
+ #define QEMU_INTERNAL_UART1_BAUD 8
+ 
++/* Another machine (esp32c6-picsimlab) that has taken over the host API */
++static const EspPicsimlabMachineOps *machine_ops;
++
++void esp_picsimlab_set_machine_ops(const EspPicsimlabMachineOps *ops)
++{
++    machine_ops = ops;
++}
++
+ uint32_t *qemu_picsimlab_get_internals(int cfg) {
++  if (machine_ops) {
++    return machine_ops->get_internals(cfg);
++  }
+   switch (cfg) {
+   case QEMU_INTERNAL_STRAP:
+     return &global_s->gpio.parent.strap_mode;
+@@ -260,7 +272,11 @@ void qemu_picsimlab_uart_receive(const int id, const uint8_t *buf, int size){
+    if (!locked) {
+        bql_lock();
+    }
+-   uart_receive((void *) &global_s->uart[id], buf, size);
++   if (machine_ops) {
++       machine_ops->uart_receive(id, buf, size);
++   } else {
++       uart_receive((void *) &global_s->uart[id], buf, size);
++   }
+    if (!locked) {
+        bql_unlock();
+    }
+@@ -268,6 +284,9 @@ void qemu_picsimlab_uart_receive(const int id, const uint8_t *buf, int size){
+ 
+ uint32_t qemu_picsimlab_get_TIOCM(void)
+ {  
++   if (machine_ops) {
++      return machine_ops->get_tiocm();
++   }
+    ESP32UARTState *s = ESP32_UART(&(global_s->uart[0].parent));
+ 
+    uint32_t state = 0;
+@@ -333,8 +352,17 @@ void qemu_picsimlab_register_callbacks(void * arg)
+       picsimlab_gpio_matrix_cb = callbacks->picsimlab_gpio_matrix_cb;
+ }
+ 
++const short int *esp_picsimlab_pinmap(void)
++{
++    return pinmap;
++}
++
+ void qemu_picsimlab_set_pin(int pin,int value)
+ {
++   if (machine_ops) {
++      machine_ops->set_pin(pin, value);
++      return;
++   }
+    //qemu_mutex_lock_iothread ();
+    if (value){
+       qemu_irq_raise (pin_irq[pin]);
+@@ -347,6 +375,10 @@ void qemu_picsimlab_set_pin(int pin,int value)
+ 
+ void qemu_picsimlab_set_apin(int chn,int value)
+ {
++   if (machine_ops) {
++      machine_ops->set_apin(chn, value);
++      return;
++   }
+    Esp32c3SarAdcState *s = ESP32C3_SARADC(&(global_s->saradc));
+    s->ADC_values[chn] = value;
+ }
+@@ -356,12 +388,19 @@ void qemu_picsimlab_set_apin(int chn,int value)
+ void qemu_picsimlab_set_apin_waveform(int chn, const uint16_t *samples,
+                                       int n, uint64_t period_ns)
+ {
++   if (machine_ops) {
++      machine_ops->set_apin_waveform(chn, samples, n, period_ns);
++      return;
++   }
+    Esp32c3SarAdcState *s = ESP32C3_SARADC(&(global_s->saradc));
+    esp32c3_saradc_set_waveform(s, chn, samples, n, period_ns);
+ }
+ 
+ int qemu_picsimlab_flash_dump( int64_t offset, void *buf, int bytes)
+ {
++    if (machine_ops) {
++       return machine_ops->flash_dump(offset, buf, bytes);
++    }
+     if (global_s->cache.flash_blk){
+        return blk_pread(global_s->cache.flash_blk,offset,bytes,buf,0);
+     }
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+new file mode 100644
+index 0000000..7c1d4fe
+--- /dev/null
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -0,0 +1,792 @@
++/*
++ * ESP32-C6 machine for PICSimLab / Velxio (esp32c6-picsimlab)
++ *
++ * Espressif's esp32c6 machine (hw/riscv/esp32c6.c) plus the host hooks that
++ * esp32c3-picsimlab has: a GPIO block with pin out/dir/in lines, interrupts
++ * and pad pulls (Velxio's ESP32-C3 GPIO model with 31 pads), IO_MUX, the
++ * GPIO-matrix sync line, UART0/1 and the USB-Serial-JTAG CDC port on the
++ * host's UART callback (ids 0, 1 and 0x10), and the qemu_picsimlab_* API
++ * through esp_picsimlab_set_machine_ops() (the exported symbols stay in
++ * hw/riscv/esp32c3_picsimlab.c, defined once).
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ * Copyright (c) 2026 Velxio local patch
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/main-loop.h"
++#include "qemu/error-report.h"
++#include "hw/qdev-properties.h"
++#include "qemu/units.h"
++#include "qemu/datadir.h"
++#include "qapi/error.h"
++#include "hw/hw.h"
++#include "hw/irq.h"
++#include "hw/boards.h"
++#include "hw/loader.h"
++#include "hw/riscv/riscv_hart.h"
++#include "target/riscv/esp_cpu.h"
++#include "hw/riscv/boot.h"
++#include "sysemu/sysemu.h"
++#include "sysemu/runstate.h"
++#include "sysemu/reset.h"
++#include "sysemu/block-backend.h"
++#include "net/net.h"
++#include "elf.h"
++#include "exec/address-spaces.h"
++#include "chardev/char-fe.h"
++#include "chardev/char-serial.h"
++#include "hw/misc/esp32c6_reg.h"
++#include "hw/misc/esp32c6_cache.h"
++#include "hw/misc/esp32c6_pcr.h"
++#include "hw/misc/esp32c6_lp.h"
++#include "hw/misc/esp32c6_spi_mem.h"
++#include "hw/misc/esp32c6_i2c_ana_mst.h"
++#include "hw/misc/esp32c6_jtag.h"
++#include "hw/misc/esp32c6_modem.h"
++#include "hw/misc/esp32c3_iomux.h"
++#include "hw/misc/esp32c3_saradc.h"
++#include "hw/misc/unimp.h"
++#include "hw/char/esp32c6_uart.h"
++#include "hw/gpio/esp32c6_gpio.h"
++#include "hw/nvram/esp32c6_efuse.h"
++#include "hw/riscv/esp32c6_clk.h"
++#include "hw/riscv/esp32c6_intmatrix.h"
++#include "hw/misc/esp32c6_intpri.h"
++#include "hw/misc/esp32c6_sha.h"
++#include "hw/misc/esp32c6_aes.h"
++#include "hw/misc/esp32c6_rsa.h"
++#include "hw/misc/esp_ecc.h"
++#include "hw/timer/esp32c6_timg.h"
++#include "hw/timer/esp32c6_systimer.h"
++#include "hw/ssi/esp32c6_spi.h"
++#include "hw/dma/esp32c6_gdma.h"
++#include "hw/riscv/esp_picsimlab.h"
++
++#define ESP32C6_RESET_ADDRESS       0x40000000
++#define ESP32C6_RESET_GPIO_NAME     "esp32c6.machine.reset_gpio"
++#define MB (1024*1024)
++
++#define ESP32C6_IRAM_SIZE           (512 * 1024)
++#define ESP32C6_RTC_SIZE            (16 * 1024)
++#define ESP32C6_IROM_SIZE           (320 * 1024)
++
++#define DR_REG_IO_MUX_BASE          0x60090000
++#define DR_REG_APB_SARADC_BASE      0x6000E000
++#define C6_ETS_APB_ADC_INTR_SOURCE  60
++#define ESP32C6_GPIO_COUNT          31
++
++/* Capability marker for the host: this library has the esp32c6-picsimlab
++ * machine (GPIO with interrupts and pad pulls, INTR_STATUS, the USB-Serial-
++ * JTAG CDC port on uart id 0x10). The value is the marker's revision. */
++__attribute__((used, visibility("default")))
++const int velxio_cap_c6 = 1;
++
++struct Esp32C6PicsimlabState {
++    MachineState parent;
++
++    EspRISCVCPU soc;
++    BusState periph_bus;
++
++    DeviceState *eth;
++    ESP32C6IntMatrixState intmatrix;
++    ESP32C6IntpriState intpri;
++    ESP32C6UARTState uart[ESP32C6_UART_COUNT];
++    ESP32C6GPIOState gpio;
++    Esp32C3IomuxState iomux;
++    Esp32c3SarAdcState saradc;
++    ESP32C6CacheState cache;
++    ESP32C6EfuseState efuse;
++    ESP32C6ClockState clock;
++    ESP32C6TimgState timg[2];
++    ESP32C6SysTimerState systimer;
++    ESP32C6SpiState spi1;
++    ESP32C6GdmaState gdma;
++    ESP32C6ShaState sha;
++    ESP32C6AesState aes;
++    ESP32C6RsaState rsa;
++    ESPEccState ecc;
++    ESP32C6UsbJtagState jtag;
++    ESP32C6PcrState pcr;
++    ESP32C6LpState lp;
++    ESP32C6SpiMemState spi_mem;
++    ESP32C6I2cAnaMstState i2c_ana_mst;
++    ESP32C6ModemState modem;
++};
++
++#define TYPE_ESP32C6_PICSIMLAB_MACHINE MACHINE_TYPE_NAME("esp32c6-picsimlab")
++OBJECT_DECLARE_SIMPLE_TYPE(Esp32C6PicsimlabState, ESP32C6_PICSIMLAB_MACHINE)
++
++enum MemoryRegions {
++    ESP32C6_MEMREGION_IROM,
++    ESP32C6_MEMREGION_DRAM,
++    ESP32C6_MEMREGION_IRAM,
++    ESP32C6_MEMREGION_RTCFAST,
++};
++
++static const struct MemmapEntry {
++    hwaddr base;
++    hwaddr size;
++} esp32c6_memmap[] = {
++    [ESP32C6_MEMREGION_IROM]    = { 0x40000000,  ESP32C6_IROM_SIZE },
++    [ESP32C6_MEMREGION_DRAM]    = { 0x40800000,  ESP32C6_IRAM_SIZE },
++    [ESP32C6_MEMREGION_IRAM]    = { 0x40800000,  ESP32C6_IRAM_SIZE },
++    [ESP32C6_MEMREGION_RTCFAST] = { 0x50000000,  ESP32C6_RTC_SIZE },
++};
++
++/* ------------------------------------------------------------------ */
++/*  Host API (qemu_picsimlab_* forwards here while this machine runs)  */
++/* ------------------------------------------------------------------ */
++
++static Esp32C6PicsimlabState *c6_s;
++static qemu_irq c6_pin_irq[ESP32C6_GPIO_COUNT + 1];
++
++#define QEMU_INTERNAL_STRAP 0
++#define QEMU_INTERNAL_GPIO_IN_SEL 1
++#define QEMU_INTERNAL_GPIO_OUT_SEL 2
++#define QEMU_INTERNAL_IOMUX_GPIOS 3
++#define QEMU_INTERNAL_LEDC_CHANNEL_CONF 4
++#define QEMU_INTERNAL_LEDC_TIMER_FREQ 5
++#define QEMU_INTERNAL_LEDC_CHANNEL_DUTY 6
++#define QEMU_INTERNAL_UART0_BAUD 7
++#define QEMU_INTERNAL_UART1_BAUD 8
++
++/* No LEDC model on the C6 yet: the host reads zeros (no channel configured) */
++static uint32_t c6_no_ledc[64];
++
++static uint32_t *c6_get_internals(int cfg)
++{
++    switch (cfg) {
++    case QEMU_INTERNAL_STRAP:
++        return &c6_s->gpio.parent.parent.strap_mode;
++    case QEMU_INTERNAL_GPIO_IN_SEL:
++        return c6_s->gpio.parent.parent.gpio_in_sel;
++    case QEMU_INTERNAL_GPIO_OUT_SEL:
++        return c6_s->gpio.parent.parent.gpio_out_sel;
++    case QEMU_INTERNAL_IOMUX_GPIOS:
++        return c6_s->iomux.parent.muxgpios;
++    case QEMU_INTERNAL_LEDC_CHANNEL_CONF:
++    case QEMU_INTERNAL_LEDC_TIMER_FREQ:
++    case QEMU_INTERNAL_LEDC_CHANNEL_DUTY:
++        return c6_no_ledc;
++    case QEMU_INTERNAL_UART0_BAUD:
++        return &c6_s->uart[0].parent.parent.baud_rate;
++    case QEMU_INTERNAL_UART1_BAUD:
++        return &c6_s->uart[1].parent.parent.baud_rate;
++    default:
++        printf("Invalid internal request\n");
++        return NULL;
++    }
++}
++
++void uart_receive(void *opaque, const uint8_t *buf, int size);
++
++/* Called with the BQL held (qemu_picsimlab_uart_receive takes it) */
++static void c6_uart_receive(int id, const uint8_t *buf, int size)
++{
++    if (id == PICSIMLAB_UART_ID_USB_SERIAL_JTAG) {
++        esp32c6_jtag_receive(&c6_s->jtag, buf, size);
++    } else if (id >= 0 && id < ESP32C6_UART_COUNT) {
++        uart_receive((void *) &c6_s->uart[id], buf, size);
++    }
++}
++
++static uint32_t c6_get_tiocm(void)
++{
++    uint32_t state = 0;
++    ESP32UARTState *u = ESP32_UART(&c6_s->uart[0]);
++    qemu_chr_fe_ioctl(&u->chr, CHR_IOCTL_SERIAL_GET_TIOCM, &state);
++    return state;
++}
++
++static void c6_set_pin(int pin, int value)
++{
++    if (pin < 0 || pin > ESP32C6_GPIO_COUNT || !c6_pin_irq[pin]) {
++        return;
++    }
++    qemu_set_irq(c6_pin_irq[pin], value ? 1 : 0);
++}
++
++static void c6_set_apin(int chn, int value)
++{
++    if (chn >= 0 && chn < ARRAY_SIZE(c6_s->saradc.ADC_values)) {
++        c6_s->saradc.ADC_values[chn] = value;
++    }
++}
++
++static void c6_set_apin_waveform(int chn, const uint16_t *samples, int n, uint64_t period_ns)
++{
++    esp32c3_saradc_set_waveform(&c6_s->saradc, chn, samples, n, period_ns);
++}
++
++static int c6_flash_dump(int64_t offset, void *buf, int bytes)
++{
++    if (c6_s->cache.flash_blk) {
++        return blk_pread(c6_s->cache.flash_blk, offset, bytes, buf, 0);
++    }
++    return 0;
++}
++
++static const EspPicsimlabMachineOps c6_ops = {
++    .set_pin = c6_set_pin,
++    .set_apin = c6_set_apin,
++    .set_apin_waveform = c6_set_apin_waveform,
++    .get_internals = c6_get_internals,
++    .get_tiocm = c6_get_tiocm,
++    .flash_dump = c6_flash_dump,
++    .uart_receive = c6_uart_receive,
++};
++
++static void c6_pout_irq_handler(void *opaque, int n, int level)
++{
++    picsimlab_write_pin(n, level);
++}
++
++static void c6_pdir_irq_handler(void *opaque, int n, int dir)
++{
++    picsimlab_dir_pin(n, dir);
++}
++
++static void c6_psync_irq_handler(void *opaque, int n, int dir)
++{
++    picsimlab_dir_pin(-1, dir);
++}
++
++static void c6_usj_tx(void *opaque, uint8_t byte)
++{
++    picsimlab_uart_tx_event(PICSIMLAB_UART_ID_USB_SERIAL_JTAG, byte);
++}
++
++static void c6_iomux_pad_written(void *opaque, int n, uint32_t value)
++{
++    esp32c3_gpio_pad_config(opaque, n, value);
++}
++
++/* ------------------------------------------------------------------ */
++/*  Machine                                                            */
++/* ------------------------------------------------------------------ */
++
++static void esp32c6_reset_request(void *opaque, int n, int level)
++{
++    if (level) {
++        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++    }
++}
++
++static void esp32c6_init_spi_flash(Esp32C6PicsimlabState *ms, BlockBackend *blk)
++{
++    DeviceState *spi_master = DEVICE(&ms->spi1);
++    BusState *spi_bus = qdev_get_child_bus(spi_master, "spi");
++    const char *flash_model = NULL;
++    int64_t image_size = blk_getlength(blk);
++
++    switch (image_size) {
++        case 2 * MB:
++            flash_model = "w25x16";
++            break;
++        case 4 * MB:
++            flash_model = "gd25q32";
++            break;
++        case 8 * MB:
++            flash_model = "gd25q64";
++            break;
++        case 16 * MB:
++            flash_model = "is25lp128";
++            break;
++        default:
++            error_report("Drive size error: only 2, 4, 8, and 16MB images are supported");
++            return;
++    }
++
++    DeviceState *flash_dev = qdev_new(flash_model);
++    qdev_prop_set_drive(flash_dev, "drive", blk);
++    qdev_prop_set_uint8(flash_dev, "cs", 1);
++    qdev_realize(flash_dev, spi_bus, &error_fatal);
++    qdev_connect_gpio_out_named(spi_master, SSI_GPIO_CS, 0,
++                                qdev_get_gpio_in_named(flash_dev, SSI_GPIO_CS, 0));
++}
++
++static void esp32c6_init_openeth(Esp32C6PicsimlabState *ms)
++{
++    MemoryRegion *sys_mem = get_system_memory();
++
++    DeviceState *open_eth_dev = qemu_create_nic_device("open_eth", true, NULL);
++    if (!open_eth_dev) {
++        return;
++    }
++
++    ms->eth = open_eth_dev;
++
++    SysBusDevice *sbd = SYS_BUS_DEVICE(open_eth_dev);
++    sysbus_realize(sbd, &error_fatal);
++
++    MemoryRegion *mr = sysbus_mmio_get_region(sbd, 0);
++    memory_region_add_subregion_overlap(sys_mem, DR_REG_EMAC_BASE, mr, 0);
++    mr = sysbus_mmio_get_region(sbd, 1);
++    memory_region_add_subregion_overlap(sys_mem, DR_REG_EMAC_BASE + 0x400, mr, 0);
++
++    sysbus_connect_irq(sbd, 0,
++                       qdev_get_gpio_in(DEVICE(&ms->intmatrix), 0 /* WIFI_MAC / ETH_MAC */));
++}
++
++static void esp32c6_load_firmware(MachineState *machine)
++{
++    Esp32C6PicsimlabState *ms = ESP32C6_PICSIMLAB_MACHINE(machine);
++    const char *bios_filename = NULL;
++
++    if (machine->firmware) {
++        bios_filename = machine->firmware;
++    }
++
++    if (machine->kernel_filename) {
++        if (bios_filename) {
++            qemu_log("Warning: both -bios and -kernel specified. Loading -kernel file.\n");
++        }
++        bios_filename = machine->kernel_filename;
++    }
++
++    if (bios_filename) {
++        RISCVHartArrayState hart = {
++            .harts = &ms->soc.parent_obj,
++            .num_harts = 1,
++        };
++
++        uint64_t elf_entry = ESP32C6_RESET_ADDRESS;
++        int load_result = load_elf_ram_sym(bios_filename, NULL, NULL, NULL,
++                        &elf_entry, NULL, NULL, NULL, 0,
++                        EM_RISCV, 1, 0, NULL, false, NULL);
++
++        if (load_result > 0) {
++            qemu_log("Loading kernel at address 0x%08" PRIx64 "\n", elf_entry);
++            riscv_load_kernel(machine, &hart, elf_entry, false, NULL);
++            if (elf_entry != ESP32C6_RESET_ADDRESS) {
++                qdev_prop_set_uint64(DEVICE(&ms->soc), "resetvec", elf_entry);
++            }
++        } else {
++            int size = load_image_targphys_as(bios_filename, ESP32C6_RESET_ADDRESS,
++                                             ESP32C6_IROM_SIZE, &address_space_memory);
++            if (size < 0) {
++                error_report("Error: could not load ROM/bios binary '%s' (max %u bytes)",
++                             bios_filename, (unsigned)ESP32C6_IROM_SIZE);
++                exit(1);
++            }
++        }
++    } else {
++        char *rom_binary = qemu_find_file(QEMU_FILE_TYPE_BIOS, "esp32c6-rom.bin");
++        if (rom_binary == NULL) {
++            error_report("Error: -bios argument not set, and esp32c6-rom.bin not found");
++            exit(1);
++        }
++
++        int size = load_image_targphys_as(rom_binary, ESP32C6_RESET_ADDRESS,
++                                         ESP32C6_IROM_SIZE, CPU(&ms->soc)->as);
++        if (size < 0) {
++            error_report("Error: could not load ROM binary '%s'", rom_binary);
++            exit(1);
++        }
++
++        g_free(rom_binary);
++    }
++}
++
++static void esp32c6_picsimlab_machine_init(MachineState *machine)
++{
++    BlockBackend *blk = NULL;
++    DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
++    if (dinfo) {
++        qemu_log("Adding SPI flash device\n");
++        blk = blk_by_legacy_dinfo(dinfo);
++    } else {
++        qemu_log("Not initializing SPI Flash\n");
++    }
++
++    Esp32C6PicsimlabState *ms = ESP32C6_PICSIMLAB_MACHINE(machine);
++    c6_s = ms;
++    esp_picsimlab_set_machine_ops(&c6_ops);
++
++    object_initialize_child(OBJECT(ms), "soc", &ms->soc, TYPE_ESP_RISCV_CPU);
++    qdev_prop_set_uint64(DEVICE(&ms->soc), "resetvec", ESP32C6_RESET_ADDRESS);
++    /* The ESP32-C6 implements the Espressif PMA CSR extension */
++    qdev_prop_set_bit(DEVICE(&ms->soc), "has-pma", true);
++    /* mie (0x304) is a per-line external-interrupt enable bitmap (MXIE) */
++    qdev_prop_set_bit(DEVICE(&ms->soc), "mie-as-bitmap", true);
++    /* MPRV and the S-mode mstatus bits are hardwired to 0 */
++    RISCV_CPU(&ms->soc)->env.mstatus_warl_mask = ESP32C6_MSTATUS_WARL_MASK;
++
++    const struct MemmapEntry *memmap = esp32c6_memmap;
++    MemoryRegion *sys_mem = get_system_memory();
++
++    MemoryRegion *irom = g_new(MemoryRegion, 1);
++    memory_region_init_rom(irom, NULL, "esp32c6.irom",
++                          memmap[ESP32C6_MEMREGION_IROM].size, &error_fatal);
++    memory_region_add_subregion(sys_mem, memmap[ESP32C6_MEMREGION_IROM].base, irom);
++
++    MemoryRegion *iram = g_new(MemoryRegion, 1);
++    memory_region_init_ram(iram, NULL, "esp32c6.iram",
++                          memmap[ESP32C6_MEMREGION_IRAM].size, &error_fatal);
++    memory_region_add_subregion(sys_mem, memmap[ESP32C6_MEMREGION_IRAM].base, iram);
++
++    MemoryRegion *dram = g_new(MemoryRegion, 1);
++    memory_region_init_alias(dram, NULL, "esp32c6.dram", iram, 0,
++                             memmap[ESP32C6_MEMREGION_DRAM].size);
++    memory_region_add_subregion(sys_mem, memmap[ESP32C6_MEMREGION_DRAM].base, dram);
++
++    MemoryRegion *rtcram = g_new(MemoryRegion, 1);
++    memory_region_init_ram(rtcram, NULL, "esp32c6.rtcram",
++                          memmap[ESP32C6_MEMREGION_RTCFAST].size, &error_fatal);
++    memory_region_add_subregion(sys_mem, memmap[ESP32C6_MEMREGION_RTCFAST].base, rtcram);
++
++    esp32c6_load_firmware(machine);
++
++    qdev_realize(DEVICE(&ms->soc), NULL, &error_fatal);
++
++    qbus_init(&ms->periph_bus, sizeof(ms->periph_bus),
++              TYPE_SYSTEM_BUS, DEVICE(&ms->soc), "esp32c6-periph-bus");
++
++    qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c6_reset_request,
++                           ESP32C6_RESET_GPIO_NAME, 1);
++
++    for (int i = 0; i < ESP32C6_UART_COUNT; ++i) {
++        char name[16];
++        snprintf(name, sizeof(name), "uart%d", i);
++        object_initialize_child(OBJECT(machine), name, &ms->uart[i], TYPE_ESP32C6_UART);
++        snprintf(name, sizeof(name), "serial%d", i);
++        object_property_add_alias(OBJECT(machine), name, OBJECT(&ms->uart[i]), "chardev");
++        qdev_prop_set_chr(DEVICE(&ms->uart[i]), "chardev", serial_hd(i));
++    }
++
++    object_initialize_child(OBJECT(machine), "intmatrix", &ms->intmatrix, TYPE_ESP32C6_INTMATRIX);
++    object_initialize_child(OBJECT(machine), "intpri", &ms->intpri, TYPE_ESP32C6_INTPRI);
++    object_initialize_child(OBJECT(machine), "gpio", &ms->gpio, TYPE_ESP32C6_GPIO);
++    object_initialize_child(OBJECT(machine), "iomux", &ms->iomux, TYPE_ESP32C3_IOMUX);
++    object_initialize_child(OBJECT(machine), "saradc", &ms->saradc, TYPE_ESP32C3_SARADC);
++    object_initialize_child(OBJECT(machine), "extmem", &ms->cache, TYPE_ESP32C6_CACHE);
++    object_initialize_child(OBJECT(machine), "efuse", &ms->efuse, TYPE_ESP32C6_EFUSE);
++    object_initialize_child(OBJECT(machine), "clock", &ms->clock, TYPE_ESP32C6_CLOCK);
++    object_initialize_child(OBJECT(machine), "gdma", &ms->gdma, TYPE_ESP32C6_GDMA);
++    object_initialize_child(OBJECT(machine), "sha", &ms->sha, TYPE_ESP32C6_SHA);
++    object_initialize_child(OBJECT(machine), "aes", &ms->aes, TYPE_ESP32C6_AES);
++    object_initialize_child(OBJECT(machine), "rsa", &ms->rsa, TYPE_ESP32C6_RSA);
++    object_initialize_child(OBJECT(machine), "ecc", &ms->ecc, TYPE_ESP32C6_ECC);
++    object_initialize_child(OBJECT(machine), "timg0", &ms->timg[0], TYPE_ESP32C6_TIMG);
++    object_initialize_child(OBJECT(machine), "timg1", &ms->timg[1], TYPE_ESP32C6_TIMG);
++    object_initialize_child(OBJECT(machine), "systimer", &ms->systimer, TYPE_ESP32C6_SYSTIMER);
++    object_initialize_child(OBJECT(machine), "spi1", &ms->spi1, TYPE_ESP32C6_SPI);
++    object_initialize_child(OBJECT(machine), "jtag", &ms->jtag, TYPE_ESP32C6_JTAG);
++    object_initialize_child(OBJECT(machine), "pcr", &ms->pcr, TYPE_ESP32C6_PCR);
++    object_initialize_child(OBJECT(machine), "lp", &ms->lp, TYPE_ESP32C6_LP);
++    object_initialize_child(OBJECT(machine), "spi_mem", &ms->spi_mem, TYPE_ESP32C6_SPI_MEM);
++    object_initialize_child(OBJECT(machine), "i2c_ana_mst", &ms->i2c_ana_mst, TYPE_ESP32C6_I2C_ANA_MST);
++    object_initialize_child(OBJECT(machine), "modem_lpcon", &ms->modem, TYPE_ESP32C6_MODEM);
++
++    /* Interrupt matrix + PLIC */
++    DeviceState *intmatrix_dev = DEVICE(&ms->intmatrix);
++    {
++        object_property_set_link(OBJECT(&ms->intmatrix), "cpu", OBJECT(&ms->soc), &error_abort);
++        sysbus_realize(SYS_BUS_DEVICE(&ms->intmatrix), &error_fatal);
++
++        MemoryRegion *map_mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->intmatrix), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_INTERRUPT_BASE, map_mr, 0);
++
++        MemoryRegion *plic_mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->intmatrix), 1);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_PLIC_MX_BASE, plic_mr, 0);
++
++        for (int i = 0; i <= ESP32C6_CPU_INT_COUNT; i++) {
++            qemu_irq cpu_input = qdev_get_gpio_in_named(DEVICE(&ms->soc), ESP_CPU_IRQ_LINES_NAME, i);
++            qdev_connect_gpio_out_named(intmatrix_dev, ESP32C6_INT_MATRIX_OUTPUT_NAME, i, cpu_input);
++        }
++    }
++
++    esp32c6_init_openeth(ms);
++
++    /* USB Serial JTAG: the host's CDC port (uart id 0x10), and serial_hd(2) */
++    {
++        qdev_prop_set_chr(DEVICE(&ms->jtag), "chardev", serial_hd(ESP32C6_UART_COUNT));
++        ms->jtag.tx_hook = c6_usj_tx;
++        ms->jtag.tx_hook_opaque = ms;
++        sysbus_realize(SYS_BUS_DEVICE(&ms->jtag), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->jtag), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_USB_SERIAL_JTAG_BASE, mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->jtag), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_USB_SERIAL_JTAG_INTR_SOURCE));
++    }
++
++    /* SPI1 (Flash) */
++    {
++        ms->spi1.parent.xts_aes = NULL;
++        sysbus_realize(SYS_BUS_DEVICE(&ms->spi1), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi1), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI1_BASE, mr, 0);
++        if (blk) {
++            esp32c6_init_spi_flash(ms, blk);
++        }
++    }
++
++    /* UARTs */
++    for (int i = 0; i < ESP32C6_UART_COUNT; ++i) {
++        const hwaddr uart_base[] = { DR_REG_UART_BASE, DR_REG_UART1_BASE };
++        sysbus_realize(SYS_BUS_DEVICE(&ms->uart[i]), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->uart[i]), 0);
++        memory_region_add_subregion_overlap(sys_mem, uart_base[i], mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->uart[i]), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_UART0_INTR_SOURCE + i));
++    }
++
++    /* GPIO: pin interrupts on source 30 (ETS_GPIO_INTR_SOURCE) */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->gpio), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->gpio), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_GPIO_BASE, mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->gpio), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_GPIO_INTR_SOURCE));
++    }
++
++    /* IO_MUX: same layout as the C3 (GPIOn at 0x04 + 4 * n), 31 pads */
++    {
++        ms->iomux.npins = ESP32C6_GPIO_COUNT;
++        ms->iomux.pad_written = c6_iomux_pad_written;
++        ms->iomux.pad_opaque = &ms->gpio;
++        sysbus_realize(SYS_BUS_DEVICE(&ms->iomux), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->iomux), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_IO_MUX_BASE, mr, 0);
++    }
++
++    /* APB_SARADC: the ESP32-C3 model (same ONETIME_SAMPLE / SAR1DATA / INT_*
++     * registers). One-shot reads (analogRead, adc_oneshot, the RNG entropy
++     * source) complete at once with the host's level (qemu_picsimlab_set_apin).
++     * The C6's SAR2DATA_STATUS moved to 0x30 (0x3C on the C3): ADC2 one-shot
++     * reads return the stored register there, which only the RNG uses. */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->saradc), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->saradc), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_APB_SARADC_BASE, mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->saradc), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_APB_ADC_INTR_SOURCE));
++    }
++
++    /* Cache (EXTMEM) */
++    {
++        if (blk) {
++            ms->cache.flash_blk = blk;
++        }
++        sysbus_realize(SYS_BUS_DEVICE(&ms->cache), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->cache), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_EXTMEM_BASE, mr, 0);
++        memory_region_add_subregion_overlap(sys_mem, ms->cache.cache_base, &ms->cache.cache, 0);
++    }
++
++    /* eFuse */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->efuse), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->efuse), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_EFUSE_BASE, mr, 1);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->efuse), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_EFUSE_INTR_SOURCE));
++
++        /* Without an eFuse file, burn DIS_USB_SERIAL_JTAG_ROM_PRINT (BLK0 bit
++         * 130, EFUSE_RD_REPEAT_DATA3 bit 2): the ROM and the 2nd-stage
++         * bootloader then print on UART0 only, as the host shows UART0 and the
++         * USB-Serial-JTAG port in one serial monitor. */
++        ESPEfuseState *e = ESP_EFUSE(&ms->efuse);
++        if (e->blk == NULL && e->mirror != NULL) {
++            e->efuses.blocks.rd_repeat_data3 |= BIT(2);
++            memcpy(e->mirror, &e->efuses.blocks, sizeof(ESPEfuseBlocks));
++        }
++    }
++
++    /* PCR (Peripheral Clock and Reset) */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->pcr), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->pcr), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSCON_BASE, mr, 0);
++    }
++
++    /* LP domain (LP_CLKRST, LP_AON, LP_TIMER, RTC_I2C) */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->lp), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->lp), 0);
++        memory_region_add_subregion_overlap(sys_mem, ESP32C6_LP_BASE, mr, 0);
++        qdev_connect_gpio_out_named(DEVICE(&ms->lp), ESP32C6_LP_RESET_GPIO, 0,
++                                    qdev_get_gpio_in_named(DEVICE(&ms->soc),
++                                        ESP32C6_RESET_GPIO_NAME, 0));
++    }
++
++    /* SPI0 MEM controller (MMU, timing calibration) */
++    {
++        if (blk) {
++            ms->spi_mem.flash_blk = blk;
++        }
++        ms->spi_mem.dcache_mr = &ms->cache.cache;
++        sysbus_realize(SYS_BUS_DEVICE(&ms->spi_mem), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi_mem), 0);
++        memory_region_add_subregion_overlap(sys_mem, ESP32C6_SPI_MEM_BASE, mr, 0);
++    }
++
++    /* I2C Analog Master */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->i2c_ana_mst), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->i2c_ana_mst), 0);
++        memory_region_add_subregion_overlap(sys_mem, ESP32C6_I2C_ANA_MST_BASE, mr, 0);
++    }
++
++    /* GDMA */
++    {
++        object_property_set_link(OBJECT(&ms->gdma), "soc_mr", OBJECT(dram), &error_abort);
++        sysbus_realize(SYS_BUS_DEVICE(&ms->gdma), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->gdma), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_GDMA_BASE, mr, 0);
++        for (int i = 0; i < ESP32C6_GDMA_CHANNEL_COUNT; i++) {
++            qdev_connect_gpio_out_named(DEVICE(&ms->gdma), ESP_GDMA_IRQ_IN_NAME, i,
++                                        qdev_get_gpio_in(intmatrix_dev, C6_ETS_DMA_IN_CH0_INTR_SOURCE + i));
++            qdev_connect_gpio_out_named(DEVICE(&ms->gdma), ESP_GDMA_IRQ_OUT_NAME, i,
++                                        qdev_get_gpio_in(intmatrix_dev, C6_ETS_DMA_OUT_CH0_INTR_SOURCE + i));
++        }
++    }
++
++    /* SHA */
++    {
++        ms->sha.parent.parent.gdma = ESP_GDMA(&ms->gdma);
++        sysbus_realize(SYS_BUS_DEVICE(&ms->sha), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->sha), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_SHA_BASE, mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->sha), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_SHA_INTR_SOURCE));
++    }
++
++    /* AES */
++    {
++        ms->aes.parent.gdma = ESP_GDMA(&ms->gdma);
++        sysbus_realize(SYS_BUS_DEVICE(&ms->aes), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->aes), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_AES_BASE, mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->aes), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_AES_INTR_SOURCE));
++    }
++
++    /* RSA */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->rsa), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rsa), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_RSA_BASE, mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->rsa), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_RSA_INTR_SOURCE));
++    }
++
++    /* ECC */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->ecc), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->ecc), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_ECC_MULT_BASE, mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->ecc), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_ECC_INTR_SOURCE));
++    }
++
++    /* MODEM_LPCON (modem clock control) */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->modem), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->modem), 0);
++        memory_region_add_subregion_overlap(sys_mem, ESP32C6_MODEM_BASE, mr, 0);
++    }
++
++    /* System clock */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->clock), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->clock), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSTEM_BASE, mr, 0);
++    }
++
++    /* INTPRI — software-triggered cross-core interrupts */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->intpri), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->intpri), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_INTPRI_BASE, mr, 0);
++
++        for (int i = 0; i < ESP32C6_INTPRI_CPU_INTR_COUNT; i++) {
++            sysbus_connect_irq(SYS_BUS_DEVICE(&ms->intpri), i,
++                               qdev_get_gpio_in(intmatrix_dev, C6_ETS_FROM_CPU_INTR0_SOURCE + i));
++        }
++    }
++
++    /* Timer Groups */
++    for (int tg = 0; tg < 2; tg++) {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->timg[tg]), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->timg[tg]), 0);
++        const hwaddr timg_base[] = { DR_REG_TIMERGROUP0_BASE, DR_REG_TIMERGROUP1_BASE };
++        memory_region_add_subregion_overlap(sys_mem, timg_base[tg], mr, 0);
++
++        const int tg0_src[] = { C6_ETS_TG0_T0_LEVEL_INTR_SOURCE, C6_ETS_TG0_WDT_LEVEL_INTR_SOURCE };
++        const int tg1_src[] = { C6_ETS_TG1_T0_LEVEL_INTR_SOURCE, C6_ETS_TG1_WDT_LEVEL_INTR_SOURCE };
++        const int *src = tg == 0 ? tg0_src : tg1_src;
++
++        qdev_connect_gpio_out_named(DEVICE(&ms->timg[tg]), ESP32C6_T0_IRQ_INTERRUPT, 0,
++                                    qdev_get_gpio_in(intmatrix_dev, src[0]));
++        qdev_connect_gpio_out_named(DEVICE(&ms->timg[tg]), ESP32C6_WDT_IRQ_INTERRUPT, 0,
++                                    qdev_get_gpio_in(intmatrix_dev, src[1]));
++
++        const int wdt_reset_reason = tg == 0 ? ESP32C6_CORE_MWDT0 : ESP32C6_CORE_MWDT1;
++        qdev_connect_gpio_out_named(DEVICE(&ms->timg[tg]), ESP32C6_WDT_IRQ_RESET, 0,
++                                    qdev_get_gpio_in(DEVICE(&ms->lp), wdt_reset_reason));
++    }
++
++    /* System timer */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->systimer), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->systimer), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSTIMER_BASE, mr, 0);
++        for (int i = 0; i < ESP_SYSTIMER_IRQ_COUNT; i++) {
++            sysbus_connect_irq(SYS_BUS_DEVICE(&ms->systimer), i,
++                               qdev_get_gpio_in(intmatrix_dev, C6_ETS_SYSTIMER_TARGET0_INTR_SOURCE + i));
++        }
++    }
++
++    create_unimplemented_device("esp32c6.peripherals", ESP32C6_IO_START_ADDR, 0x100000);
++    create_unimplemented_device("esp32c6.hp_peri", 0x20000000, 0x100000);
++
++    /* Host GPIO hooks, as on esp32c3-picsimlab */
++    qemu_irq *psync_irq = qemu_allocate_irqs(c6_psync_irq_handler, NULL, 1);
++    qdev_connect_gpio_out_named(DEVICE(&ms->gpio), ESP32_GPIOS_SYNC, 0, psync_irq[0]);
++    qdev_connect_gpio_out_named(DEVICE(&ms->iomux), ESP32_IOMUX_SYNC, 0, psync_irq[0]);
++
++    const short int *pinmap = esp_picsimlab_pinmap();
++    if (pinmap) {
++        const int count = pinmap[0];
++        qemu_irq *pdir_irq = qemu_allocate_irqs(c6_pdir_irq_handler, NULL, count + 1);
++        qemu_irq *pout_irq = qemu_allocate_irqs(c6_pout_irq_handler, NULL, count + 1);
++        for (int pin = 1; pin < count + 1 && pin <= ESP32C6_GPIO_COUNT; pin++) {
++            if (pinmap[pin] >= 0 && pinmap[pin] < ESP32C6_GPIO_COUNT) {
++                qdev_connect_gpio_out_named(DEVICE(&ms->gpio), ESP32_GPIOS, pinmap[pin], pout_irq[pin]);
++                qdev_connect_gpio_out_named(DEVICE(&ms->gpio), ESP32_GPIOS_DIR, pinmap[pin], pdir_irq[pin]);
++                c6_pin_irq[pin] = qdev_get_gpio_in_named(DEVICE(&ms->gpio), ESP32_GPIOS_IN, pinmap[pin]);
++            }
++        }
++    }
++}
++
++static void esp32c6_picsimlab_machine_class_init(ObjectClass *oc, void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++    mc->desc = "Espressif ESP32-C6 machine (PICSimLab)";
++    mc->default_cpu_type = TYPE_ESP_RISCV_CPU;
++    mc->init = esp32c6_picsimlab_machine_init;
++    mc->max_cpus = 1;
++    mc->default_cpus = 1;
++    mc->default_ram_size = 512 * 1024;
++}
++
++static const TypeInfo esp32c6_picsimlab_info = {
++    .name = TYPE_ESP32C6_PICSIMLAB_MACHINE,
++    .parent = TYPE_MACHINE,
++    .instance_size = sizeof(Esp32C6PicsimlabState),
++    .class_init = esp32c6_picsimlab_machine_class_init,
++};
++
++static void esp32c6_picsimlab_machine_type_init(void)
++{
++    type_register_static(&esp32c6_picsimlab_info);
++}
++
++type_init(esp32c6_picsimlab_machine_type_init);
+diff --git a/hw/riscv/meson.build b/hw/riscv/meson.build
+index 7d07e98..5f55a53 100644
+--- a/hw/riscv/meson.build
++++ b/hw/riscv/meson.build
+@@ -20,6 +20,7 @@ riscv_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
+         'esp32c6_clk.c',
+         'esp32c6.c',
+         'esp32c6_intmatrix.c',
++        'esp32c6_picsimlab.c',
+ ))
+ riscv_ss.add(when: 'CONFIG_RISCV_IOMMU', if_true: files('riscv-iommu.c', 'riscv-iommu-pci.c'))
+ 
+diff --git a/include/hw/riscv/esp_picsimlab.h b/include/hw/riscv/esp_picsimlab.h
+new file mode 100644
+index 0000000..f12b2bb
+--- /dev/null
++++ b/include/hw/riscv/esp_picsimlab.h
+@@ -0,0 +1,46 @@
++/*
++ * Host (PICSimLab / Velxio) ABI shared by the RISC-V picsimlab machines
++ *
++ * libqemu-riscv32 exports one qemu_picsimlab_* API and one set of
++ * picsimlab_* callback pointers. They are defined once, in
++ * hw/riscv/esp32c3_picsimlab.c. A machine other than esp32c3-picsimlab
++ * registers its own handlers for the calls that need machine state, and
++ * the exported functions forward to them while it runs.
++ *
++ * Copyright (c) 2026 Velxio local patch
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include <stdint.h>
++
++/* Host callbacks, set by qemu_picsimlab_register_callbacks() */
++extern void (*picsimlab_write_pin)(int pin, int value);
++extern void (*picsimlab_dir_pin)(int pin, int value);
++extern int (*picsimlab_i2c_event)(const uint8_t id, const uint8_t addr, const uint16_t event);
++extern uint8_t (*picsimlab_spi_event)(const uint8_t id, const uint16_t event);
++extern void (*picsimlab_uart_tx_event)(const uint8_t id, const uint8_t value);
++extern void (*picsimlab_rmt_event)(const uint8_t channel, const uint32_t config0, const uint32_t value);
++extern void (*picsimlab_gpio_matrix_cb)(int gpio, int signal_id);
++
++/* UART id the host sees for the USB-Serial-JTAG CDC port (UART0/1 keep 0/1) */
++#define PICSIMLAB_UART_ID_USB_SERIAL_JTAG 0x10
++
++typedef struct EspPicsimlabMachineOps {
++    void (*set_pin)(int pin, int value);
++    void (*set_apin)(int chn, int value);
++    void (*set_apin_waveform)(int chn, const uint16_t *samples, int n, uint64_t period_ns);
++    uint32_t *(*get_internals)(int cfg);
++    uint32_t (*get_tiocm)(void);
++    int (*flash_dump)(int64_t offset, void *buf, int bytes);
++    void (*uart_receive)(int id, const uint8_t *buf, int size);
++} EspPicsimlabMachineOps;
++
++/* Route the exported qemu_picsimlab_* calls to another machine's handlers */
++void esp_picsimlab_set_machine_ops(const EspPicsimlabMachineOps *ops);
++
++/* The host's pinmap (pinmap[0] = count, pinmap[i] = GPIO of host pin i), or NULL */
++const short int *esp_picsimlab_pinmap(void);

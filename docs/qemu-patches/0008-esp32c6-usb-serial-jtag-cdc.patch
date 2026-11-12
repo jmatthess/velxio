@@ -1,0 +1,371 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
+from 83a944ce + docs/qemu-patches (0001-0009, in order).
+Origin: Velxio
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 867131a4780f856678cd845912d527b18e417d1e Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Thu, 12 Nov 2026 13:58:24 +0000
+Subject: [PATCH 8/9] hw/misc/esp32c6_jtag: USB-Serial-JTAG CDC port with a
+ connected host
+
+The USB-Serial-JTAG controller's CDC-ACM port, as a USB host that is always
+attached and always reading sees it. Espressif's model only forwarded EP1
+writes to a chardev. Now:
+ - SOF every millisecond of virtual time: SOF_INT_RAW comes back 1 ms after the
+   guest clears it, FRAM_NUM counts milliseconds (IDF's connection monitor,
+   Arduino's HWCDC::isPlugged() and esp-println's `auto` mode read these);
+ - IN: EP1 bytes go to the chardev and to a tx_hook at once; WR_DONE is the host
+   reading the packet, so SERIAL_IN_EMPTY and IN_TOKEN_REC_IN_EP1 rise and the
+   FIFO is free (HWCDC sends from its IN_EMPTY interrupt);
+ - OUT: esp32c6_jtag_receive() and the chardev queue host bytes,
+   SERIAL_OUT_RECV_PKT / OUT_EP_DATA_AVAIL announce them, EP1 reads take them;
+ - INT_RAW/ST/ENA/CLR and an interrupt line (source 48 on the C6).
+---
+ hw/misc/esp32c6_jtag.c         | 187 +++++++++++++++++++++++++++++++--
+ include/hw/misc/esp32c6_jtag.h |  55 +++++++++-
+ 2 files changed, 231 insertions(+), 11 deletions(-)
+
+diff --git a/hw/misc/esp32c6_jtag.c b/hw/misc/esp32c6_jtag.c
+index 4649b5c..af37cf8 100644
+--- a/hw/misc/esp32c6_jtag.c
++++ b/hw/misc/esp32c6_jtag.c
+@@ -6,31 +6,148 @@
+  * This program is free software; you can redistribute it and/or modify
+  * it under the terms of the GNU General Public License version 2 or
+  * (at your option) any later version.
++ *
++ * Velxio local patch: the CDC-ACM serial port as seen by a USB host that is
++ * always attached and always reading.
++ *
++ *  - SOF: the host sends one every millisecond. SOF_INT_RAW comes back 1 ms
++ *    (virtual time) after the guest cleared it, and FRAM_NUM counts the
++ *    milliseconds. IDF's connection monitor (usb_serial_jtag_is_connected,
++ *    Arduino's HWCDC::isPlugged) and esp-println's `auto` mode read these.
++ *  - IN (guest -> host): bytes written to EP1 go to the host at once (the
++ *    chardev and the tx_hook); a flush (WR_DONE) is the host reading the
++ *    packet, so the FIFO is free again and SERIAL_IN_EMPTY (and the IN token
++ *    on EP1) are raised. HWCDC sends from its IN_EMPTY interrupt.
++ *  - OUT (host -> guest): esp32c6_jtag_receive() / the chardev queue bytes,
++ *    SERIAL_OUT_RECV_PKT and OUT_EP_DATA_AVAIL announce them, reads of EP1
++ *    take them one at a time.
++ *  - INT_ST = INT_RAW & INT_ENA drives the interrupt line (source 48).
+  */
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/log.h"
+ #include "qemu/error-report.h"
+ #include "hw/hw.h"
++#include "hw/irq.h"
+ #include "hw/sysbus.h"
+ #include "hw/qdev-properties.h"
+ #include "hw/qdev-properties-system.h"
+ #include "hw/misc/esp32c6_jtag.h"
+ 
++#define SOF_PERIOD_NS   1000000LL
++
++static void esp32c6_jtag_update_sof(ESP32C6UsbJtagState *s)
++{
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    if (now - s->sof_clear_ns >= SOF_PERIOD_NS) {
++        s->int_raw |= USB_SERIAL_JTAG_INT_SOF;
++    }
++}
++
++static void esp32c6_jtag_update_irq(ESP32C6UsbJtagState *s)
++{
++    esp32c6_jtag_update_sof(s);
++    qemu_set_irq(s->irq, (s->int_raw & s->int_ena) != 0);
++
++    /* An enabled SOF interrupt must fire without the guest polling */
++    if ((s->int_ena & USB_SERIAL_JTAG_INT_SOF) && !(s->int_raw & USB_SERIAL_JTAG_INT_SOF)) {
++        timer_mod_ns(&s->sof_timer, s->sof_clear_ns + SOF_PERIOD_NS);
++    } else {
++        timer_del(&s->sof_timer);
++    }
++}
++
++static void esp32c6_jtag_sof_cb(void *opaque)
++{
++    esp32c6_jtag_update_irq(ESP32C6_JTAG(opaque));
++}
++
++static void esp32c6_jtag_rx_changed(ESP32C6UsbJtagState *s)
++{
++    if (s->rx_cnt > 0) {
++        s->int_raw |= USB_SERIAL_JTAG_INT_SERIAL_OUT_RECV_PKT;
++    }
++    esp32c6_jtag_update_irq(s);
++}
++
++void esp32c6_jtag_receive(ESP32C6UsbJtagState *s, const uint8_t *buf, int size)
++{
++    for (int i = 0; i < size && s->rx_cnt < ESP32C6_JTAG_RX_BUF_SIZE; i++) {
++        s->rx_buf[(s->rx_rd + s->rx_cnt) % ESP32C6_JTAG_RX_BUF_SIZE] = buf[i];
++        s->rx_cnt++;
++    }
++    esp32c6_jtag_rx_changed(s);
++}
++
++static int esp32c6_jtag_can_receive(void *opaque)
++{
++    ESP32C6UsbJtagState *s = ESP32C6_JTAG(opaque);
++    return ESP32C6_JTAG_RX_BUF_SIZE - s->rx_cnt;
++}
++
++static void esp32c6_jtag_chr_receive(void *opaque, const uint8_t *buf, int size)
++{
++    esp32c6_jtag_receive(ESP32C6_JTAG(opaque), buf, size);
++}
+ 
+ static uint64_t esp32c6_jtag_read(void *opaque, hwaddr addr, unsigned int size)
+ {
++    ESP32C6UsbJtagState *s = ESP32C6_JTAG(opaque);
+     uint32_t r = 0;
+ 
++    esp32c6_jtag_update_sof(s);
++
+     switch (addr) {
+     case USB_SERIAL_JTAG_EP1_REG:
+-        r = 0;
++        if (s->rx_cnt > 0) {
++            r = s->rx_buf[s->rx_rd];
++            s->rx_rd = (s->rx_rd + 1) % ESP32C6_JTAG_RX_BUF_SIZE;
++            s->rx_cnt--;
++            /* The next packet is announced when this one has been read */
++            if (s->rx_cnt > 0 && (s->rx_cnt % ESP32C6_JTAG_EP_SIZE) == 0) {
++                esp32c6_jtag_rx_changed(s);
++            }
++        }
+         break;
+     case USB_SERIAL_JTAG_EP1_CONF_REG:
+-        /* SERIAL_IN_EP_DATA_FREE=1: TX FIFO ready to accept data */
+-        r = USB_SERIAL_JTAG_SERIAL_IN_EP_DATA_FREE;
++        if (s->in_count < ESP32C6_JTAG_EP_SIZE) {
++            r |= USB_SERIAL_JTAG_SERIAL_IN_EP_DATA_FREE;
++        }
++        if (s->rx_cnt > 0) {
++            r |= USB_SERIAL_JTAG_SERIAL_OUT_EP_DATA_AVAIL;
++        }
++        break;
++    case USB_SERIAL_JTAG_INT_RAW_REG:
++        r = s->int_raw;
++        break;
++    case USB_SERIAL_JTAG_INT_ST_REG:
++        r = s->int_raw & s->int_ena;
++        break;
++    case USB_SERIAL_JTAG_INT_ENA_REG:
++        r = s->int_ena;
++        break;
++    case USB_SERIAL_JTAG_INT_CLR_REG:
++        r = 0;
++        break;
++    case USB_SERIAL_JTAG_FRAM_NUM_REG:
++        r = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / SOF_PERIOD_NS) & 0x7FF;
++        break;
++    case USB_SERIAL_JTAG_IN_EP1_ST_REG:
++        /* IN_EP1_STATE [1:0] = 1 (idle), IN_EP1_WR_ADDR [8:2], RD_ADDR [15:9] */
++        r = 1 | ((s->in_count & 0x7F) << 2);
++        break;
++    case USB_SERIAL_JTAG_OUT_EP1_ST_REG:
++        /* OUT_EP1_STATE [1:0], WR_ADDR [8:2], RD_ADDR [15:9], REC_DATA_CNT [22:16] */
++        r = ((MIN(s->rx_cnt, ESP32C6_JTAG_EP_SIZE) & 0x7F) << 2) |
++            ((MIN(s->rx_cnt, ESP32C6_JTAG_EP_SIZE) & 0x7F) << 16);
++        break;
++    case USB_SERIAL_JTAG_DATE_REG:
++        r = 0x2109220;
+         break;
+     default:
++        if (addr < ESP32C6_JTAG_REGS_SIZE) {
++            r = s->regs[addr / 4];
++        }
+         break;
+     }
+     return r;
+@@ -42,17 +159,57 @@ static void esp32c6_jtag_write(void *opaque, hwaddr addr, uint64_t value,
+     ESP32C6UsbJtagState *s = ESP32C6_JTAG(opaque);
+ 
+     switch (addr) {
+-    case USB_SERIAL_JTAG_EP1_REG:
+-        /* Byte written to UART TX FIFO - forward to chardev */
++    case USB_SERIAL_JTAG_EP1_REG: {
++        const uint8_t ch = value & 0xff;
++        if (s->in_count < ESP32C6_JTAG_EP_SIZE) {
++            s->in_count++;
++        }
+         if (qemu_chr_fe_backend_connected(&s->chr)) {
+-            uint8_t ch = value & 0xff;
+             qemu_chr_fe_write(&s->chr, &ch, 1);
+         }
++        if (s->tx_hook) {
++            s->tx_hook(s->tx_hook_opaque, ch);
++        }
+         break;
++    }
+     case USB_SERIAL_JTAG_EP1_CONF_REG:
+-        /* WR_DONE - no-op, we output immediately on byte write */
++        if (value & USB_SERIAL_JTAG_WR_DONE) {
++            /* The host reads the packet at once: the FIFO is empty again */
++            s->in_count = 0;
++            s->int_raw |= USB_SERIAL_JTAG_INT_SERIAL_IN_EMPTY |
++                          USB_SERIAL_JTAG_INT_IN_TOKEN_REC_IN_EP1;
++            esp32c6_jtag_update_irq(s);
++        }
++        break;
++    case USB_SERIAL_JTAG_INT_ENA_REG:
++        s->int_ena = value & USB_SERIAL_JTAG_INT_MASK;
++        esp32c6_jtag_update_irq(s);
++        break;
++    case USB_SERIAL_JTAG_INT_CLR_REG:
++        if (value & USB_SERIAL_JTAG_INT_SOF) {
++            s->sof_clear_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        }
++        s->int_raw &= ~(uint32_t)value;
++        /* Bits whose condition still holds come back at once */
++        if (s->in_count == 0 && (value & USB_SERIAL_JTAG_INT_SERIAL_IN_EMPTY)) {
++            /* The FIFO stays empty, but the event was taken: it is raised
++             * again by the next flush. */
++        }
++        if (s->rx_cnt > 0 && (value & USB_SERIAL_JTAG_INT_SERIAL_OUT_RECV_PKT)) {
++            /* Unread data: the guest reads the FIFO, then the next packet
++             * raises it again (see the EP1 read). */
++        }
++        esp32c6_jtag_update_irq(s);
++        break;
++    case USB_SERIAL_JTAG_INT_RAW_REG:
++    case USB_SERIAL_JTAG_INT_ST_REG:
++    case USB_SERIAL_JTAG_FRAM_NUM_REG:
++    case USB_SERIAL_JTAG_DATE_REG:
+         break;
+     default:
++        if (addr < ESP32C6_JTAG_REGS_SIZE) {
++            s->regs[addr / 4] = value;
++        }
+         break;
+     }
+ }
+@@ -66,14 +223,23 @@ static const MemoryRegionOps esp32c6_jtag_ops = {
+ static void esp32c6_jtag_reset_hold(Object *obj, ResetType type)
+ {
+     ESP32C6UsbJtagState *s = ESP32C6_JTAG(obj);
+-    (void) s;
++
++    timer_del(&s->sof_timer);
++    memset(s->regs, 0, sizeof(s->regs));
++    s->int_raw = USB_SERIAL_JTAG_INT_SERIAL_IN_EMPTY;
++    s->int_ena = 0;
++    s->in_count = 0;
++    s->sof_clear_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    /* Host data is the host's: it stays queued across a chip reset */
++    qemu_irq_lower(s->irq);
+ }
+ 
+ static void esp32c6_jtag_realize(DeviceState *dev, Error **errp)
+ {
+     ESP32C6UsbJtagState *s = ESP32C6_JTAG(dev);
+ 
+-    qemu_chr_fe_set_handlers(&s->chr, NULL, NULL, NULL, NULL, s, NULL, true);
++    qemu_chr_fe_set_handlers(&s->chr, esp32c6_jtag_can_receive, esp32c6_jtag_chr_receive,
++                             NULL, NULL, s, NULL, true);
+ }
+ 
+ static void esp32c6_jtag_init(Object *obj)
+@@ -85,6 +251,9 @@ static void esp32c6_jtag_init(Object *obj)
+                           TYPE_ESP32C6_JTAG, ESP32C6_JTAG_REGS_SIZE);
+ 
+     sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_irq(sbd, &s->irq);
++    timer_init_ns(&s->sof_timer, QEMU_CLOCK_VIRTUAL, esp32c6_jtag_sof_cb, s);
++    s->int_raw = USB_SERIAL_JTAG_INT_SERIAL_IN_EMPTY;
+ }
+ 
+ static Property esp32c6_jtag_properties[] = {
+diff --git a/include/hw/misc/esp32c6_jtag.h b/include/hw/misc/esp32c6_jtag.h
+index 475895b..481bbf2 100644
+--- a/include/hw/misc/esp32c6_jtag.h
++++ b/include/hw/misc/esp32c6_jtag.h
+@@ -6,6 +6,11 @@
+  * This program is free software; you can redistribute it and/or modify
+  * it under the terms of the GNU General Public License version 2 or
+  * (at your option) any later version.
++ *
++ * Velxio: the CDC-ACM side of the controller is modelled as a USB host
++ * that is always attached and always reading (SOF every millisecond, the
++ * IN FIFO drained on every flush), with interrupts and an RX path, so the
++ * IDF/Arduino (HWCDC) drivers and esp-println see a connected host.
+  */
+ #pragma once
+ 
+@@ -13,20 +18,66 @@
+ #include "hw/sysbus.h"
+ #include "hw/registerfields.h"
+ #include "chardev/char-fe.h"
++#include "qemu/timer.h"
+ 
+ #define TYPE_ESP32C6_JTAG "misc.esp32c6.usb_serial_jtag"
+ #define ESP32C6_JTAG(obj) OBJECT_CHECK(ESP32C6UsbJtagState, (obj), TYPE_ESP32C6_JTAG)
+ 
+ #define ESP32C6_JTAG_REGS_SIZE (0x84)
+ 
+-/* USB Serial JTAG EP1 register offsets */
+ #define USB_SERIAL_JTAG_EP1_REG                  0x00
+ #define USB_SERIAL_JTAG_EP1_CONF_REG             0x04
+-#define USB_SERIAL_JTAG_SERIAL_IN_EP_DATA_FREE   (1 << 1)
++#define USB_SERIAL_JTAG_INT_RAW_REG              0x08
++#define USB_SERIAL_JTAG_INT_ST_REG               0x0C
++#define USB_SERIAL_JTAG_INT_ENA_REG              0x10
++#define USB_SERIAL_JTAG_INT_CLR_REG              0x14
++#define USB_SERIAL_JTAG_FRAM_NUM_REG             0x24
++#define USB_SERIAL_JTAG_IN_EP1_ST_REG            0x2C
++#define USB_SERIAL_JTAG_OUT_EP1_ST_REG           0x3C
++#define USB_SERIAL_JTAG_DATE_REG                 0x80
++
++/* EP1_CONF */
+ #define USB_SERIAL_JTAG_WR_DONE                  (1 << 0)
++#define USB_SERIAL_JTAG_SERIAL_IN_EP_DATA_FREE   (1 << 1)
++#define USB_SERIAL_JTAG_SERIAL_OUT_EP_DATA_AVAIL (1 << 2)
++
++/* INT_RAW / INT_ST / INT_ENA / INT_CLR */
++#define USB_SERIAL_JTAG_INT_JTAG_IN_FLUSH        (1 << 0)
++#define USB_SERIAL_JTAG_INT_SOF                  (1 << 1)
++#define USB_SERIAL_JTAG_INT_SERIAL_OUT_RECV_PKT  (1 << 2)
++#define USB_SERIAL_JTAG_INT_SERIAL_IN_EMPTY      (1 << 3)
++#define USB_SERIAL_JTAG_INT_IN_TOKEN_REC_IN_EP1  (1 << 8)
++#define USB_SERIAL_JTAG_INT_MASK                 0xFFFF
++
++/* Endpoint FIFOs of the CDC-ACM data interface (64-byte packets) */
++#define ESP32C6_JTAG_EP_SIZE      64
++/* Bytes the host side holds for the guest before it is read */
++#define ESP32C6_JTAG_RX_BUF_SIZE  4096
+ 
+ typedef struct ESP32C6UsbJtagState {
+     SysBusDevice parent_object;
+     MemoryRegion iomem;
+     CharBackend chr;
++    qemu_irq irq;
++
++    uint32_t int_raw;
++    uint32_t int_ena;
++    /* Bytes written to EP1 since the last flush (the IN FIFO fill level) */
++    uint32_t in_count;
++    /* Virtual time of the last SOF the guest cleared */
++    int64_t sof_clear_ns;
++    QEMUTimer sof_timer;
++    /* Data from the host, not yet read by the guest */
++    uint8_t rx_buf[ESP32C6_JTAG_RX_BUF_SIZE];
++    uint32_t rx_rd;
++    uint32_t rx_cnt;
++    /* Other registers, stored and read back */
++    uint32_t regs[ESP32C6_JTAG_REGS_SIZE / 4];
++
++    /* Optional host hook for every byte the guest sends (set by the machine) */
++    void (*tx_hook)(void *opaque, uint8_t byte);
++    void *tx_hook_opaque;
+ } ESP32C6UsbJtagState;
++
++/* Bytes from the host for the guest (the CDC OUT endpoint). Needs the BQL. */
++void esp32c6_jtag_receive(ESP32C6UsbJtagState *s, const uint8_t *buf, int size);

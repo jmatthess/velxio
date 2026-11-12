@@ -1,0 +1,4778 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
+from 83a944ce + docs/qemu-patches (0001-0009, in order).
+Origin: Espressif esp-develop 7411393 (ESP32-C6 files), adapted by Velxio
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 5934e52f6d33ae78591369d657af95f1cf2655fd Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Thu, 12 Nov 2026 13:58:24 +0000
+Subject: [PATCH 6/9] hw/riscv: ESP32-C6 machine from Espressif esp-develop
+ (7411393)
+
+The ESP32-C6 SoC models from Espressif's esp-develop branch (commit
+7411393a2f61, QEMU 9.2.2 like this tree): the plain `-M esp32c6` machine,
+its clock, interrupt matrix + PLIC (INTR_STATUS included), INTPRI, PCR, LP
+domain, modem, cache, SPI0 MMU, I2C analog master, eFuse, UART, TIMG,
+SYSTIMER, SPI1, GDMA, SHA/AES/RSA/ECC and USB-Serial-JTAG files, plus the
+Kconfig (RISCV_ESP32C6, selects RISCV_ESP32C3) and meson entries.
+
+Adapted to this tree, where the ESP32-C3 models are lcgamboa/Velxio ones:
+ - target/riscv: the CPU properties the C6 machine sets, all off for the C3:
+   has-pma (Espressif PMA CSRs 0xBC0-0xBDF, plus the user trap CSRs) and
+   mie-as-bitmap (mie as the per-line MXIE enable bitmap, MEIE forced for the
+   generic dispatcher, WFI wakes on a pending line), and the per-CPU mstatus
+   WARL mask (default all bits, so the C3 is unchanged). CSR ops are global,
+   so the C6-only ones are installed when a C6 core is realized.
+ - Additive base-class fields with the C3 behaviour as default:
+   ESP32C3UARTClass.rxd_cnt_reg (C6 register layout: RXD_CNT at 0x84,
+   AUTOBAUD_EN in CONF0 bit 19, clock in PCR), ESPGdmaClass.ram_addr (and the
+   class_size the abstract type was missing), ESP32C3SpiState.addr_phase_has_wb_mode.
+ - esp32c6_timg subclasses this tree's self-contained C3 timer group; the
+   ESP32-P4 AES/RSA variants are left out. esp32c6_uart does not set
+   rxfifo_rst_mask (this tree's ESP32 UART has no RXFIFO_RST handling).
+ - pc-bios/esp32c6-rom.bin is not part of the patch: the ROM blob ships in
+   Velxio's prebuilt/qemu and is found through -L.
+---
+ hw/char/esp32c3_uart.c                |  42 ++
+ hw/char/esp32c6_uart.c                |  37 ++
+ hw/char/meson.build                   |   1 +
+ hw/dma/esp32c6_gdma.c                 |  36 ++
+ hw/dma/esp_gdma.c                     |  11 +-
+ hw/dma/meson.build                    |   1 +
+ hw/gpio/esp32c6_gpio.c                |  38 ++
+ hw/gpio/meson.build                   |   1 +
+ hw/misc/esp32c6_aes.c                 |  25 ++
+ hw/misc/esp32c6_cache.c               | 202 +++++++++
+ hw/misc/esp32c6_i2c_ana_mst.c         | 153 +++++++
+ hw/misc/esp32c6_intpri.c              | 101 +++++
+ hw/misc/esp32c6_jtag.c                | 118 ++++++
+ hw/misc/esp32c6_lp.c                  | 170 ++++++++
+ hw/misc/esp32c6_modem.c               | 112 +++++
+ hw/misc/esp32c6_pcr.c                 | 128 ++++++
+ hw/misc/esp32c6_rsa.c                 |  46 ++
+ hw/misc/esp32c6_sha.c                 |  30 ++
+ hw/misc/esp32c6_spi_mem.c             | 176 ++++++++
+ hw/misc/esp_ecc.c                     | 326 +++++++++++++++
+ hw/misc/meson.build                   |  21 +
+ hw/nvram/esp32c6_efuse.c              |  59 +++
+ hw/nvram/meson.build                  |   1 +
+ hw/riscv/Kconfig                      |  11 +
+ hw/riscv/esp32c6.c                    | 581 ++++++++++++++++++++++++++
+ hw/riscv/esp32c6_clk.c                |  36 ++
+ hw/riscv/esp32c6_intmatrix.c          | 389 +++++++++++++++++
+ hw/riscv/meson.build                  |   5 +
+ hw/ssi/esp32c3_spi.c                  |  11 +-
+ hw/ssi/esp32c6_spi.c                  |  33 ++
+ hw/ssi/meson.build                    |   1 +
+ hw/timer/esp32c6_systimer.c           |  33 ++
+ hw/timer/esp32c6_timg.c               |  25 ++
+ hw/timer/meson.build                  |   4 +
+ include/hw/char/esp32c3_uart.h        |  11 +
+ include/hw/char/esp32c6_uart.h        |  25 ++
+ include/hw/dma/esp32c6_gdma.h         |  27 ++
+ include/hw/dma/esp_gdma.h             |   2 +
+ include/hw/gpio/esp32c6_gpio.h        |  27 ++
+ include/hw/misc/esp32c6_aes.h         |  28 ++
+ include/hw/misc/esp32c6_cache.h       |  83 ++++
+ include/hw/misc/esp32c6_i2c_ana_mst.h |  26 ++
+ include/hw/misc/esp32c6_intpri.h      |  29 ++
+ include/hw/misc/esp32c6_jtag.h        |  32 ++
+ include/hw/misc/esp32c6_lp.h          |  50 +++
+ include/hw/misc/esp32c6_modem.h       |  26 ++
+ include/hw/misc/esp32c6_pcr.h         |  22 +
+ include/hw/misc/esp32c6_reg.h         |  74 ++++
+ include/hw/misc/esp32c6_rsa.h         |  30 ++
+ include/hw/misc/esp32c6_sha.h         |  25 ++
+ include/hw/misc/esp32c6_spi_mem.h     |  38 ++
+ include/hw/misc/esp_ecc.h             |  74 ++++
+ include/hw/misc/esp_ecc_mpi.h         |  20 +
+ include/hw/nvram/esp32c6_efuse.h      |  26 ++
+ include/hw/riscv/esp32c6_clk.h        |  25 ++
+ include/hw/riscv/esp32c6_intmatrix.h  |  58 +++
+ include/hw/ssi/esp32c3_spi.h          |   6 +
+ include/hw/ssi/esp32c6_spi.h          |  19 +
+ include/hw/timer/esp32c6_systimer.h   |  25 ++
+ include/hw/timer/esp32c6_timg.h       |  28 ++
+ target/riscv/cpu.c                    |   3 +
+ target/riscv/cpu.h                    |   8 +
+ target/riscv/csr.c                    |   2 +
+ target/riscv/esp_cpu.c                | 126 ++++++
+ target/riscv/esp_cpu.h                |  36 ++
+ target/riscv/meson.build              |   1 +
+ 66 files changed, 3968 insertions(+), 8 deletions(-)
+ create mode 100644 hw/char/esp32c6_uart.c
+ create mode 100644 hw/dma/esp32c6_gdma.c
+ create mode 100644 hw/gpio/esp32c6_gpio.c
+ create mode 100644 hw/misc/esp32c6_aes.c
+ create mode 100644 hw/misc/esp32c6_cache.c
+ create mode 100644 hw/misc/esp32c6_i2c_ana_mst.c
+ create mode 100644 hw/misc/esp32c6_intpri.c
+ create mode 100644 hw/misc/esp32c6_jtag.c
+ create mode 100644 hw/misc/esp32c6_lp.c
+ create mode 100644 hw/misc/esp32c6_modem.c
+ create mode 100644 hw/misc/esp32c6_pcr.c
+ create mode 100644 hw/misc/esp32c6_rsa.c
+ create mode 100644 hw/misc/esp32c6_sha.c
+ create mode 100644 hw/misc/esp32c6_spi_mem.c
+ create mode 100644 hw/misc/esp_ecc.c
+ create mode 100644 hw/nvram/esp32c6_efuse.c
+ create mode 100644 hw/riscv/esp32c6.c
+ create mode 100644 hw/riscv/esp32c6_clk.c
+ create mode 100644 hw/riscv/esp32c6_intmatrix.c
+ create mode 100644 hw/ssi/esp32c6_spi.c
+ create mode 100644 hw/timer/esp32c6_systimer.c
+ create mode 100644 hw/timer/esp32c6_timg.c
+ create mode 100644 include/hw/char/esp32c6_uart.h
+ create mode 100644 include/hw/dma/esp32c6_gdma.h
+ create mode 100644 include/hw/gpio/esp32c6_gpio.h
+ create mode 100644 include/hw/misc/esp32c6_aes.h
+ create mode 100644 include/hw/misc/esp32c6_cache.h
+ create mode 100644 include/hw/misc/esp32c6_i2c_ana_mst.h
+ create mode 100644 include/hw/misc/esp32c6_intpri.h
+ create mode 100644 include/hw/misc/esp32c6_jtag.h
+ create mode 100644 include/hw/misc/esp32c6_lp.h
+ create mode 100644 include/hw/misc/esp32c6_modem.h
+ create mode 100644 include/hw/misc/esp32c6_pcr.h
+ create mode 100644 include/hw/misc/esp32c6_reg.h
+ create mode 100644 include/hw/misc/esp32c6_rsa.h
+ create mode 100644 include/hw/misc/esp32c6_sha.h
+ create mode 100644 include/hw/misc/esp32c6_spi_mem.h
+ create mode 100644 include/hw/misc/esp_ecc.h
+ create mode 100644 include/hw/misc/esp_ecc_mpi.h
+ create mode 100644 include/hw/nvram/esp32c6_efuse.h
+ create mode 100644 include/hw/riscv/esp32c6_clk.h
+ create mode 100644 include/hw/riscv/esp32c6_intmatrix.h
+ create mode 100644 include/hw/ssi/esp32c6_spi.h
+ create mode 100644 include/hw/timer/esp32c6_systimer.h
+ create mode 100644 include/hw/timer/esp32c6_timg.h
+
+diff --git a/hw/char/esp32c3_uart.c b/hw/char/esp32c3_uart.c
+index d7bd32d..590c73e 100644
+--- a/hw/char/esp32c3_uart.c
++++ b/hw/char/esp32c3_uart.c
+@@ -28,6 +28,18 @@ static uint64_t esp32c3_uart_read(void *opaque, hwaddr addr, unsigned int size)
+     ESP32C3UARTState *s = ESP32C3_UART(opaque);
+     uint32_t r = 0;
+ 
++    if (class->rxd_cnt_reg) {
++        /* ESP32-C6 layout. The ROM polls RXD_CNT for the edge count while it detects
++         * the baud rate. 0x78 is NEGPULSE there, not CLK_CONF (the clock source and
++         * divider live in PCR). */
++        if (addr >= UART_REG_CNT * sizeof(uint32_t)) {
++            return addr == class->rxd_cnt_reg ? s->parent.reg[R_UART_RXD_CNT] : 0;
++        }
++        if (addr == A_ESP32C3_UART_CLK_CONF) {
++            return 0;
++        }
++    }
++
+     switch (addr)
+     {
+     case A_ESP32C3_UART_CONF1:
+@@ -76,6 +88,30 @@ static void esp32c3_uart_write(void *opaque, hwaddr addr,
+     ESP32C3UARTState *s = ESP32C3_UART(opaque);
+     uint32_t autobaud = 0;
+ 
++    if (class->rxd_cnt_reg) {
++        /* ESP32-C6 layout: AUTOBAUD_EN is bit 19 of CONF0, the clock source and
++         * divider are in PCR (not modelled: take the default 80 MHz PLL_F80M source
++         * with no divider for the baud rate the host is told about). */
++        if (addr >= UART_REG_CNT * sizeof(uint32_t) || addr == A_ESP32C3_UART_CLK_CONF) {
++            return;
++        }
++        if (addr == A_ESP32C3_UART_CONF0) {
++            autobaud = FIELD_EX32(value, ESP32C6_UART_CONF0_SYNC, AUTOBAUD_EN) ? 1 : 0;
++            class->parent_uart_write(opaque, ESP32_UART_AUTOBAUD, autobaud, sizeof(uint32_t));
++            s->parent.reg[addr / 4] = value;
++            return;
++        }
++        if (addr == A_UART_CLKDIV) {
++            s->parent.reg[addr / 4] = value;
++            unsigned clkdiv = (FIELD_EX32(value, ESP32C3_UART_CLKDIV, CLKDIV) << 4) +
++                               FIELD_EX32(value, ESP32C3_UART_CLKDIV, CLKDIV_FRAG);
++            if (clkdiv != 0) {
++                s->parent.baud_rate = (unsigned) ((80000000ULL << 4) / clkdiv);
++            }
++            return;
++        }
++    }
++
+     /* UART_RXD_CNT_REG register is not at the same address on the ESP32 and ESP32-C3, so make the
+      * the translation here. */
+     switch (addr) {
+@@ -144,6 +180,12 @@ static void esp32c3_uart_init(Object *obj)
+ {
+     /* No need to call parent's class function, this is done automatically by the QOM, even before
+      * calling the current function. */
++    ESP32C3UARTClass *class = ESP32C3_UART_GET_CLASS(obj);
++    ESP32UARTState *s = ESP32_UART(obj);
++
++    if (class->rxd_cnt_reg) {
++        memory_region_set_size(&s->iomem, class->rxd_cnt_reg + sizeof(uint32_t));
++    }
+ }
+ 
+ 
+diff --git a/hw/char/esp32c6_uart.c b/hw/char/esp32c6_uart.c
+new file mode 100644
+index 0000000..7dcb4ac
+--- /dev/null
++++ b/hw/char/esp32c6_uart.c
+@@ -0,0 +1,37 @@
++/*
++ * ESP32-C6 UART emulation
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/char/esp32c6_uart.h"
++
++static void esp32c6_uart_init(Object *obj)
++{
++}
++
++static void esp32c6_uart_class_init(ObjectClass *klass, void *data)
++{
++    ESP32C3_UART_CLASS(klass)->rxd_cnt_reg = ESP32C6_UART_RXD_CNT_REG;
++}
++
++static const TypeInfo esp32c6_uart_info = {
++    .name = TYPE_ESP32C6_UART,
++    .parent = TYPE_ESP32C3_UART,
++    .instance_size = sizeof(ESP32C6UARTState),
++    .instance_init = esp32c6_uart_init,
++    .class_init = esp32c6_uart_class_init,
++    .class_size = sizeof(ESP32C6UARTClass),
++};
++
++static void esp32c6_uart_register_types(void)
++{
++    type_register_static(&esp32c6_uart_info);
++}
++
++type_init(esp32c6_uart_register_types)
+diff --git a/hw/char/meson.build b/hw/char/meson.build
+index cceb3c5..7c777c1 100644
+--- a/hw/char/meson.build
++++ b/hw/char/meson.build
+@@ -35,6 +35,7 @@ system_ss.add(when: 'CONFIG_STM32L4X5_USART', if_true: files('stm32l4x5_usart.c'
+ system_ss.add(when: 'CONFIG_MCHP_PFSOC_MMUART', if_true: files('mchp_pfsoc_mmuart.c'))
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_uart.c'))
+ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp32_uart.c', 'esp32c3_uart.c'))
++system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp32c6_uart.c'))
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32_uart.c', 'esp32s3_uart.c'))
+ system_ss.add(when: 'CONFIG_HTIF', if_true: files('riscv_htif.c'))
+ system_ss.add(when: 'CONFIG_GOLDFISH_TTY', if_true: files('goldfish_tty.c'))
+diff --git a/hw/dma/esp32c6_gdma.c b/hw/dma/esp32c6_gdma.c
+new file mode 100644
+index 0000000..d9045d9
+--- /dev/null
++++ b/hw/dma/esp32c6_gdma.c
+@@ -0,0 +1,36 @@
++/*
++ * ESP32-C6 GDMA
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "hw/dma/esp32c6_gdma.h"
++
++static void esp32c6_gdma_init(Object *obj)
++{
++}
++
++static void esp32c6_gdma_class_init(ObjectClass *klass, void *data)
++{
++    ESP_GDMA_CLASS(klass)->ram_addr = 0x40800000;
++}
++
++static const TypeInfo esp32c6_gdma_info = {
++    .name = TYPE_ESP32C6_GDMA,
++    .parent = TYPE_ESP32C3_GDMA,
++    .instance_size = sizeof(ESP32C6GdmaState),
++    .instance_init = esp32c6_gdma_init,
++    .class_init = esp32c6_gdma_class_init,
++    .class_size = sizeof(ESP32C6GdmaClass),
++};
++
++static void esp32c6_gdma_register_types(void)
++{
++    type_register_static(&esp32c6_gdma_info);
++}
++
++type_init(esp32c6_gdma_register_types)
+diff --git a/hw/dma/esp_gdma.c b/hw/dma/esp_gdma.c
+index 6640fca..9dd53b5 100644
+--- a/hw/dma/esp_gdma.c
++++ b/hw/dma/esp_gdma.c
+@@ -252,7 +252,7 @@ static void esp_gdma_get_restart_buffer(ESPGdmaState *s, uint32_t chan, uint32_t
+     DmaConfigState* state = &s->ch_conf[dir][chan];
+     // GdmaLinkedList* list = NULL;
+     /* The next node to use is taken from state->state's lowest 18 bit. Append it to the DRAM address */
+-    const uint32_t dram_upper_bits = ESP_GDMA_RAM_ADDR & (~R_GDMA_OUT_STATE_LINK_DSCR_ADDR_MASK);
++    const uint32_t dram_upper_bits = ESP_GDMA_GET_CLASS(s)->ram_addr & (~R_GDMA_OUT_STATE_LINK_DSCR_ADDR_MASK);
+     const uint32_t guest_addr = dram_upper_bits | FIELD_EX32(state->state, GDMA_OUT_STATE, LINK_DSCR_ADDR);
+ 
+     *out = guest_addr;
+@@ -304,7 +304,7 @@ bool esp_gdma_read_channel(ESPGdmaState *s, uint32_t chan, uint8_t* buffer, uint
+                                              R_GDMA_INTERRUPT_OUT_EOF_MASK);
+ 
+     /* Get the guest DRAM address */
+-    uint32_t out_addr = ((ESP_GDMA_RAM_ADDR >> 20) << 20) | FIELD_EX32(state->link, GDMA_OUT_LINK, ADDR);
++    uint32_t out_addr = ((ESP_GDMA_GET_CLASS(s)->ram_addr >> 20) << 20) | FIELD_EX32(state->link, GDMA_OUT_LINK, ADDR);
+ 
+     /* Boolean to mark whether we need to check the owner for in and out buffers */
+     const bool owner_check_out = FIELD_EX32(state->conf1, GDMA_OUT_CONF1, CHECK_OWNER);
+@@ -417,7 +417,7 @@ bool esp_gdma_write_channel(ESPGdmaState *s, uint32_t chan, uint8_t* buffer, uin
+                                              R_GDMA_INTERRUPT_IN_SUC_EOF_MASK);
+ 
+     /* Get highest 12 bits of the DRAM address */
+-    uint32_t in_addr = ((ESP_GDMA_RAM_ADDR >> 20) << 20) | FIELD_EX32(state->link, GDMA_IN_LINK, ADDR);
++    uint32_t in_addr = ((ESP_GDMA_GET_CLASS(s)->ram_addr >> 20) << 20) | FIELD_EX32(state->link, GDMA_IN_LINK, ADDR);
+ 
+     /* Boolean to mark whether we need to check the owner for in buffers */
+     const bool owner_check_in = FIELD_EX32(state->conf1, GDMA_IN_CONF1, CHECK_OWNER);
+@@ -563,7 +563,7 @@ static void esp_gdma_check_and_start_mem_transfer(ESPGdmaState *s, uint32_t chan
+                               R_GDMA_INTERRUPT_OUT_EOF_MASK  );
+ 
+         /* Get highest 12 bits of the DRAM address */
+-        const uint32_t high = (ESP_GDMA_RAM_ADDR >> 20) << 20;
++        const uint32_t high = (ESP_GDMA_GET_CLASS(s)->ram_addr >> 20) << 20;
+ 
+         /* TODO: in an inlink, when burst mode is enabled, size and buffer address must be word-aligned. */
+         /* If a start was performed, the first descriptor address to process is in DMA_OUT_LINK_CHn register,
+@@ -1000,7 +1000,9 @@ static void esp_gdma_class_init(ObjectClass *klass, void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+     ResettableClass *rc = RESETTABLE_CLASS(klass);
++    ESPGdmaClass *gdma = ESP_GDMA_CLASS(klass);
+ 
++    gdma->ram_addr = ESP_GDMA_RAM_ADDR;
+     rc->phases.hold = esp_gdma_reset_hold;
+     dc->realize = esp_gdma_realize;
+     device_class_set_props(dc, esp_gdma_properties);
+@@ -1011,6 +1013,7 @@ static const TypeInfo esp_gdma_info = {
+         .parent = TYPE_SYS_BUS_DEVICE,
+         .instance_size = sizeof(ESPGdmaState),
+         .instance_init = esp_gdma_init,
++        .class_size = sizeof(ESPGdmaClass),
+         .class_init = esp_gdma_class_init,
+         .abstract = true,
+ };
+diff --git a/hw/dma/meson.build b/hw/dma/meson.build
+index 47ed43d..0b51b8d 100644
+--- a/hw/dma/meson.build
++++ b/hw/dma/meson.build
+@@ -13,4 +13,5 @@ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_dma.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_PDMA', if_true: files('sifive_pdma.c'))
+ system_ss.add(when: 'CONFIG_XLNX_CSU_DMA', if_true: files('xlnx_csu_dma.c'))
+ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp_gdma.c', 'esp32c3_gdma.c'))
++system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp32c6_gdma.c'))
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp_gdma.c', 'esp32s3_gdma.c'))
+diff --git a/hw/gpio/esp32c6_gpio.c b/hw/gpio/esp32c6_gpio.c
+new file mode 100644
+index 0000000..52056ce
+--- /dev/null
++++ b/hw/gpio/esp32c6_gpio.c
+@@ -0,0 +1,38 @@
++/*
++ * ESP32-C6 GPIO emulation
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qapi/error.h"
++#include "hw/gpio/esp32c6_gpio.h"
++
++static void esp32c6_gpio_init(Object *obj)
++{
++    object_property_set_int(obj, "strap_mode", ESP32C6_STRAP_MODE_FLASH_BOOT, &error_fatal);
++}
++
++static void esp32c6_gpio_class_init(ObjectClass *klass, void *data)
++{
++}
++
++static const TypeInfo esp32c6_gpio_info = {
++    .name = TYPE_ESP32C6_GPIO,
++    .parent = TYPE_ESP32C3_GPIO,
++    .instance_size = sizeof(ESP32C6GPIOState),
++    .instance_init = esp32c6_gpio_init,
++    .class_init = esp32c6_gpio_class_init,
++    .class_size = sizeof(ESP32C6GPIOClass),
++};
++
++static void esp32c6_gpio_register_types(void)
++{
++    type_register_static(&esp32c6_gpio_info);
++}
++
++type_init(esp32c6_gpio_register_types)
+diff --git a/hw/gpio/meson.build b/hw/gpio/meson.build
+index 3bc007a..a329c07 100644
+--- a/hw/gpio/meson.build
++++ b/hw/gpio/meson.build
+@@ -20,5 +20,6 @@ system_ss.add(when: 'CONFIG_SIFIVE_GPIO', if_true: files('sifive_gpio.c'))
+ system_ss.add(when: 'CONFIG_STM32_GPIO', if_true: files('stm32_gpio.c'))
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_gpio.c'))
+ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp32_gpio.c', 'esp32c3_gpio.c'))
++system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp32c6_gpio.c'))
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32_gpio.c', 'esp32s3_gpio.c'))
+ system_ss.add(when: 'CONFIG_PCF8574', if_true: files('pcf8574.c'))
+diff --git a/hw/misc/esp32c6_aes.c b/hw/misc/esp32c6_aes.c
+new file mode 100644
+index 0000000..1070480
+--- /dev/null
++++ b/hw/misc/esp32c6_aes.c
+@@ -0,0 +1,25 @@
++/*
++ * ESP32-C6 AES accelerator, also used by ESP32-C5, ESP32-H2 and ESP32-H4
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ *
++ * Velxio: only the ESP32-C6 type (the ESP32-P4 variant needs the GCM mode
++ * of a newer esp_aes.c).
++ */
++#include "qemu/osdep.h"
++#include "hw/misc/esp32c6_aes.h"
++
++static const TypeInfo esp32c6_aes_types[] = {
++    {
++        .name = TYPE_ESP32C6_AES,
++        .parent = TYPE_ESP_AES,
++        .instance_size = sizeof(ESP32C6AesState),
++        .class_size = sizeof(ESP32C6AesClass),
++    },
++};
++
++DEFINE_TYPES(esp32c6_aes_types)
+diff --git a/hw/misc/esp32c6_cache.c b/hw/misc/esp32c6_cache.c
+new file mode 100644
+index 0000000..a15e32d
+--- /dev/null
++++ b/hw/misc/esp32c6_cache.c
+@@ -0,0 +1,202 @@
++/*
++ * ESP32-C6 Cache (EXTMEM) controller emulation
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "hw/hw.h"
++#include "hw/sysbus.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "hw/misc/esp32c6_cache.h"
++
++
++#define CACHE_DEBUG      0
++#define CACHE_WARNING    0
++
++
++static uint64_t esp32c6_cache_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    ESP32C6CacheState *s = ESP32C6_CACHE(opaque);
++    const hwaddr index = ESP32C6_CACHE_REG_IDX(addr);
++    uint64_t r = 0;
++
++    if (addr & 0x3) {
++        error_report("[QEMU] unaligned access to the C6 cache registers");
++    }
++
++    switch (addr) {
++        case A_EXTMEM_C6_L1_CACHE_CTRL:
++            r = s->icache_enable;
++            break;
++
++        case A_EXTMEM_C6_L1_CACHE_FREEZE_CTRL:
++            /* Return stored value which tracks FREEZE_EN -> FREEZE_DONE */
++            r = s->regs[index];
++            break;
++
++        case A_EXTMEM_C6_L1_CACHE_SYNC_CTRL:
++            /* Report SYNC operation as completed immediately */
++            r = R_EXTMEM_C6_L1_CACHE_SYNC_CTRL_DONE_MASK;
++            break;
++
++        case A_EXTMEM_C6_L1_CACHE_PRELOAD_CTRL:
++            /* Report PRELOAD operation as completed immediately */
++            r = R_EXTMEM_C6_L1_CACHE_PRELOAD_CTRL_DONE_MASK;
++            break;
++
++        case A_EXTMEM_C6_L1_CACHE_AUTOLOAD_CTRL:
++            /* Report AUTOLOAD operation as completed immediately */
++            r = R_EXTMEM_C6_L1_CACHE_AUTOLOAD_CTRL_DONE_MASK;
++            break;
++
++        default:
++#if CACHE_WARNING
++            warn_report("[C6-CACHE] Unsupported read to 0x%lx", addr);
++#endif
++            break;
++    }
++
++#if CACHE_DEBUG
++    info_report("[C6-CACHE] Reading 0x%lx (0x%lx)", addr, r);
++#endif
++
++    return r;
++}
++
++
++static void esp32c6_cache_write(void *opaque, hwaddr addr, uint64_t value,
++                                unsigned int size)
++{
++    ESP32C6CacheState *s = ESP32C6_CACHE(opaque);
++    const hwaddr index = ESP32C6_CACHE_REG_IDX(addr);
++
++    if (index < ESP32C6_CACHE_REG_COUNT) {
++        switch (addr) {
++            case A_EXTMEM_C6_L1_CACHE_CTRL:
++                s->icache_enable = value & 1;
++                break;
++
++            case A_EXTMEM_C6_L1_CACHE_FREEZE_CTRL:
++                s->regs[index] = value;
++                if (FIELD_EX32(value, EXTMEM_C6_L1_CACHE_FREEZE_CTRL, EN)) {
++                    s->regs[index] = FIELD_DP32(s->regs[index],
++                                                EXTMEM_C6_L1_CACHE_FREEZE_CTRL,
++                                                DONE, 1);
++                } else {
++                    s->regs[index] = FIELD_DP32(s->regs[index],
++                                                EXTMEM_C6_L1_CACHE_FREEZE_CTRL,
++                                                DONE, 0);
++                }
++                break;
++
++            default:
++                s->regs[index] = value;
++                break;
++        }
++    }
++
++#if CACHE_DEBUG
++    info_report("[C6-CACHE] Writing 0x%lx = %08lx", addr, value);
++#endif
++}
++
++
++static const MemoryRegionOps esp32c6_cache_ops = {
++    .read  = esp32c6_cache_read,
++    .write = esp32c6_cache_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++
++static bool esp32c6_cache_mem_accepts(void *opaque, hwaddr addr,
++                                      unsigned size, bool is_write,
++                                      MemTxAttrs attrs)
++{
++    /* Only accept READ access to the cache memory regions */
++    return !is_write;
++}
++
++static const MemoryRegionOps esp32c6_cache_mem_ops = {
++    .write = NULL,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.accepts = esp32c6_cache_mem_accepts,
++};
++
++
++static void esp32c6_cache_reset_hold(Object *obj, ResetType type)
++{
++    ESP32C6CacheState *s = ESP32C6_CACHE(obj);
++    memset(s->regs, 0, sizeof(s->regs));
++}
++
++
++static void esp32c6_cache_realize(DeviceState *dev, Error **errp)
++{
++    ESP32C6CacheState *s = ESP32C6_CACHE(dev);
++
++    /* Initialize the unified cache area (data and instruction share the same
++     * region on ESP32-C6) */
++    if (s->cache_base == 0) {
++        s->cache_base = ESP32C6_CACHE_BASE;
++    }
++    memory_region_init_rom_device(&s->cache, OBJECT(s),
++                                  &esp32c6_cache_mem_ops, s,
++                                  "cpu0-cache", ESP32C6_EXTMEM_REGION_SIZE,
++                                  &error_abort);
++
++    /* Initialize registers */
++    esp32c6_cache_reset_hold(OBJECT(dev), RESET_TYPE_COLD);
++}
++
++
++static void esp32c6_cache_init(Object *obj)
++{
++    ESP32C6CacheState *s = ESP32C6_CACHE(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp32c6_cache_ops, s,
++                          TYPE_ESP32C6_CACHE, ESP32C6_CACHE_IO_SIZE);
++
++    sysbus_init_mmio(sbd, &s->iomem);
++}
++
++
++static Property esp32c6_cache_properties[] = {
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void esp32c6_cache_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    rc->phases.hold = esp32c6_cache_reset_hold;
++    dc->realize = esp32c6_cache_realize;
++    device_class_set_props(dc, esp32c6_cache_properties);
++}
++
++static const TypeInfo esp32c6_cache_info = {
++    .name = TYPE_ESP32C6_CACHE,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(ESP32C6CacheState),
++    .instance_init = esp32c6_cache_init,
++    .class_init = esp32c6_cache_class_init,
++};
++
++static void esp32c6_cache_register_types(void)
++{
++    type_register_static(&esp32c6_cache_info);
++}
++
++type_init(esp32c6_cache_register_types)
+diff --git a/hw/misc/esp32c6_i2c_ana_mst.c b/hw/misc/esp32c6_i2c_ana_mst.c
+new file mode 100644
+index 0000000..c6bbc3d
+--- /dev/null
++++ b/hw/misc/esp32c6_i2c_ana_mst.c
+@@ -0,0 +1,153 @@
++/*
++ * ESP32-C6 I2C Analog Master controller emulation
++ *
++ * The I2C Analog Master is a single-register interface used by IDF/ROM to
++ * read and write the analog blocks (BBPLL, RTC LDOs, ...) over an internal
++ * I2C bus. A 32-bit transaction word selects a target block, register
++ * offset, write data and a write-enable strobe; on read, the target byte
++ * is returned in bits [23:16].
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/sysbus.h"
++#include "hw/registerfields.h"
++#include "hw/misc/esp32c6_i2c_ana_mst.h"
++
++/* ======================================================================
++ * ESP32-C6 MODEM_LPCON / I2C analog master register layout.
++ * From ESP-IDF: components/soc/esp32c6/register/soc/modem_lpcon_reg.h.
++ * ====================================================================== */
++
++REG32(I2C0_CTRL, 0x00)
++    FIELD(I2C0_CTRL, BLOCK,    0,  8)   /* analog block address */
++    FIELD(I2C0_CTRL, REG_ADDR, 8,  8)   /* register offset within the block */
++    FIELD(I2C0_CTRL, WRDATA,   16, 8)   /* data to write */
++    FIELD(I2C0_CTRL, WRITE,    24, 1)   /* 1 = write transaction */
++REG32(I2C1_CTRL, 0x04)
++    FIELD(I2C1_CTRL, BLOCK,    0,  8)
++    FIELD(I2C1_CTRL, REG_ADDR, 8,  8)
++    FIELD(I2C1_CTRL, WRDATA,   16, 8)
++    FIELD(I2C1_CTRL, WRITE,    24, 1)
++REG32(ANA_CONF0, 0x18)
++    FIELD(ANA_CONF0, BBPLL_CAL_DONE, 24, 1) /* poll-ready bit returned to IDF */
++
++/* ----------------------------------------------------------------------
++ * Helpers operating on a 32-bit I2C transaction word.
++ * ---------------------------------------------------------------------- */
++
++static uint32_t i2c_ana_read_value(ESP32C6I2cAnaMstState *s, uint32_t ctrl)
++{
++    const uint8_t block    = FIELD_EX32(ctrl, I2C0_CTRL, BLOCK);
++    const uint8_t reg_addr = FIELD_EX32(ctrl, I2C0_CTRL, REG_ADDR);
++    return (uint32_t)s->regs[block][reg_addr & 0x0F]
++           << R_I2C0_CTRL_WRDATA_SHIFT;
++}
++
++static void i2c_ana_write_value(ESP32C6I2cAnaMstState *s, uint32_t ctrl)
++{
++    if (!FIELD_EX32(ctrl, I2C0_CTRL, WRITE)) {
++        return;
++    }
++    const uint8_t block    = FIELD_EX32(ctrl, I2C0_CTRL, BLOCK);
++    const uint8_t reg_addr = FIELD_EX32(ctrl, I2C0_CTRL, REG_ADDR);
++    const uint8_t data     = FIELD_EX32(ctrl, I2C0_CTRL, WRDATA);
++    s->regs[block][reg_addr & 0x0F] = data;
++}
++
++static uint64_t esp32c6_i2c_ana_mst_read(void *opaque, hwaddr addr,
++                                          unsigned int size)
++{
++    ESP32C6I2cAnaMstState *s = ESP32C6_I2C_ANA_MST(opaque);
++
++    switch (addr) {
++    case A_I2C0_CTRL:
++        return i2c_ana_read_value(s, s->i2c0_ctrl);
++
++    case A_I2C1_CTRL:
++        return i2c_ana_read_value(s, s->i2c1_ctrl);
++
++    case A_ANA_CONF0:
++        /* IDF/ROM polls this bit to confirm BBPLL calibration is finished;
++         * we don't model the calibration delay so report it as done. */
++        return R_ANA_CONF0_BBPLL_CAL_DONE_MASK;
++
++    default:
++        return 0;
++    }
++}
++
++static void esp32c6_i2c_ana_mst_write(void *opaque, hwaddr addr,
++                                       uint64_t value, unsigned int size)
++{
++    ESP32C6I2cAnaMstState *s = ESP32C6_I2C_ANA_MST(opaque);
++    const uint32_t val32 = (uint32_t)value;
++
++    switch (addr) {
++    case A_I2C0_CTRL:
++        s->i2c0_ctrl = val32;
++        i2c_ana_write_value(s, val32);
++        break;
++
++    case A_I2C1_CTRL:
++        s->i2c1_ctrl = val32;
++        i2c_ana_write_value(s, val32);
++        break;
++
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps esp32c6_i2c_ana_mst_ops = {
++    .read  = esp32c6_i2c_ana_mst_read,
++    .write = esp32c6_i2c_ana_mst_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void esp32c6_i2c_ana_mst_init(Object *obj)
++{
++    ESP32C6I2cAnaMstState *s = ESP32C6_I2C_ANA_MST(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp32c6_i2c_ana_mst_ops, s,
++                          TYPE_ESP32C6_I2C_ANA_MST, ESP32C6_I2C_ANA_MST_IO_SIZE);
++
++    sysbus_init_mmio(sbd, &s->iomem);
++}
++
++static void esp32c6_i2c_ana_mst_realize(DeviceState *dev, Error **errp)
++{
++    ESP32C6I2cAnaMstState *s = ESP32C6_I2C_ANA_MST(dev);
++
++    s->regs[0x61][3] = 0x09;
++    s->regs[0x66][8] = 0xC0;
++}
++
++static void esp32c6_i2c_ana_mst_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = esp32c6_i2c_ana_mst_realize;
++}
++
++static const TypeInfo esp32c6_i2c_ana_mst_info = {
++    .name = TYPE_ESP32C6_I2C_ANA_MST,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(ESP32C6I2cAnaMstState),
++    .instance_init = esp32c6_i2c_ana_mst_init,
++    .class_init = esp32c6_i2c_ana_mst_class_init,
++};
++
++static void esp32c6_i2c_ana_mst_register_types(void)
++{
++    type_register_static(&esp32c6_i2c_ana_mst_info);
++}
++
++type_init(esp32c6_i2c_ana_mst_register_types)
+diff --git a/hw/misc/esp32c6_intpri.c b/hw/misc/esp32c6_intpri.c
+new file mode 100644
+index 0000000..b0721b2
+--- /dev/null
++++ b/hw/misc/esp32c6_intpri.c
+@@ -0,0 +1,101 @@
++/*
++ * ESP32-C6 INTPRI — software-triggered cross-core interrupts
++ *
++ * Handles the CPU_INTR_FROM_CPU_x registers that FreeRTOS uses to trigger
++ * software interrupts for context switching.  These registers sit in the
++ * INTPRI block at offsets 0x90..0x9C on the C6.
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/irq.h"
++#include "hw/misc/esp32c6_intpri.h"
++
++#define FROM_CPU_OFF  0x90
++
++static uint64_t esp32c6_intpri_read(void *opaque, hwaddr addr,
++                                    unsigned int size)
++{
++    ESP32C6IntpriState *s = ESP32C6_INTPRI(opaque);
++
++    if (addr >= FROM_CPU_OFF &&
++        addr < FROM_CPU_OFF + ESP32C6_INTPRI_CPU_INTR_COUNT * 4) {
++        uint32_t idx = (addr - FROM_CPU_OFF) / 4;
++        return (s->levels >> idx) & 1;
++    }
++    return 0;
++}
++
++static void esp32c6_intpri_write(void *opaque, hwaddr addr, uint64_t value,
++                                 unsigned int size)
++{
++    ESP32C6IntpriState *s = ESP32C6_INTPRI(opaque);
++
++    if (addr >= FROM_CPU_OFF &&
++        addr < FROM_CPU_OFF + ESP32C6_INTPRI_CPU_INTR_COUNT * 4) {
++        uint32_t idx = (addr - FROM_CPU_OFF) / 4;
++        if (value & 1) {
++            s->levels |= BIT(idx);
++            qemu_set_irq(s->irqs[idx], 1);
++        } else {
++            s->levels &= ~BIT(idx);
++            qemu_set_irq(s->irqs[idx], 0);
++        }
++    }
++}
++
++static const MemoryRegionOps esp32c6_intpri_ops = {
++    .read  = esp32c6_intpri_read,
++    .write = esp32c6_intpri_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void esp32c6_intpri_reset_hold(Object *obj, ResetType type)
++{
++    ESP32C6IntpriState *s = ESP32C6_INTPRI(obj);
++    s->levels = 0;
++    for (int i = 0; i < ESP32C6_INTPRI_CPU_INTR_COUNT; i++) {
++        qemu_irq_lower(s->irqs[i]);
++    }
++}
++
++static void esp32c6_intpri_init(Object *obj)
++{
++    ESP32C6IntpriState *s = ESP32C6_INTPRI(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp32c6_intpri_ops, s,
++                          TYPE_ESP32C6_INTPRI, ESP32C6_INTPRI_IO_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++
++    for (int i = 0; i < ESP32C6_INTPRI_CPU_INTR_COUNT; i++) {
++        sysbus_init_irq(sbd, &s->irqs[i]);
++    }
++}
++
++static void esp32c6_intpri_class_init(ObjectClass *klass, void *data)
++{
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++    rc->phases.hold = esp32c6_intpri_reset_hold;
++}
++
++static const TypeInfo esp32c6_intpri_info = {
++    .name          = TYPE_ESP32C6_INTPRI,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(ESP32C6IntpriState),
++    .instance_init = esp32c6_intpri_init,
++    .class_init    = esp32c6_intpri_class_init,
++};
++
++static void esp32c6_intpri_register_types(void)
++{
++    type_register_static(&esp32c6_intpri_info);
++}
++
++type_init(esp32c6_intpri_register_types)
+diff --git a/hw/misc/esp32c6_jtag.c b/hw/misc/esp32c6_jtag.c
+new file mode 100644
+index 0000000..4649b5c
+--- /dev/null
++++ b/hw/misc/esp32c6_jtag.c
+@@ -0,0 +1,118 @@
++/*
++ * ESP32-C6 USB Serial JTAG emulation
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/error-report.h"
++#include "hw/hw.h"
++#include "hw/sysbus.h"
++#include "hw/qdev-properties.h"
++#include "hw/qdev-properties-system.h"
++#include "hw/misc/esp32c6_jtag.h"
++
++
++static uint64_t esp32c6_jtag_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    uint32_t r = 0;
++
++    switch (addr) {
++    case USB_SERIAL_JTAG_EP1_REG:
++        r = 0;
++        break;
++    case USB_SERIAL_JTAG_EP1_CONF_REG:
++        /* SERIAL_IN_EP_DATA_FREE=1: TX FIFO ready to accept data */
++        r = USB_SERIAL_JTAG_SERIAL_IN_EP_DATA_FREE;
++        break;
++    default:
++        break;
++    }
++    return r;
++}
++
++static void esp32c6_jtag_write(void *opaque, hwaddr addr, uint64_t value,
++                               unsigned int size)
++{
++    ESP32C6UsbJtagState *s = ESP32C6_JTAG(opaque);
++
++    switch (addr) {
++    case USB_SERIAL_JTAG_EP1_REG:
++        /* Byte written to UART TX FIFO - forward to chardev */
++        if (qemu_chr_fe_backend_connected(&s->chr)) {
++            uint8_t ch = value & 0xff;
++            qemu_chr_fe_write(&s->chr, &ch, 1);
++        }
++        break;
++    case USB_SERIAL_JTAG_EP1_CONF_REG:
++        /* WR_DONE - no-op, we output immediately on byte write */
++        break;
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps esp32c6_jtag_ops = {
++    .read = esp32c6_jtag_read,
++    .write = esp32c6_jtag_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void esp32c6_jtag_reset_hold(Object *obj, ResetType type)
++{
++    ESP32C6UsbJtagState *s = ESP32C6_JTAG(obj);
++    (void) s;
++}
++
++static void esp32c6_jtag_realize(DeviceState *dev, Error **errp)
++{
++    ESP32C6UsbJtagState *s = ESP32C6_JTAG(dev);
++
++    qemu_chr_fe_set_handlers(&s->chr, NULL, NULL, NULL, NULL, s, NULL, true);
++}
++
++static void esp32c6_jtag_init(Object *obj)
++{
++    ESP32C6UsbJtagState *s = ESP32C6_JTAG(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp32c6_jtag_ops, s,
++                          TYPE_ESP32C6_JTAG, ESP32C6_JTAG_REGS_SIZE);
++
++    sysbus_init_mmio(sbd, &s->iomem);
++}
++
++static Property esp32c6_jtag_properties[] = {
++    DEFINE_PROP_CHR("chardev", ESP32C6UsbJtagState, chr),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void esp32c6_jtag_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    rc->phases.hold = esp32c6_jtag_reset_hold;
++    dc->realize = esp32c6_jtag_realize;
++    device_class_set_props(dc, esp32c6_jtag_properties);
++}
++
++static const TypeInfo esp32c6_jtag_info = {
++    .name = TYPE_ESP32C6_JTAG,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(ESP32C6UsbJtagState),
++    .instance_init = esp32c6_jtag_init,
++    .class_init = esp32c6_jtag_class_init,
++};
++
++static void esp32c6_jtag_register_types(void)
++{
++    type_register_static(&esp32c6_jtag_info);
++}
++
++type_init(esp32c6_jtag_register_types)
+diff --git a/hw/misc/esp32c6_lp.c b/hw/misc/esp32c6_lp.c
+new file mode 100644
+index 0000000..5e70bcb
+--- /dev/null
++++ b/hw/misc/esp32c6_lp.c
+@@ -0,0 +1,170 @@
++/*
++ * ESP32-C6 LP (Low Power) domain controller emulation
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "hw/sysbus.h"
++#include "hw/registerfields.h"
++#include "hw/irq.h"
++#include "hw/misc/esp32c6_lp.h"
++
++/* ======================================================================
++ * ESP32-C6 LP register layout
++ * From ESP-IDF: components/soc/esp32c6/register/soc/lp_*_reg.h
++ * ====================================================================== */
++
++/* LP CLKRST sub-block: 0x0400 - 0x04FF */
++REG32(LP_CLKRST_RESET_CAUSE, 0x0410)
++
++/* LP TIMER sub-block: 0x0C00 - 0x0CFF */
++REG32(LP_TIMER_UPDATE,     0x0C10)
++    FIELD(LP_TIMER_UPDATE, MAIN_TIMER_UPDATE, 28, 1)
++REG32(LP_TIMER_COUNTER_LO, 0x0C14)
++REG32(LP_TIMER_COUNTER_HI, 0x0C18)
++
++/* LP AON sub-block: 0x1000 - 0x10FF */
++REG32(LP_AON_STORE0,         0x1000)
++REG32(LP_AON_STORE4,         0x1010)
++REG32(LP_AON_CPUCORE0_CFG,   0x1038)
++    FIELD(LP_AON_CPUCORE0_CFG, CPU_CORE0_SW_RESET, 28, 1)
++
++/* RTC I2C sub-block: 0x1800 - 0x18FF */
++#define LP_RTC_I2C_BASE  0x1800
++#define LP_RTC_I2C_END   0x1900
++
++/*
++ * The LP timer in the ESP32-C6 is sourced from a slow clock that runs at
++ * roughly 150 kHz (RTC_SLOW_CLK).  One tick therefore takes ~6667 ns
++ * (1 / 150 kHz). We approximate the counter from the QEMU virtual clock
++ * by dividing the elapsed time in ns by this period.
++ */
++#define ESP32C6_LP_TIMER_TICK_NS 6667
++
++static void esp32c6_lp_reset_request(void *opaque, int n, int level)
++{
++    ESP32C6LpState *s = ESP32C6_LP(opaque);
++    assert(n < ESP32C6_RESET_REASON_MAX);
++    if (level) {
++        s->reset_reason = n;
++        qemu_irq_raise(s->cpu_reset);
++    }
++}
++
++static uint64_t esp32c6_lp_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    ESP32C6LpState *s = ESP32C6_LP(opaque);
++
++    switch (addr) {
++    case A_LP_CLKRST_RESET_CAUSE:
++        return s->reset_reason;
++
++    case A_LP_TIMER_COUNTER_LO:
++        return (uint32_t)(s->lp_timer_counter & 0xFFFFFFFF);
++
++    case A_LP_TIMER_COUNTER_HI:
++        return (uint32_t)((s->lp_timer_counter >> 32) & 0xFFFF);
++
++    default:
++        if (addr >= A_LP_AON_STORE0 && addr < A_LP_AON_STORE0 + sizeof(s->aon_store)) {
++            return s->aon_store[(addr - A_LP_AON_STORE0) / 4];
++        }
++        /* The RTC I2C block is accessed during early-boot; return all-ones
++         * so that polling loops checking for "ready" exit promptly. */
++        if (addr >= LP_RTC_I2C_BASE && addr < LP_RTC_I2C_END) {
++            return 0x00FFFFFF;
++        }
++        return 0;
++    }
++}
++
++static void esp32c6_lp_write(void *opaque, hwaddr addr, uint64_t value,
++                              unsigned int size)
++{
++    ESP32C6LpState *s = ESP32C6_LP(opaque);
++
++    switch (addr) {
++    case A_LP_TIMER_UPDATE:
++        if (FIELD_EX32(value, LP_TIMER_UPDATE, MAIN_TIMER_UPDATE)) {
++            s->lp_timer_counter =
++                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / ESP32C6_LP_TIMER_TICK_NS;
++        }
++        break;
++
++    case A_LP_AON_CPUCORE0_CFG:
++        if (FIELD_EX32(value, LP_AON_CPUCORE0_CFG, CPU_CORE0_SW_RESET)) {
++            esp32c6_lp_reset_request(opaque, ESP32C6_CORE_SW, 1);
++        }
++        break;
++
++    default:
++        if (addr >= A_LP_AON_STORE0 && addr < A_LP_AON_STORE0 + sizeof(s->aon_store)) {
++            s->aon_store[(addr - A_LP_AON_STORE0) / 4] = value;
++        }
++        break;
++    }
++}
++
++static const MemoryRegionOps esp32c6_lp_ops = {
++    .read  = esp32c6_lp_read,
++    .write = esp32c6_lp_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void esp32c6_lp_reset_hold(Object *obj, ResetType type)
++{
++    static bool first_boot = true;
++    ESP32C6LpState *s = ESP32C6_LP(obj);
++
++    if (first_boot) {
++        s->reset_reason = ESP32C6_CHIP_POWER_ON;
++        /* Value expected by IDF early-boot code */
++        s->aon_store[(A_LP_AON_STORE4 - A_LP_AON_STORE0) / 4] = 0x00280028;
++        first_boot = false;
++    }
++
++    qemu_irq_lower(s->cpu_reset);
++}
++
++static void esp32c6_lp_init(Object *obj)
++{
++    ESP32C6LpState *s = ESP32C6_LP(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp32c6_lp_ops, s,
++                          TYPE_ESP32C6_LP, ESP32C6_LP_IO_SIZE);
++
++    sysbus_init_mmio(sbd, &s->iomem);
++    qdev_init_gpio_in(DEVICE(s), esp32c6_lp_reset_request, ESP32C6_RESET_REASON_MAX);
++    qdev_init_gpio_out_named(DEVICE(s), &s->cpu_reset, ESP32C6_LP_RESET_GPIO, 1);
++
++    s->reset_reason = ESP32C6_CHIP_POWER_ON;
++}
++
++static void esp32c6_lp_class_init(ObjectClass *klass, void *data)
++{
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++    rc->phases.hold = esp32c6_lp_reset_hold;
++}
++
++static const TypeInfo esp32c6_lp_info = {
++    .name = TYPE_ESP32C6_LP,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(ESP32C6LpState),
++    .instance_init = esp32c6_lp_init,
++    .class_init = esp32c6_lp_class_init,
++};
++
++static void esp32c6_lp_register_types(void)
++{
++    type_register_static(&esp32c6_lp_info);
++}
++
++type_init(esp32c6_lp_register_types)
+diff --git a/hw/misc/esp32c6_modem.c b/hw/misc/esp32c6_modem.c
+new file mode 100644
+index 0000000..60eac17
+--- /dev/null
++++ b/hw/misc/esp32c6_modem.c
+@@ -0,0 +1,112 @@
++/*
++ * ESP32-C6 MODEM_LPCON (Modem Low-Power Controller) emulation
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/sysbus.h"
++#include "hw/misc/esp32c6_modem.h"
++
++#define CLK_CONF_OFF            0x18
++#define CLK_CONF_FORCE_ON_OFF   0x1c
++#define RST_CONF_OFF            0x24
++#define MEM_CONF_OFF            0x28
++#define DATE_OFF                0x2c
++
++/*
++ * Clock enable bits that must always read as set.
++ * QEMU does not gate peripheral clocks, so firmware clock assertions
++ * (e.g. regi2c_ctrl_ll_master_is_clock_enabled) must always pass.
++ *   bit 0 – clk_wifipwr_en
++ *   bit 1 – clk_coex_en
++ *   bit 2 – clk_i2c_mst_en
++ *   bit 3 – clk_lp_timer_en
++ */
++#define CLK_CONF_ALWAYS_ON_MASK 0x0000000F
++
++static uint64_t esp32c6_modem_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    ESP32C6ModemState *s = ESP32C6_MODEM(opaque);
++
++    switch (addr) {
++    case CLK_CONF_OFF:
++        return s->clk_conf | CLK_CONF_ALWAYS_ON_MASK;
++    case CLK_CONF_FORCE_ON_OFF:
++        return s->clk_conf_force_on;
++    case RST_CONF_OFF:
++        return s->rst_conf;
++    default:
++        return 0;
++    }
++}
++
++static void esp32c6_modem_write(void *opaque, hwaddr addr, uint64_t value,
++                                unsigned int size)
++{
++    ESP32C6ModemState *s = ESP32C6_MODEM(opaque);
++
++    switch (addr) {
++    case CLK_CONF_OFF:
++        s->clk_conf = (uint32_t)value;
++        break;
++    case CLK_CONF_FORCE_ON_OFF:
++        s->clk_conf_force_on = (uint32_t)value;
++        break;
++    case RST_CONF_OFF:
++        s->rst_conf = (uint32_t)value;
++        break;
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps esp32c6_modem_ops = {
++    .read  = esp32c6_modem_read,
++    .write = esp32c6_modem_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void esp32c6_modem_realize(DeviceState *dev, Error **errp)
++{
++    ESP32C6ModemState *s = ESP32C6_MODEM(dev);
++    /* All modem clocks enabled by default so IDF clock assertions pass */
++    s->clk_conf = 0xFFFFFFFF;
++}
++
++static void esp32c6_modem_init(Object *obj)
++{
++    ESP32C6ModemState *s = ESP32C6_MODEM(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp32c6_modem_ops, s,
++                          TYPE_ESP32C6_MODEM, ESP32C6_MODEM_IO_SIZE);
++
++    sysbus_init_mmio(sbd, &s->iomem);
++}
++
++static void esp32c6_modem_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    dc->realize = esp32c6_modem_realize;
++}
++
++static const TypeInfo esp32c6_modem_info = {
++    .name = TYPE_ESP32C6_MODEM,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(ESP32C6ModemState),
++    .instance_init = esp32c6_modem_init,
++    .class_init = esp32c6_modem_class_init,
++};
++
++static void esp32c6_modem_register_types(void)
++{
++    type_register_static(&esp32c6_modem_info);
++}
++
++type_init(esp32c6_modem_register_types)
+diff --git a/hw/misc/esp32c6_pcr.c b/hw/misc/esp32c6_pcr.c
+new file mode 100644
+index 0000000..68d452e
+--- /dev/null
++++ b/hw/misc/esp32c6_pcr.c
+@@ -0,0 +1,128 @@
++/*
++ * ESP32-C6 PCR (Peripheral Clock and Reset) controller emulation
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/sysbus.h"
++#include "hw/registerfields.h"
++#include "hw/misc/esp32c6_pcr.h"
++#include <stdlib.h>
++#include <time.h>
++
++/* ======================================================================
++ * ESP32-C6 PCR / SYSCON register layout.
++ * From ESP-IDF: components/soc/esp32c6/register/soc/pcr_reg.h
++ *               components/soc/esp32c6/register/soc/syscon_reg.h
++ * ====================================================================== */
++
++REG32(PCR_MSPI_CLK_CONF, 0x01C)
++    FIELD(PCR_MSPI_CLK_CONF, FAST_LS_DIV_NUM, 0,  8)
++    FIELD(PCR_MSPI_CLK_CONF, FAST_HS_DIV_NUM, 8,  8)
++REG32(SYSCON_RND_DATA,   0x0B0)
++REG32(PCR_SYSCLK_CONF,   0x110)
++    FIELD(PCR_SYSCLK_CONF, HS_DIV_NUM,    8,  8)
++    FIELD(PCR_SYSCLK_CONF, SOC_CLK_SEL,   16, 2)
++    FIELD(PCR_SYSCLK_CONF, CLK_XTAL_FREQ, 24, 7)
++REG32(SYSCON_ORIGIN,     0x3F8) /* QEMU magic identifier "QEMU" */
++
++/* SOC_CLK_SEL values (matching IDF's SOC_CPU_CLK_SRC_*) */
++#define PCR_SYSCLK_SEL_PLL  1
++
++/* PCR_MSPI fast-clock configuration: divider 5 (480 MHz PLL / 6 = 80 MHz) */
++#define PCR_MSPI_FAST_HS_DIV_DEFAULT 5
++#define PCR_MSPI_FAST_LS_DIV_DEFAULT 0
++
++/* Crystal frequency reported to IDF (40 MHz) */
++#define PCR_SYSCLK_CRYSTAL_FREQ_MHZ  40
++/* Default high-speed divider value */
++#define PCR_SYSCLK_HS_DIV_DEFAULT    2
++
++/* "QEMU" magic word in little-endian, returned at SYSCON_ORIGIN */
++#define SYSCON_ORIGIN_QEMU_MAGIC     0x51454d55
++
++static uint64_t esp32c6_pcr_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    switch (addr) {
++    case A_PCR_MSPI_CLK_CONF: {
++        uint32_t r = 0;
++        r = FIELD_DP32(r, PCR_MSPI_CLK_CONF, FAST_HS_DIV_NUM,
++                       PCR_MSPI_FAST_HS_DIV_DEFAULT);
++        r = FIELD_DP32(r, PCR_MSPI_CLK_CONF, FAST_LS_DIV_NUM,
++                       PCR_MSPI_FAST_LS_DIV_DEFAULT);
++        return r;
++    }
++
++    case A_SYSCON_RND_DATA: {
++        static bool init;
++        if (!init) {
++            srand(time(NULL));
++            init = true;
++        }
++        return rand();
++    }
++
++    case A_PCR_SYSCLK_CONF: {
++        uint32_t r = 0;
++        r = FIELD_DP32(r, PCR_SYSCLK_CONF, CLK_XTAL_FREQ,
++                       PCR_SYSCLK_CRYSTAL_FREQ_MHZ);
++        r = FIELD_DP32(r, PCR_SYSCLK_CONF, SOC_CLK_SEL, PCR_SYSCLK_SEL_PLL);
++        r = FIELD_DP32(r, PCR_SYSCLK_CONF, HS_DIV_NUM,
++                       PCR_SYSCLK_HS_DIV_DEFAULT);
++        return r;
++    }
++
++    case A_SYSCON_ORIGIN:
++        return SYSCON_ORIGIN_QEMU_MAGIC;
++
++    default:
++        return 0;
++    }
++}
++
++static void esp32c6_pcr_write(void *opaque, hwaddr addr, uint64_t value,
++                              unsigned int size)
++{
++}
++
++static const MemoryRegionOps esp32c6_pcr_ops = {
++    .read  = esp32c6_pcr_read,
++    .write = esp32c6_pcr_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void esp32c6_pcr_init(Object *obj)
++{
++    ESP32C6PcrState *s = ESP32C6_PCR(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp32c6_pcr_ops, s,
++                          TYPE_ESP32C6_PCR, ESP32C6_PCR_IO_SIZE);
++
++    sysbus_init_mmio(sbd, &s->iomem);
++}
++
++static void esp32c6_pcr_class_init(ObjectClass *klass, void *data)
++{
++}
++
++static const TypeInfo esp32c6_pcr_info = {
++    .name = TYPE_ESP32C6_PCR,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(ESP32C6PcrState),
++    .instance_init = esp32c6_pcr_init,
++    .class_init = esp32c6_pcr_class_init,
++};
++
++static void esp32c6_pcr_register_types(void)
++{
++    type_register_static(&esp32c6_pcr_info);
++}
++
++type_init(esp32c6_pcr_register_types)
+diff --git a/hw/misc/esp32c6_rsa.c b/hw/misc/esp32c6_rsa.c
+new file mode 100644
+index 0000000..166e3c1
+--- /dev/null
++++ b/hw/misc/esp32c6_rsa.c
+@@ -0,0 +1,46 @@
++/*
++ * RSA accelerator of ESP32-C6, also used by ESP32-C5 and ESP32-H2, and of ESP32-P4
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "hw/misc/esp32c6_rsa.h"
++
++static void esp32c6_rsa_class_init(ObjectClass *klass, void *data)
++{
++    ESPRsaClass *class = ESP_RSA_CLASS(klass);
++
++    class->rsa_mem_blk_size = ESP32C6_RSA_MEM_BLK_SIZE;
++    class->date = ESP32C6_RSA_DATE_REG_VALUE;
++}
++
++static void esp32p4_rsa_class_init(ObjectClass *klass, void *data)
++{
++    ESPRsaClass *class = ESP_RSA_CLASS(klass);
++
++    class->rsa_mem_blk_size = ESP32P4_RSA_MEM_BLK_SIZE;
++    class->date = ESP32C6_RSA_DATE_REG_VALUE;
++}
++
++static const TypeInfo esp32c6_rsa_types[] = {
++    {
++        .name = TYPE_ESP32C6_RSA,
++        .parent = TYPE_ESP_RSA,
++        .instance_size = sizeof(ESP32C6RsaState),
++        .class_init = esp32c6_rsa_class_init,
++        .class_size = sizeof(ESP32C6RsaClass),
++    },
++    {
++        .name = TYPE_ESP32P4_RSA,
++        .parent = TYPE_ESP_RSA,
++        .instance_size = sizeof(ESP32C6RsaState),
++        .class_init = esp32p4_rsa_class_init,
++        .class_size = sizeof(ESP32C6RsaClass),
++    },
++};
++
++DEFINE_TYPES(esp32c6_rsa_types)
+diff --git a/hw/misc/esp32c6_sha.c b/hw/misc/esp32c6_sha.c
+new file mode 100644
+index 0000000..2667ed3
+--- /dev/null
++++ b/hw/misc/esp32c6_sha.c
+@@ -0,0 +1,30 @@
++/*
++ * ESP32-C6 SHA accelerator
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "hw/misc/esp32c6_sha.h"
++
++static void esp32c6_sha_class_init(ObjectClass *klass, void *data)
++{
++}
++
++static const TypeInfo esp32c6_sha_info = {
++    .name = TYPE_ESP32C6_SHA,
++    .parent = TYPE_ESP32C3_SHA,
++    .instance_size = sizeof(ESP32C6ShaState),
++    .class_init = esp32c6_sha_class_init,
++    .class_size = sizeof(ESP32C6ShaClass),
++};
++
++static void esp32c6_sha_register_types(void)
++{
++    type_register_static(&esp32c6_sha_info);
++}
++
++type_init(esp32c6_sha_register_types)
+diff --git a/hw/misc/esp32c6_spi_mem.c b/hw/misc/esp32c6_spi_mem.c
+new file mode 100644
+index 0000000..3501197
+--- /dev/null
++++ b/hw/misc/esp32c6_spi_mem.c
+@@ -0,0 +1,176 @@
++/*
++ * ESP32-C6 SPI_MEM (SPI0) controller
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/sysbus.h"
++#include "hw/registerfields.h"
++#include "hw/misc/esp32c6_spi_mem.h"
++#include "sysemu/block-backend-io.h"
++#include "exec/memory.h"
++
++#define SPI_MEM_DEBUG 0
++
++/* ======================================================================
++ * ESP32-C6 SPI_MEM (SPI0) register layout.
++ * From ESP-IDF: components/soc/esp32c6/register/soc/spi_mem_reg.h.
++ * ====================================================================== */
++
++REG32(SPI_MEM_TIMING_CALI,    0x170)
++    FIELD(SPI_MEM_TIMING_CALI, CALI_DONE,   31, 1)
++REG32(SPI_MEM_MMU_ITEM_CONTENT, 0x37C)
++REG32(SPI_MEM_MMU_ITEM_INDEX,   0x380)
++REG32(SPI_MEM_MMU_POWER_CTRL,   0x384)
++    FIELD(SPI_MEM_MMU_POWER_CTRL, FORCE_PU,  2, 1)
++    FIELD(SPI_MEM_MMU_POWER_CTRL, PAGE_SIZE, 3, 2) /* 0=64KB,1=32KB,2=16KB,3=8KB */
++
++static uint32_t esp32c6_spi_mem_page_size(ESP32C6SpiMemState *s)
++{
++    switch (FIELD_EX32(s->mmu_power_ctrl, SPI_MEM_MMU_POWER_CTRL, PAGE_SIZE)) {
++    case 0: return 64 * 1024;
++    case 1: return 32 * 1024;
++    case 2: return 16 * 1024;
++    case 3: return 8  * 1024;
++    default: return 64 * 1024;
++    }
++}
++
++static void esp32c6_spi_mem_load_page(ESP32C6SpiMemState *s, uint32_t entry_index,
++                                      uint32_t mmu_val)
++{
++    if (!s->flash_blk || !s->dcache_mr) {
++        return;
++    }
++    uint32_t page_size = esp32c6_spi_mem_page_size(s);
++    uint32_t virtual_offset = entry_index * page_size;
++    uint8_t *cache_data = ((uint8_t *)memory_region_get_ram_ptr(s->dcache_mr))
++                         + virtual_offset;
++    if (virtual_offset + page_size > memory_region_size(s->dcache_mr)) {
++        return;
++    }
++    if (mmu_val != 0) {
++        uint32_t page_number = mmu_val & C6_MMU_PAGE_NUM_MASK;
++        uint32_t physical_offset = page_number * page_size;
++#if SPI_MEM_DEBUG
++        qemu_log("SPI_MEM: load page entry=%u page=%u flash_off=0x%x virt_off=0x%x page_sz=%u\n",
++                 entry_index, page_number, physical_offset, virtual_offset, page_size);
++#endif
++        blk_pread(s->flash_blk, physical_offset, page_size, cache_data, 0);
++    } else {
++        uint32_t *word_data = (uint32_t *)cache_data;
++        for (uint32_t i = 0; i < page_size / sizeof(uint32_t); i++) {
++            word_data[i] = 0xDEADBEEF;
++        }
++    }
++    memory_region_set_dirty(s->dcache_mr, virtual_offset, page_size);
++}
++
++static uint64_t esp32c6_spi_mem_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    ESP32C6SpiMemState *s = ESP32C6_SPI_MEM(opaque);
++
++    switch (addr) {
++    case A_SPI_MEM_TIMING_CALI:
++        return R_SPI_MEM_TIMING_CALI_CALI_DONE_MASK;
++
++    case A_SPI_MEM_MMU_ITEM_CONTENT:
++        if (s->mmu_item_index < C6_MMU_ENTRY_COUNT) {
++            return s->mmu_entries[s->mmu_item_index];
++        }
++        return 0;
++
++    case A_SPI_MEM_MMU_ITEM_INDEX:
++        return s->mmu_item_index;
++
++    case A_SPI_MEM_MMU_POWER_CTRL:
++        return s->mmu_power_ctrl;
++
++    default:
++        return 0;
++    }
++}
++
++static void esp32c6_spi_mem_write(void *opaque, hwaddr addr, uint64_t value,
++                                  unsigned int size)
++{
++    ESP32C6SpiMemState *s = ESP32C6_SPI_MEM(opaque);
++
++    switch (addr) {
++    case A_SPI_MEM_MMU_ITEM_INDEX:
++        s->mmu_item_index = (uint32_t)value;
++#if SPI_MEM_DEBUG
++        qemu_log("SPI_MEM: set index=%u\n", s->mmu_item_index);
++#endif
++        break;
++
++    case A_SPI_MEM_MMU_ITEM_CONTENT:
++#if SPI_MEM_DEBUG
++        qemu_log("SPI_MEM: write content entry=%u val=0x%x\n",
++                 s->mmu_item_index, (uint32_t)value);
++#endif
++        if (s->mmu_item_index < C6_MMU_ENTRY_COUNT) {
++            s->mmu_entries[s->mmu_item_index] = (uint32_t)value;
++            esp32c6_spi_mem_load_page(s, s->mmu_item_index, (uint32_t)value);
++        }
++        break;
++
++    case A_SPI_MEM_MMU_POWER_CTRL:
++#if SPI_MEM_DEBUG
++        qemu_log("SPI_MEM: set power_ctrl=0x%x (page_size=%u)\n",
++                 (uint32_t)value,
++                 (uint32_t)FIELD_EX32(value, SPI_MEM_MMU_POWER_CTRL, PAGE_SIZE));
++#endif
++        s->mmu_power_ctrl = (uint32_t)value;
++        break;
++
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps esp32c6_spi_mem_ops = {
++    .read  = esp32c6_spi_mem_read,
++    .write = esp32c6_spi_mem_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void esp32c6_spi_mem_init(Object *obj)
++{
++    ESP32C6SpiMemState *s = ESP32C6_SPI_MEM(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp32c6_spi_mem_ops, s,
++                          TYPE_ESP32C6_SPI_MEM, ESP32C6_SPI_MEM_IO_SIZE);
++
++    sysbus_init_mmio(sbd, &s->iomem);
++
++    /* Default: 64 KB pages (PAGE_SIZE field = 0), MMU memory force-powered-up */
++    s->mmu_power_ctrl = R_SPI_MEM_MMU_POWER_CTRL_FORCE_PU_MASK;
++}
++
++static void esp32c6_spi_mem_class_init(ObjectClass *klass, void *data)
++{
++}
++
++static const TypeInfo esp32c6_spi_mem_info = {
++    .name = TYPE_ESP32C6_SPI_MEM,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(ESP32C6SpiMemState),
++    .instance_init = esp32c6_spi_mem_init,
++    .class_init = esp32c6_spi_mem_class_init,
++};
++
++static void esp32c6_spi_mem_register_types(void)
++{
++    type_register_static(&esp32c6_spi_mem_info);
++}
++
++type_init(esp32c6_spi_mem_register_types)
+diff --git a/hw/misc/esp_ecc.c b/hw/misc/esp_ecc.c
+new file mode 100644
+index 0000000..5d72a83
+--- /dev/null
++++ b/hw/misc/esp_ecc.c
+@@ -0,0 +1,326 @@
++/*
++ * ECC accelerator of ESP32-C6 and newer chips
++ *
++ * Models the modes that mbedtls reaches: point multiplication and point
++ * verification. Operations finish at once, so INT_RAW is set when START is
++ * written. The extended modes (Jacobian, point addition, modular arithmetic)
++ * are not modelled.
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "hw/irq.h"
++#include "hw/misc/esp_ecc.h"
++#include "hw/misc/esp_ecc_mpi.h"
++
++#define ECC_MODE_POINT_MUL          0
++#define ECC_MODE_VERIFY             2
++#define ECC_MODE_VERIFY_THEN_MUL    3
++
++enum { PARAM_K, PARAM_PX, PARAM_PY };
++
++const char *esp_ecc_curve_name(uint32_t curve, size_t *len)
++{
++    switch (curve) {
++    case 0:
++        *len = 24;
++        return "NIST P-192";
++    case 1:
++        *len = 32;
++        return "NIST P-256";
++    case 2:
++        *len = 48;
++        return "NIST P-384";
++    default:
++        return NULL;
++    }
++}
++
++gcry_mpi_t esp_ecc_mpi_from_le(const uint32_t *mem, size_t len)
++{
++    uint8_t be[ESP_ECC_MAX_BYTES];
++    gcry_mpi_t value;
++
++    for (size_t i = 0; i < len; i++) {
++        be[len - i - 1] = mem[i / 4] >> (8 * (i % 4));
++    }
++    gcry_mpi_scan(&value, GCRYMPI_FMT_USG, be, len, NULL);
++    return value;
++}
++
++void esp_ecc_mpi_to_le(gcry_mpi_t value, uint32_t *mem, size_t len)
++{
++    uint8_t be[ESP_ECC_MAX_BYTES];
++    size_t written = 0;
++
++    gcry_mpi_print(GCRYMPI_FMT_USG, be, sizeof(be), &written, value);
++    memset(mem, 0, len);
++    for (size_t i = 0; i < written && i < len; i++) {
++        mem[i / 4] |= (uint32_t)be[written - i - 1] << (8 * (i % 4));
++    }
++}
++
++gcry_mpi_point_t esp_ecc_point_from_le(const uint32_t *x, const uint32_t *y, size_t len)
++{
++    return gcry_mpi_point_snatch_set(NULL, esp_ecc_mpi_from_le(x, len),
++                                     esp_ecc_mpi_from_le(y, len),
++                                     gcry_mpi_set_ui(NULL, 1));
++}
++
++static void esp_ecc_update_irq(ESPEccState *s)
++{
++    qemu_set_irq(s->irq, s->int_raw && s->int_ena);
++}
++
++static void esp_ecc_point_mul(ESPEccState *s, gcry_ctx_t ctx, gcry_mpi_point_t point, size_t len)
++{
++    const ESPEccLayout *layout = ESP_ECC_GET_CLASS(s)->layout;
++    gcry_mpi_t k = esp_ecc_mpi_from_le(s->mem[PARAM_K], len);
++    gcry_mpi_point_t result = gcry_mpi_point_new(0);
++    gcry_mpi_t x = gcry_mpi_new(0);
++    gcry_mpi_t y = gcry_mpi_new(0);
++
++    if (layout->mul_small_k_doubles) {
++        gcry_mpi_t order = gcry_mpi_ec_get_mpi("n", ctx, 1);
++
++        if (gcry_mpi_cmp_ui(k, 1) == 0) {
++            gcry_mpi_set_ui(k, 2);
++        } else if (gcry_mpi_cmp(k, order) == 0) {
++            gcry_mpi_sub_ui(k, order, 2);
++        }
++        gcry_mpi_release(order);
++    }
++    gcry_mpi_ec_mul(result, k, point, ctx);
++    if (layout->mul_zero_keeps_point && gcry_mpi_cmp_ui(k, 0) == 0) {
++        /* PX and PY keep their values */
++    } else if (gcry_mpi_ec_get_affine(x, y, result, ctx) == 0) { /* The point at infinity has no affine form */
++        esp_ecc_mpi_to_le(x, s->mem[PARAM_PX], len);
++        esp_ecc_mpi_to_le(y, s->mem[PARAM_PY], len);
++    } else {
++        memset(s->mem[PARAM_PX], 0, len);
++        memset(s->mem[PARAM_PY], 0, len);
++    }
++
++    gcry_mpi_release(y);
++    gcry_mpi_release(x);
++    gcry_mpi_point_release(result);
++    gcry_mpi_release(k);
++}
++
++static void esp_ecc_start(ESPEccState *s)
++{
++    const ESPEccLayout *layout = ESP_ECC_GET_CLASS(s)->layout;
++    const uint32_t mode = extract32(s->conf, layout->work_mode_shift, layout->work_mode_bits);
++    const uint32_t curve = extract32(s->conf, R_ECC_CONF_KEY_LENGTH_SHIFT, layout->key_length_bits);
++    const uint32_t result_bit = BIT(layout->result_shift);
++    gcry_mpi_point_t point;
++    gcry_ctx_t ctx;
++    size_t len = 0;
++    const char *name = esp_ecc_curve_name(curve, &len);
++
++    if (name == NULL) {
++        qemu_log_mask(LOG_UNIMP, "esp_ecc: curve %u is not modelled\n", curve);
++    } else if (mode != ECC_MODE_POINT_MUL && mode != ECC_MODE_VERIFY &&
++               mode != ECC_MODE_VERIFY_THEN_MUL) {
++        qemu_log_mask(LOG_UNIMP, "esp_ecc: work mode %u is not modelled\n", mode);
++    } else if (gcry_mpi_ec_new(&ctx, NULL, name) == 0) {
++        point = esp_ecc_point_from_le(s->mem[PARAM_PX], s->mem[PARAM_PY], len);
++
++        if (mode == ECC_MODE_POINT_MUL) {
++            esp_ecc_point_mul(s, ctx, point, len);
++        } else if (gcry_mpi_ec_curve_point(point, ctx)) {
++            s->conf |= result_bit;
++            if (mode == ECC_MODE_VERIFY_THEN_MUL) {
++                esp_ecc_point_mul(s, ctx, point, len);
++            }
++        } else {
++            s->conf &= ~result_bit;
++        }
++
++        gcry_mpi_point_release(point);
++        gcry_ctx_release(ctx);
++    }
++
++    s->int_raw = true;
++    esp_ecc_update_irq(s);
++}
++
++static uint64_t esp_ecc_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    ESPEccState *s = ESP_ECC(opaque);
++    const ESPEccLayout *layout = ESP_ECC_GET_CLASS(s)->layout;
++
++    switch (addr) {
++    case A_ECC_INT_RAW:
++        return s->int_raw;
++    case A_ECC_INT_ST:
++        return s->int_raw && s->int_ena;
++    case A_ECC_INT_ENA:
++        return s->int_ena;
++    case A_ECC_CONF:
++        return s->conf;
++    case A_ECC_DATE:
++        return layout->date;
++    default:
++        if (addr >= A_ECC_MEM) {
++            const hwaddr offset = addr - A_ECC_MEM;
++            return s->mem[offset / layout->mem_stride][(offset % layout->mem_stride) / 4];
++        }
++        return 0;
++    }
++}
++
++static void esp_ecc_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    ESPEccState *s = ESP_ECC(opaque);
++    const ESPEccLayout *layout = ESP_ECC_GET_CLASS(s)->layout;
++    const uint32_t result_bit = BIT(layout->result_shift);
++
++    switch (addr) {
++    case A_ECC_INT_ENA:
++        s->int_ena = value & 1;
++        esp_ecc_update_irq(s);
++        break;
++    case A_ECC_INT_CLR:
++        if (value & 1) {
++            s->int_raw = false;
++            esp_ecc_update_irq(s);
++        }
++        break;
++    case A_ECC_CONF:
++        /* START and RESET clear themselves, and the result is read-only */
++        s->conf = (s->conf & result_bit) |
++                  (value & ~(result_bit | R_ECC_CONF_START_MASK | R_ECC_CONF_RESET_MASK));
++        if (value & R_ECC_CONF_START_MASK) {
++            esp_ecc_start(s);
++        }
++        break;
++    default:
++        if (addr >= A_ECC_MEM) {
++            const hwaddr offset = addr - A_ECC_MEM;
++            s->mem[offset / layout->mem_stride][(offset % layout->mem_stride) / 4] = value;
++        }
++        break;
++    }
++}
++
++static const MemoryRegionOps esp_ecc_ops = {
++    .read = esp_ecc_read,
++    .write = esp_ecc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void esp_ecc_reset_hold(Object *obj, ResetType type)
++{
++    ESPEccState *s = ESP_ECC(obj);
++
++    s->conf = 0;
++    s->int_raw = false;
++    s->int_ena = false;
++    memset(s->mem, 0, sizeof(s->mem));
++    qemu_irq_lower(s->irq);
++}
++
++static void esp_ecc_init(Object *obj)
++{
++    ESPEccState *s = ESP_ECC(obj);
++    const ESPEccLayout *layout = ESP_ECC_GET_CLASS(s)->layout;
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp_ecc_ops, s, TYPE_ESP_ECC,
++                          A_ECC_MEM + layout->param_count * layout->mem_stride);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_irq(sbd, &s->irq);
++}
++
++static void esp_ecc_class_init(ObjectClass *klass, void *data)
++{
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    rc->phases.hold = esp_ecc_reset_hold;
++}
++
++static void esp_ecc_chip_class_init(ObjectClass *klass, void *data)
++{
++    ESP_ECC_CLASS(klass)->layout = data;
++}
++
++/* The field positions are from soc/<chip>/register/soc/ecc_mult_reg.h in IDF. */
++static const ESPEccLayout esp32c6_ecc_layout = {
++    .key_length_bits = 1,
++    .work_mode_shift = 5,
++    .work_mode_bits = 3,
++    .result_shift = 8,
++    .param_count = 3,
++    .mem_stride = 0x20,
++    .mul_small_k_doubles = true,
++    .date = 0x2201240,
++};
++
++static const ESPEccLayout esp32h2_ecc_layout = {
++    .key_length_bits = 1,
++    .work_mode_shift = 4,
++    .work_mode_bits = 4,
++    .result_shift = 29,
++    .param_count = 6,
++    .mem_stride = 0x20,
++    .date = 0x2207180,
++};
++
++static const ESPEccLayout esp32c61_ecc_layout = {
++    .key_length_bits = 1,
++    .work_mode_shift = 4,
++    .work_mode_bits = 4,
++    .result_shift = 29,
++    .param_count = 6,
++    .mem_stride = 0x20,
++    .mul_zero_keeps_point = true,
++    .date = 0x2401060,
++};
++
++/* ESP32-C5, ESP32-H4 and ESP32-P4 v3 */
++static const ESPEccLayout esp_ecc_p384_layout = {
++    .key_length_bits = 2,
++    .work_mode_shift = 5,
++    .work_mode_bits = 4,
++    .result_shift = 29,
++    .param_count = 6,
++    .mem_stride = 0x30,
++    .date = 0x2408120,
++};
++
++#define ESP_ECC_CHIP(chip_type, chip_layout) {  \
++    .name = chip_type,                          \
++    .parent = TYPE_ESP_ECC,                     \
++    .class_init = esp_ecc_chip_class_init,      \
++    .class_data = (void *)&chip_layout,         \
++}
++
++static const TypeInfo esp_ecc_types[] = {
++    {
++        .name = TYPE_ESP_ECC,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(ESPEccState),
++        .instance_init = esp_ecc_init,
++        .class_init = esp_ecc_class_init,
++        .class_size = sizeof(ESPEccClass),
++        .abstract = true,
++    },
++    ESP_ECC_CHIP(TYPE_ESP32C5_ECC, esp_ecc_p384_layout),
++    ESP_ECC_CHIP(TYPE_ESP32C6_ECC, esp32c6_ecc_layout),
++    ESP_ECC_CHIP(TYPE_ESP32C61_ECC, esp32c61_ecc_layout),
++    ESP_ECC_CHIP(TYPE_ESP32H2_ECC, esp32h2_ecc_layout),
++    ESP_ECC_CHIP(TYPE_ESP32H4_ECC, esp_ecc_p384_layout),
++    ESP_ECC_CHIP(TYPE_ESP32P4_ECC, esp_ecc_p384_layout),
++};
++
++DEFINE_TYPES(esp_ecc_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 5d39cc2..c773ee0 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -182,6 +182,20 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
+   'esp32c3_ledc.c'
+ ))
+ 
++system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
++  'esp32c6_cache.c',
++  'esp32c6_i2c_ana_mst.c',
++  'esp32c6_intpri.c',
++  'esp32c6_jtag.c',
++  'esp32c6_lp.c',
++  'esp32c6_modem.c',
++  'esp32c6_pcr.c',
++  'esp32c6_spi_mem.c',
++  'esp_sha.c',
++  'esp32c3_sha.c',
++  'esp32c6_sha.c',
++))
++
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
+   'esp32s3_cache.c',
+   'ssi_psram.c',
+@@ -212,6 +226,13 @@ if gcrypt.found()
+     'esp32c3_ds.c',
+     'esp32c3_xts_aes.c'
+   ))
++  system_ss.add(when: [gcrypt, 'CONFIG_RISCV_ESP32C6'], if_true: files(
++    'esp_aes.c',
++    'esp32c6_aes.c',
++    'esp_rsa.c',
++    'esp32c6_rsa.c',
++    'esp_ecc.c',
++  ))
+   system_ss.add(when: [gcrypt, 'CONFIG_XTENSA_ESP32S3'], if_true: files(
+     'esp_aes.c',
+     'esp32s3_aes.c',
+diff --git a/hw/nvram/esp32c6_efuse.c b/hw/nvram/esp32c6_efuse.c
+new file mode 100644
+index 0000000..7941508
+--- /dev/null
++++ b/hw/nvram/esp32c6_efuse.c
+@@ -0,0 +1,59 @@
++/*
++ * ESP32-C6 eFuse emulation
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/nvram/esp32c6_efuse.h"
++
++static void esp32c6_efuse_realize(DeviceState *dev, Error **errp)
++{
++    ESP32C6EfuseClass *c6_class = ESP32C6_EFUSE_GET_CLASS(dev);
++    ESPEfuseState *s = ESP_EFUSE(dev);
++
++    c6_class->parent_realize(dev, errp);
++
++    if (s->blk == NULL) {
++        assert(s->mirror != NULL);
++
++        /* Chip revision v0.0 and eFuse block revision v0.0, replacing the C3 values */
++        s->efuses.blocks.rd_mac_spi_sys_3 = 0;
++        s->efuses.blocks.rd_sys_part1_data4 = 0;
++
++        memcpy(s->mirror, &s->efuses.blocks, sizeof(ESPEfuseBlocks));
++    }
++}
++
++static void esp32c6_efuse_init(Object *obj)
++{
++}
++
++static void esp32c6_efuse_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ESP32C6EfuseClass *c6_efuse = ESP32C6_EFUSE_CLASS(klass);
++
++    device_class_set_parent_realize(dc, esp32c6_efuse_realize,
++                                    &c6_efuse->parent_realize);
++}
++
++static const TypeInfo esp32c6_efuse_info = {
++    .name = TYPE_ESP32C6_EFUSE,
++    .parent = TYPE_ESP32C3_EFUSE,
++    .instance_size = sizeof(ESP32C6EfuseState),
++    .instance_init = esp32c6_efuse_init,
++    .class_init = esp32c6_efuse_class_init,
++    .class_size = sizeof(ESP32C6EfuseClass),
++};
++
++static void esp32c6_efuse_register_types(void)
++{
++    type_register_static(&esp32c6_efuse_info);
++}
++
++type_init(esp32c6_efuse_register_types)
+diff --git a/hw/nvram/meson.build b/hw/nvram/meson.build
+index 24823fd..436bb08 100644
+--- a/hw/nvram/meson.build
++++ b/hw/nvram/meson.build
+@@ -10,6 +10,7 @@ system_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx_otp.c'))
+ system_ss.add(when: 'CONFIG_NRF51_SOC', if_true: files('nrf51_nvm.c'))
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_efuse.c'))
+ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp32c3_efuse.c', 'esp_efuse.c'))
++system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp32c6_efuse.c'))
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32s3_efuse.c', 'esp_efuse.c'))
+ system_ss.add(when: 'CONFIG_XLNX_EFUSE_CRC', if_true: files('xlnx-efuse-crc.c'))
+ system_ss.add(when: 'CONFIG_XLNX_EFUSE', if_true: files('xlnx-efuse.c'))
+diff --git a/hw/riscv/Kconfig b/hw/riscv/Kconfig
+index 5d3e7d0..1ac9a5a 100644
+--- a/hw/riscv/Kconfig
++++ b/hw/riscv/Kconfig
+@@ -121,3 +121,14 @@ config RISCV_ESP32C3
+     select ESP_RGB
+     select LED
+     select PICSIMLAB_I2C
++
++# ESP32-C6 (Espressif esp-develop models). Its UART, GPIO, timers, SPI, SHA,
++# eFuse and GDMA subclass the ESP32-C3 ones, and its picsimlab machine lives
++# beside the C3 one, so it needs the C3 models.
++config RISCV_ESP32C6
++    bool
++    default y
++    depends on RISCV32
++    select RISCV_ESP32C3
++    select OPENCORES_ETH
++    select UNIMP
+diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
+new file mode 100644
+index 0000000..d6b493b
+--- /dev/null
++++ b/hw/riscv/esp32c6.c
+@@ -0,0 +1,581 @@
++/*
++ * ESP32-C6 SoC and machine
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/error-report.h"
++#include "hw/qdev-properties.h"
++#include "qemu/units.h"
++#include "qemu/datadir.h"
++#include "qapi/error.h"
++#include "hw/hw.h"
++#include "hw/boards.h"
++#include "hw/loader.h"
++#include "hw/riscv/riscv_hart.h"
++#include "target/riscv/esp_cpu.h"
++#include "hw/riscv/boot.h"
++#include "hw/riscv/numa.h"
++#include "sysemu/device_tree.h"
++#include "sysemu/sysemu.h"
++#include "sysemu/kvm.h"
++#include "sysemu/runstate.h"
++#include "sysemu/reset.h"
++#include "net/net.h"
++#include "elf.h"
++#include "exec/address-spaces.h"
++#include "hw/misc/esp32c6_reg.h"
++#include "hw/misc/esp32c6_cache.h"
++#include "hw/misc/esp32c6_pcr.h"
++#include "hw/misc/esp32c6_lp.h"
++#include "hw/misc/esp32c6_spi_mem.h"
++#include "hw/misc/esp32c6_i2c_ana_mst.h"
++#include "hw/misc/esp32c6_jtag.h"
++#include "hw/misc/esp32c6_modem.h"
++#include "hw/misc/unimp.h"
++#include "hw/char/esp32c6_uart.h"
++#include "hw/gpio/esp32c6_gpio.h"
++#include "hw/nvram/esp32c6_efuse.h"
++#include "hw/riscv/esp32c6_clk.h"
++#include "hw/riscv/esp32c6_intmatrix.h"
++#include "hw/misc/esp32c6_intpri.h"
++#include "hw/misc/esp32c6_sha.h"
++#include "hw/misc/esp32c6_aes.h"
++#include "hw/misc/esp32c6_rsa.h"
++#include "hw/misc/esp_ecc.h"
++#include "hw/timer/esp32c6_timg.h"
++#include "hw/timer/esp32c6_systimer.h"
++#include "hw/ssi/esp32c6_spi.h"
++#include "hw/dma/esp32c6_gdma.h"
++
++#define ESP32C6_RESET_ADDRESS       0x40000000
++#define ESP32C6_RESET_GPIO_NAME     "esp32c6.machine.reset_gpio"
++#define MB (1024*1024)
++
++#define ESP32C6_IRAM_SIZE           (512 * 1024)
++#define ESP32C6_RTC_SIZE            (16 * 1024)
++#define ESP32C6_IROM_SIZE           (320 * 1024)
++
++struct Esp32C6MachineState {
++    MachineState parent;
++
++    EspRISCVCPU soc;
++    BusState periph_bus;
++
++    qemu_irq cpu_reset;
++
++    DeviceState *eth;
++    ESP32C6IntMatrixState intmatrix;
++    ESP32C6IntpriState intpri;
++    ESP32C6UARTState uart[ESP32C6_UART_COUNT];
++    ESP32C6GPIOState gpio;
++    ESP32C6CacheState cache;
++    ESP32C6EfuseState efuse;
++    ESP32C6ClockState clock;
++    ESP32C6TimgState timg[2];
++    ESP32C6SysTimerState systimer;
++    ESP32C6SpiState spi1;
++    ESP32C6GdmaState gdma;
++    ESP32C6ShaState sha;
++    ESP32C6AesState aes;
++    ESP32C6RsaState rsa;
++    ESPEccState ecc;
++    ESP32C6UsbJtagState jtag;
++    ESP32C6PcrState pcr;
++    ESP32C6LpState lp;
++    ESP32C6SpiMemState spi_mem;
++    ESP32C6I2cAnaMstState i2c_ana_mst;
++    ESP32C6ModemState modem;
++};
++
++#define TYPE_ESP32C6_MACHINE MACHINE_TYPE_NAME("esp32c6")
++OBJECT_DECLARE_SIMPLE_TYPE(Esp32C6MachineState, ESP32C6_MACHINE)
++
++enum MemoryRegions {
++    ESP32C6_MEMREGION_IROM,
++    ESP32C6_MEMREGION_DRAM,
++    ESP32C6_MEMREGION_IRAM,
++    ESP32C6_MEMREGION_RTCFAST,
++};
++
++static const struct MemmapEntry {
++    hwaddr base;
++    hwaddr size;
++} esp32c6_memmap[] = {
++    [ESP32C6_MEMREGION_IROM]    = { 0x40000000,  ESP32C6_IROM_SIZE },
++    [ESP32C6_MEMREGION_DRAM]    = { 0x40800000,  ESP32C6_IRAM_SIZE },
++    [ESP32C6_MEMREGION_IRAM]    = { 0x40800000,  ESP32C6_IRAM_SIZE },
++    [ESP32C6_MEMREGION_RTCFAST] = { 0x50000000,  ESP32C6_RTC_SIZE },
++};
++
++static void esp32c6_reset_request(void *opaque, int n, int level)
++{
++    if (level) {
++        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++    }
++}
++
++static void esp32c6_init_spi_flash(Esp32C6MachineState *ms, BlockBackend *blk)
++{
++    DeviceState *spi_master = DEVICE(&ms->spi1);
++    BusState *spi_bus = qdev_get_child_bus(spi_master, "spi");
++    const char *flash_model = NULL;
++    int64_t image_size = blk_getlength(blk);
++
++    switch (image_size) {
++        case 2 * MB:
++            flash_model = "w25x16";
++            break;
++        case 4 * MB:
++            flash_model = "gd25q32";
++            break;
++        case 8 * MB:
++            flash_model = "gd25q64";
++            break;
++        case 16 * MB:
++            flash_model = "is25lp128";
++            break;
++        default:
++            error_report("Drive size error: only 2, 4, 8, and 16MB images are supported");
++            return;
++    }
++
++    DeviceState *flash_dev = qdev_new(flash_model);
++    qdev_prop_set_drive(flash_dev, "drive", blk);
++    qdev_prop_set_uint8(flash_dev, "cs", 1);
++    qdev_realize(flash_dev, spi_bus, &error_fatal);
++    qdev_connect_gpio_out_named(spi_master, SSI_GPIO_CS, 0,
++                                qdev_get_gpio_in_named(flash_dev, SSI_GPIO_CS, 0));
++}
++
++static void esp32c6_init_openeth(Esp32C6MachineState *ms)
++{
++    MemoryRegion *sys_mem = get_system_memory();
++
++    DeviceState *open_eth_dev = qemu_create_nic_device("open_eth", true, NULL);
++    if (!open_eth_dev) {
++        return;
++    }
++
++    ms->eth = open_eth_dev;
++
++    SysBusDevice *sbd = SYS_BUS_DEVICE(open_eth_dev);
++    sysbus_realize(sbd, &error_fatal);
++
++    MemoryRegion *mr = sysbus_mmio_get_region(sbd, 0);
++    memory_region_add_subregion_overlap(sys_mem, DR_REG_EMAC_BASE, mr, 0);
++    mr = sysbus_mmio_get_region(sbd, 1);
++    memory_region_add_subregion_overlap(sys_mem, DR_REG_EMAC_BASE + 0x400, mr, 0);
++
++    sysbus_connect_irq(sbd, 0,
++                       qdev_get_gpio_in(DEVICE(&ms->intmatrix), 0 /* WIFI_MAC / ETH_MAC */));
++}
++
++static void esp32c6_load_firmware(MachineState *machine)
++{
++    Esp32C6MachineState *ms = ESP32C6_MACHINE(machine);
++    const char *bios_filename = NULL;
++
++    if (machine->firmware) {
++        bios_filename = machine->firmware;
++    }
++
++    if (machine->kernel_filename) {
++        if (bios_filename) {
++            qemu_log("Warning: both -bios and -kernel specified. Loading -kernel file.\n");
++        }
++        bios_filename = machine->kernel_filename;
++    }
++
++    if (bios_filename) {
++        RISCVHartArrayState hart = {
++            .harts = &ms->soc.parent_obj,
++            .num_harts = 1,
++        };
++
++        uint64_t elf_entry = ESP32C6_RESET_ADDRESS;
++        int load_result = load_elf_ram_sym(bios_filename, NULL, NULL, NULL,
++                        &elf_entry, NULL, NULL, NULL, 0,
++                        EM_RISCV, 1, 0, NULL, false, NULL);
++
++        if (load_result > 0) {
++            qemu_log("Loading kernel at address 0x%08" PRIx64 "\n", elf_entry);
++            riscv_load_kernel(machine, &hart, elf_entry, false, NULL);
++            if (elf_entry != ESP32C6_RESET_ADDRESS) {
++                qdev_prop_set_uint64(DEVICE(&ms->soc), "resetvec", elf_entry);
++            }
++        } else {
++            int size = load_image_targphys_as(bios_filename, ESP32C6_RESET_ADDRESS,
++                                             ESP32C6_IROM_SIZE, &address_space_memory);
++            if (size < 0) {
++                error_report("Error: could not load ROM/bios binary '%s' (max %u bytes)",
++                             bios_filename, (unsigned)ESP32C6_IROM_SIZE);
++                exit(1);
++            }
++        }
++    } else {
++        char *rom_binary = qemu_find_file(QEMU_FILE_TYPE_BIOS, "esp32c6-rom.bin");
++        if (rom_binary == NULL) {
++            error_report("Error: -bios argument not set, and esp32c6-rom.bin not found");
++            exit(1);
++        }
++
++        int size = load_image_targphys_as(rom_binary, ESP32C6_RESET_ADDRESS,
++                                         ESP32C6_IROM_SIZE, CPU(&ms->soc)->as);
++        if (size < 0) {
++            error_report("Error: could not load ROM binary '%s'", rom_binary);
++            exit(1);
++        }
++
++        g_free(rom_binary);
++    }
++}
++
++static void esp32c6_machine_init(MachineState *machine)
++{
++    BlockBackend *blk = NULL;
++    DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
++    if (dinfo) {
++        qemu_log("Adding SPI flash device\n");
++        blk = blk_by_legacy_dinfo(dinfo);
++    } else {
++        qemu_log("Not initializing SPI Flash\n");
++    }
++
++    Esp32C6MachineState *ms = ESP32C6_MACHINE(machine);
++
++    object_initialize_child(OBJECT(ms), "soc", &ms->soc, TYPE_ESP_RISCV_CPU);
++    qdev_prop_set_uint64(DEVICE(&ms->soc), "resetvec", ESP32C6_RESET_ADDRESS);
++    /* The ESP32-C6 implements the Espressif PMA CSR extension */
++    qdev_prop_set_bit(DEVICE(&ms->soc), "has-pma", true);
++    /* The ESP32-C6 repurposes mie (0x304) as a per-line external-interrupt
++     * enable bitmap (MXIE) per TRM §1.5.2 Reg 1.8 / §1.6.2; the intmatrix
++     * uses cpu->mie_enabled as a second per-line gate alongside
++     * PLIC_MXINT_ENABLE_REG.  Required for TEE-flavoured IDF builds that
++     * mask/unmask interrupts via RV_SET_CSR(mie, …). */
++    qdev_prop_set_bit(DEVICE(&ms->soc), "mie-as-bitmap", true);
++    /* ESP32-C6 silicon hardwires MPRV and S-mode mstatus bits to 0 (TRM
++     * Register 1.5).  Restrict the mstatus WARL mask to match. */
++    RISCV_CPU(&ms->soc)->env.mstatus_warl_mask = ESP32C6_MSTATUS_WARL_MASK;
++
++    const struct MemmapEntry *memmap = esp32c6_memmap;
++    MemoryRegion *sys_mem = get_system_memory();
++
++    MemoryRegion *irom = g_new(MemoryRegion, 1);
++    memory_region_init_rom(irom, NULL, "esp32c6.irom",
++                          memmap[ESP32C6_MEMREGION_IROM].size, &error_fatal);
++    memory_region_add_subregion(sys_mem, memmap[ESP32C6_MEMREGION_IROM].base, irom);
++
++    MemoryRegion *iram = g_new(MemoryRegion, 1);
++    memory_region_init_ram(iram, NULL, "esp32c6.iram",
++                          memmap[ESP32C6_MEMREGION_IRAM].size, &error_fatal);
++    memory_region_add_subregion(sys_mem, memmap[ESP32C6_MEMREGION_IRAM].base, iram);
++
++    MemoryRegion *dram = g_new(MemoryRegion, 1);
++    memory_region_init_alias(dram, NULL, "esp32c6.dram", iram, 0,
++                             memmap[ESP32C6_MEMREGION_DRAM].size);
++    memory_region_add_subregion(sys_mem, memmap[ESP32C6_MEMREGION_DRAM].base, dram);
++
++    MemoryRegion *rtcram = g_new(MemoryRegion, 1);
++    memory_region_init_ram(rtcram, NULL, "esp32c6.rtcram",
++                          memmap[ESP32C6_MEMREGION_RTCFAST].size, &error_fatal);
++    memory_region_add_subregion(sys_mem, memmap[ESP32C6_MEMREGION_RTCFAST].base, rtcram);
++
++    esp32c6_load_firmware(machine);
++
++    qdev_realize(DEVICE(&ms->soc), NULL, &error_fatal);
++
++    qbus_init(&ms->periph_bus, sizeof(ms->periph_bus),
++              TYPE_SYSTEM_BUS, DEVICE(&ms->soc), "esp32c6-periph-bus");
++
++    qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c6_reset_request,
++                           ESP32C6_RESET_GPIO_NAME, 1);
++
++    /* Initialize child objects */
++    for (int i = 0; i < ESP32C6_UART_COUNT; ++i) {
++        char name[16];
++        snprintf(name, sizeof(name), "uart%d", i);
++        object_initialize_child(OBJECT(machine), name, &ms->uart[i], TYPE_ESP32C6_UART);
++        snprintf(name, sizeof(name), "serial%d", i);
++        object_property_add_alias(OBJECT(machine), name, OBJECT(&ms->uart[i]), "chardev");
++        qdev_prop_set_chr(DEVICE(&ms->uart[i]), "chardev", serial_hd(i));
++    }
++
++    object_initialize_child(OBJECT(machine), "intmatrix", &ms->intmatrix, TYPE_ESP32C6_INTMATRIX);
++    object_initialize_child(OBJECT(machine), "intpri", &ms->intpri, TYPE_ESP32C6_INTPRI);
++    object_initialize_child(OBJECT(machine), "gpio", &ms->gpio, TYPE_ESP32C6_GPIO);
++    object_initialize_child(OBJECT(machine), "extmem", &ms->cache, TYPE_ESP32C6_CACHE);
++    object_initialize_child(OBJECT(machine), "efuse", &ms->efuse, TYPE_ESP32C6_EFUSE);
++    object_initialize_child(OBJECT(machine), "clock", &ms->clock, TYPE_ESP32C6_CLOCK);
++    object_initialize_child(OBJECT(machine), "gdma", &ms->gdma, TYPE_ESP32C6_GDMA);
++    object_initialize_child(OBJECT(machine), "sha", &ms->sha, TYPE_ESP32C6_SHA);
++    object_initialize_child(OBJECT(machine), "aes", &ms->aes, TYPE_ESP32C6_AES);
++    object_initialize_child(OBJECT(machine), "rsa", &ms->rsa, TYPE_ESP32C6_RSA);
++    object_initialize_child(OBJECT(machine), "ecc", &ms->ecc, TYPE_ESP32C6_ECC);
++    object_initialize_child(OBJECT(machine), "timg0", &ms->timg[0], TYPE_ESP32C6_TIMG);
++    object_initialize_child(OBJECT(machine), "timg1", &ms->timg[1], TYPE_ESP32C6_TIMG);
++    object_initialize_child(OBJECT(machine), "systimer", &ms->systimer, TYPE_ESP32C6_SYSTIMER);
++    object_initialize_child(OBJECT(machine), "spi1", &ms->spi1, TYPE_ESP32C6_SPI);
++    object_initialize_child(OBJECT(machine), "jtag", &ms->jtag, TYPE_ESP32C6_JTAG);
++    object_initialize_child(OBJECT(machine), "pcr", &ms->pcr, TYPE_ESP32C6_PCR);
++    object_initialize_child(OBJECT(machine), "lp", &ms->lp, TYPE_ESP32C6_LP);
++    object_initialize_child(OBJECT(machine), "spi_mem", &ms->spi_mem, TYPE_ESP32C6_SPI_MEM);
++    object_initialize_child(OBJECT(machine), "i2c_ana_mst", &ms->i2c_ana_mst, TYPE_ESP32C6_I2C_ANA_MST);
++    object_initialize_child(OBJECT(machine), "modem_lpcon", &ms->modem, TYPE_ESP32C6_MODEM);
++
++    /* Interrupt matrix + PLIC */
++    DeviceState *intmatrix_dev = DEVICE(&ms->intmatrix);
++    {
++        object_property_set_link(OBJECT(&ms->intmatrix), "cpu", OBJECT(&ms->soc), &error_abort);
++        sysbus_realize(SYS_BUS_DEVICE(&ms->intmatrix), &error_fatal);
++
++        MemoryRegion *map_mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->intmatrix), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_INTERRUPT_BASE, map_mr, 0);
++
++        MemoryRegion *plic_mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->intmatrix), 1);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_PLIC_MX_BASE, plic_mr, 0);
++
++        for (int i = 0; i <= ESP32C6_CPU_INT_COUNT; i++) {
++            qemu_irq cpu_input = qdev_get_gpio_in_named(DEVICE(&ms->soc), ESP_CPU_IRQ_LINES_NAME, i);
++            qdev_connect_gpio_out_named(intmatrix_dev, ESP32C6_INT_MATRIX_OUTPUT_NAME, i, cpu_input);
++        }
++    }
++
++    esp32c6_init_openeth(ms);
++
++    /* USB Serial JTAG — connect to serial_hd(2) to avoid doubling UART0 */
++    {
++        qdev_prop_set_chr(DEVICE(&ms->jtag), "chardev", serial_hd(ESP32C6_UART_COUNT));
++        sysbus_realize(SYS_BUS_DEVICE(&ms->jtag), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->jtag), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_USB_SERIAL_JTAG_BASE, mr, 0);
++    }
++
++    /* SPI1 (Flash) */
++    {
++        ms->spi1.parent.xts_aes = NULL;
++        sysbus_realize(SYS_BUS_DEVICE(&ms->spi1), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi1), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI1_BASE, mr, 0);
++        if (blk) {
++            esp32c6_init_spi_flash(ms, blk);
++        }
++    }
++
++    /* UARTs */
++    for (int i = 0; i < ESP32C6_UART_COUNT; ++i) {
++        const hwaddr uart_base[] = { DR_REG_UART_BASE, DR_REG_UART1_BASE };
++        sysbus_realize(SYS_BUS_DEVICE(&ms->uart[i]), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->uart[i]), 0);
++        memory_region_add_subregion_overlap(sys_mem, uart_base[i], mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->uart[i]), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_UART0_INTR_SOURCE + i));
++    }
++
++    /* GPIO */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->gpio), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->gpio), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_GPIO_BASE, mr, 0);
++    }
++
++    /* Cache (EXTMEM) */
++    {
++        if (blk) {
++            ms->cache.flash_blk = blk;
++        }
++        sysbus_realize(SYS_BUS_DEVICE(&ms->cache), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->cache), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_EXTMEM_BASE, mr, 0);
++        memory_region_add_subregion_overlap(sys_mem, ms->cache.cache_base, &ms->cache.cache, 0);
++    }
++
++    /* eFuse */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->efuse), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->efuse), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_EFUSE_BASE, mr, 1);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->efuse), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_EFUSE_INTR_SOURCE));
++    }
++
++    /* PCR (Peripheral Clock and Reset) */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->pcr), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->pcr), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSCON_BASE, mr, 0);
++    }
++
++    /* LP domain (LP_CLKRST, LP_AON, LP_TIMER, RTC_I2C) */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->lp), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->lp), 0);
++        memory_region_add_subregion_overlap(sys_mem, ESP32C6_LP_BASE, mr, 0);
++        qdev_connect_gpio_out_named(DEVICE(&ms->lp), ESP32C6_LP_RESET_GPIO, 0,
++                                    qdev_get_gpio_in_named(DEVICE(&ms->soc),
++                                        ESP32C6_RESET_GPIO_NAME, 0));
++    }
++
++    /* SPI0 MEM controller (MMU, timing calibration) */
++    {
++        if (blk) {
++            ms->spi_mem.flash_blk = blk;
++        }
++        ms->spi_mem.dcache_mr = &ms->cache.cache;
++        sysbus_realize(SYS_BUS_DEVICE(&ms->spi_mem), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi_mem), 0);
++        memory_region_add_subregion_overlap(sys_mem, ESP32C6_SPI_MEM_BASE, mr, 0);
++    }
++
++    /* I2C Analog Master */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->i2c_ana_mst), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->i2c_ana_mst), 0);
++        memory_region_add_subregion_overlap(sys_mem, ESP32C6_I2C_ANA_MST_BASE, mr, 0);
++    }
++
++    /* GDMA */
++    {
++        object_property_set_link(OBJECT(&ms->gdma), "soc_mr", OBJECT(dram), &error_abort);
++        sysbus_realize(SYS_BUS_DEVICE(&ms->gdma), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->gdma), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_GDMA_BASE, mr, 0);
++        for (int i = 0; i < ESP32C6_GDMA_CHANNEL_COUNT; i++) {
++            qdev_connect_gpio_out_named(DEVICE(&ms->gdma), ESP_GDMA_IRQ_IN_NAME, i,
++                                        qdev_get_gpio_in(intmatrix_dev, C6_ETS_DMA_IN_CH0_INTR_SOURCE + i));
++            qdev_connect_gpio_out_named(DEVICE(&ms->gdma), ESP_GDMA_IRQ_OUT_NAME, i,
++                                        qdev_get_gpio_in(intmatrix_dev, C6_ETS_DMA_OUT_CH0_INTR_SOURCE + i));
++        }
++    }
++
++    /* SHA */
++    {
++        ms->sha.parent.parent.gdma = ESP_GDMA(&ms->gdma);
++        sysbus_realize(SYS_BUS_DEVICE(&ms->sha), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->sha), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_SHA_BASE, mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->sha), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_SHA_INTR_SOURCE));
++    }
++
++    /* AES */
++    {
++        ms->aes.parent.gdma = ESP_GDMA(&ms->gdma);
++        sysbus_realize(SYS_BUS_DEVICE(&ms->aes), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->aes), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_AES_BASE, mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->aes), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_AES_INTR_SOURCE));
++    }
++
++    /* RSA */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->rsa), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rsa), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_RSA_BASE, mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->rsa), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_RSA_INTR_SOURCE));
++    }
++
++    /* ECC */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->ecc), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->ecc), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_ECC_MULT_BASE, mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->ecc), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_ECC_INTR_SOURCE));
++    }
++
++    /* MODEM_LPCON (modem clock control) */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->modem), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->modem), 0);
++        memory_region_add_subregion_overlap(sys_mem, ESP32C6_MODEM_BASE, mr, 0);
++    }
++
++    /* System clock */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->clock), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->clock), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSTEM_BASE, mr, 0);
++    }
++
++    /* INTPRI — software-triggered cross-core interrupts */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->intpri), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->intpri), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_INTPRI_BASE, mr, 0);
++
++        for (int i = 0; i < ESP32C6_INTPRI_CPU_INTR_COUNT; i++) {
++            sysbus_connect_irq(SYS_BUS_DEVICE(&ms->intpri), i,
++                               qdev_get_gpio_in(intmatrix_dev, C6_ETS_FROM_CPU_INTR0_SOURCE + i));
++        }
++    }
++
++    /* Timer Groups */
++    for (int tg = 0; tg < 2; tg++) {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->timg[tg]), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->timg[tg]), 0);
++        const hwaddr timg_base[] = { DR_REG_TIMERGROUP0_BASE, DR_REG_TIMERGROUP1_BASE };
++        memory_region_add_subregion_overlap(sys_mem, timg_base[tg], mr, 0);
++
++        const int tg0_src[] = { C6_ETS_TG0_T0_LEVEL_INTR_SOURCE, C6_ETS_TG0_WDT_LEVEL_INTR_SOURCE };
++        const int tg1_src[] = { C6_ETS_TG1_T0_LEVEL_INTR_SOURCE, C6_ETS_TG1_WDT_LEVEL_INTR_SOURCE };
++        const int *src = tg == 0 ? tg0_src : tg1_src;
++
++        qdev_connect_gpio_out_named(DEVICE(&ms->timg[tg]), ESP32C6_T0_IRQ_INTERRUPT, 0,
++                                    qdev_get_gpio_in(intmatrix_dev, src[0]));
++        qdev_connect_gpio_out_named(DEVICE(&ms->timg[tg]), ESP32C6_WDT_IRQ_INTERRUPT, 0,
++                                    qdev_get_gpio_in(intmatrix_dev, src[1]));
++
++        const int wdt_reset_reason = tg == 0 ? ESP32C6_CORE_MWDT0 : ESP32C6_CORE_MWDT1;
++        qdev_connect_gpio_out_named(DEVICE(&ms->timg[tg]), ESP32C6_WDT_IRQ_RESET, 0,
++                                    qdev_get_gpio_in(DEVICE(&ms->lp), wdt_reset_reason));
++    }
++
++    /* System timer */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->systimer), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->systimer), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSTIMER_BASE, mr, 0);
++        for (int i = 0; i < ESP_SYSTIMER_IRQ_COUNT; i++) {
++            sysbus_connect_irq(SYS_BUS_DEVICE(&ms->systimer), i,
++                               qdev_get_gpio_in(intmatrix_dev, C6_ETS_SYSTIMER_TARGET0_INTR_SOURCE + i));
++        }
++    }
++
++    /* Catch-all for the entire peripheral address space (priority -1000).
++     * Specific devices mapped above at priority 0 take precedence. */
++    create_unimplemented_device("esp32c6.peripherals", ESP32C6_IO_START_ADDR, 0x100000);
++    create_unimplemented_device("esp32c6.hp_peri", 0x20000000, 0x100000);
++}
++
++static void esp32c6_machine_class_init(ObjectClass *oc, void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++    mc->desc = "Espressif ESP32-C6 machine";
++    mc->default_cpu_type = TYPE_ESP_RISCV_CPU;
++    mc->init = esp32c6_machine_init;
++    mc->max_cpus = 1;
++    mc->default_cpus = 1;
++    mc->default_ram_size = 512 * 1024;
++}
++
++static const TypeInfo esp32c6_info = {
++    .name = TYPE_ESP32C6_MACHINE,
++    .parent = TYPE_MACHINE,
++    .instance_size = sizeof(Esp32C6MachineState),
++    .class_init = esp32c6_machine_class_init,
++};
++
++static void esp32c6_machine_type_init(void)
++{
++    type_register_static(&esp32c6_info);
++}
++
++type_init(esp32c6_machine_type_init);
+diff --git a/hw/riscv/esp32c6_clk.c b/hw/riscv/esp32c6_clk.c
+new file mode 100644
+index 0000000..47136fb
+--- /dev/null
++++ b/hw/riscv/esp32c6_clk.c
+@@ -0,0 +1,36 @@
++/*
++ * ESP32-C6 CPU Clock and Reset
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/riscv/esp32c6_clk.h"
++
++static void esp32c6_clock_init(Object *obj)
++{
++}
++
++static void esp32c6_clock_class_init(ObjectClass *klass, void *data)
++{
++}
++
++static const TypeInfo esp32c6_clock_info = {
++    .name = TYPE_ESP32C6_CLOCK,
++    .parent = TYPE_ESP32C3_CLOCK,
++    .instance_size = sizeof(ESP32C6ClockState),
++    .instance_init = esp32c6_clock_init,
++    .class_init = esp32c6_clock_class_init,
++    .class_size = sizeof(ESP32C6ClockClass),
++};
++
++static void esp32c6_clock_register_types(void)
++{
++    type_register_static(&esp32c6_clock_info);
++}
++
++type_init(esp32c6_clock_register_types)
+diff --git a/hw/riscv/esp32c6_intmatrix.c b/hw/riscv/esp32c6_intmatrix.c
+new file mode 100644
+index 0000000..8c5558c
+--- /dev/null
++++ b/hw/riscv/esp32c6_intmatrix.c
+@@ -0,0 +1,389 @@
++/*
++ * ESP32-C6 Interrupt Matrix + PLIC
++ *
++ * Region 0 — interrupt source-to-CPU-line mapping (DR_REG_INTMTX_BASE)
++ * Region 1 — PLIC enable / priority / threshold  (DR_REG_PLIC_MX_BASE)
++ *
++ * Based on the ESP32-C3 interrupt matrix; adapted for the C6's 77
++ * peripheral sources and separate PLIC register block.
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/error-report.h"
++#include "qapi/error.h"
++#include "hw/hw.h"
++#include "hw/sysbus.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "hw/riscv/riscv_hart.h"
++#include "hw/riscv/esp32c6_intmatrix.h"
++#include "esp_cpu.h"
++
++#define INTMATRIX_DEBUG   0
++#define INTMATRIX_WARNING 0
++
++#define BIT_SET(reg, bit)    ((reg) & BIT(bit))
++#define CLEAR_BIT(reg, bit)  do { (reg) &= ~BIT(bit); } while (0)
++#define SET_BIT(reg, bit)    do { (reg) |= BIT(bit); } while (0)
++
++#define LEVELS_SET(a, b)     ((a)[(b) / 64] &  (1ULL << ((b) % 64)))
++#define LEVELS_RAISE(a, b)   do { (a)[(b) / 64] |=  (1ULL << ((b) % 64)); } while (0)
++#define LEVELS_LOWER(a, b)   do { (a)[(b) / 64] &= ~(1ULL << ((b) % 64)); } while (0)
++
++/* ------------------------------------------------------------------ */
++/*  Core interrupt logic                                               */
++/* ------------------------------------------------------------------ */
++
++static int get_output_line_level(ESP32C6IntMatrixState *s, int line)
++{
++    for (int i = 0; i < ESP32C6_INT_MATRIX_INPUTS; i++) {
++        if (s->irq_map[i] == line && LEVELS_SET(s->irq_levels, i)) {
++            return 1;
++        }
++    }
++    return 0;
++}
++
++static bool line_should_assert(ESP32C6IntMatrixState *s, int line)
++{
++    if (line == 0) {
++        return false;
++    }
++
++    /* The C6 has TWO independent per-line enable gates that must both be
++     * open (TRM §1.6.2 "Enable State"):
++     *   - PLIC_MXINT_ENABLE_REG (modelled by `irq_enabled`)
++     *   - the corresponding MXIE bit in the mie CSR (modelled by
++     *     `cpu->mie_enabled`, populated by guest writes through our custom
++     *     mie CSR ops in target/riscv/esp_cpu.c)
++     */
++    return BIT_SET(s->irq_enabled, line) &&
++           BIT_SET(s->cpu->mie_enabled, line) &&
++           get_output_line_level(s, line) != 0 &&
++           (s->irq_prio[line] >= s->irq_thres);
++}
++
++static void update_line(ESP32C6IntMatrixState *s, int line)
++{
++    if (line == 0) {
++        return;
++    }
++
++    if (line_should_assert(s, line)) {
++        qemu_irq_raise(s->out_irqs[line]);
++    } else {
++        qemu_irq_lower(s->out_irqs[line]);
++    }
++}
++
++static void refresh_all(ESP32C6IntMatrixState *s)
++{
++    for (uint32_t i = 1; i <= ESP32C6_CPU_INT_COUNT; i++) {
++        update_line(s, i);
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/*  GPIO input handler (peripheral sources)                            */
++/* ------------------------------------------------------------------ */
++
++static void irq_handler(void *opaque, int n, int level)
++{
++    ESP32C6IntMatrixState *s = ESP32C6_INTMATRIX(opaque);
++    assert(n < ESP32C6_INT_MATRIX_INPUTS);
++
++    level = level ? 1 : 0;
++    const int former_level = LEVELS_SET(s->irq_levels, n) ? 1 : 0;
++
++    if (level) {
++        LEVELS_RAISE(s->irq_levels, n);
++    } else {
++        LEVELS_LOWER(s->irq_levels, n);
++    }
++
++    /* Nothing to do if the level is unchanged. */
++    if (former_level != level) {
++        const int line = s->irq_map[n];
++        update_line(s, line);
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/*  Region 0 — Interrupt mapping registers                             */
++/* ------------------------------------------------------------------ */
++
++/* C6 mapping layout mirrors C3: first N words are source→line maps,
++ * followed by priority / enable / type / threshold at the same offsets. */
++#define MAP_STATUS_START (0x134 / sizeof(uint32_t))
++#define MAP_STATUS_END   (0x140 / sizeof(uint32_t))
++#define MAP_PRIO_START  (0x118 / sizeof(uint32_t))
++#define MAP_PRIO_END    (0x190 / sizeof(uint32_t))
++#define MAP_ENABLE_REG  (0x104 / sizeof(uint32_t))
++#define MAP_TYPE_REG    (0x108 / sizeof(uint32_t))
++#define MAP_THRESH_REG  (0x194 / sizeof(uint32_t))
++
++static uint64_t map_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    ESP32C6IntMatrixState *s = ESP32C6_INTMATRIX(opaque);
++    const uint32_t idx = addr / sizeof(uint32_t);
++
++    if (idx < ESP32C6_INT_MATRIX_INPUTS) {
++        return s->irq_map[idx];
++    } else if (idx >= MAP_STATUS_START && idx < MAP_STATUS_END) {
++        /* Raw source levels, whatever the mapping. Read-only. */
++        const uint32_t word = idx - MAP_STATUS_START;
++        return (uint32_t)(s->irq_levels[word / 2] >> ((word % 2) * 32));
++    } else if (idx >= MAP_PRIO_START && idx < MAP_PRIO_END) {
++        return s->irq_prio[idx - MAP_PRIO_START + 1];
++    } else if (idx == MAP_THRESH_REG) {
++        return s->irq_thres;
++    } else if (idx == MAP_ENABLE_REG) {
++        return s->irq_enabled;
++    } else if (idx == MAP_TYPE_REG) {
++        return 0;
++    }
++    return 0;
++}
++
++static void map_write(void *opaque, hwaddr addr, uint64_t value,
++                      unsigned int size)
++{
++    ESP32C6IntMatrixState *s = ESP32C6_INTMATRIX(opaque);
++    const uint32_t idx = addr / sizeof(uint32_t);
++
++    if (idx < ESP32C6_INT_MATRIX_INPUTS) {
++        const uint8_t old_line = s->irq_map[idx];
++        const uint8_t new_line = value & 0x1f;
++        s->irq_map[idx] = new_line;
++        if (old_line != new_line) {
++            update_line(s, old_line);
++            update_line(s, new_line);
++        }
++    } else if (idx >= MAP_STATUS_START && idx < MAP_STATUS_END) {
++        /* Read-only */
++    } else if (idx >= MAP_PRIO_START && idx < MAP_PRIO_END) {
++        const uint32_t line = idx - MAP_PRIO_START + 1;
++        s->irq_prio[line] = value & 0xf;
++        update_line(s, line);
++    } else if (idx == MAP_THRESH_REG) {
++        const uint8_t prio = value & 0xf;
++        if (prio != s->irq_thres) {
++            s->irq_thres = prio;
++            refresh_all(s);
++        }
++    } else if (idx == MAP_ENABLE_REG) {
++        const uint64_t prev = s->irq_enabled;
++        s->irq_enabled = value;
++        for (int i = 0; i <= ESP32C6_CPU_INT_COUNT; i++) {
++            if ((value & BIT(i)) != (prev & BIT(i))) {
++                update_line(s, i);
++            }
++        }
++    } else if (idx == MAP_TYPE_REG) {
++        if (value != 0) {
++#if INTMATRIX_WARNING
++            warn_report("[C6-INTMATRIX] Edge-triggered interrupts not supported\n");
++#endif
++        }
++    }
++}
++
++static const MemoryRegionOps map_ops = {
++    .read  = map_read,
++    .write = map_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++/* ------------------------------------------------------------------ */
++/*  Region 1 — PLIC MX registers                                      */
++/* ------------------------------------------------------------------ */
++
++#define PLIC_ENABLE_OFF   0x00
++#define PLIC_TYPE_OFF     0x04
++#define PLIC_CLEAR_OFF    0x08
++#define PLIC_EIP_OFF      0x0C
++#define PLIC_PRI_START    0x10
++#define PLIC_PRI_END      0x90   /* 32 × 4 = 0x80; 0x10 + 0x80 = 0x90 */
++#define PLIC_THRESH_OFF   0x90
++#define PLIC_CLAIM_OFF    0x94
++
++/*
++ * Compute the External Interrupt Pending bitmap on demand.  In the new
++ * level-triggered model there is no separate "pending" state; a bit in
++ * EIP simply reflects whether the corresponding output line is currently
++ * asserted (enabled, source level high, priority above threshold).
++ */
++static uint32_t compute_eip(ESP32C6IntMatrixState *s)
++{
++    uint32_t eip = 0;
++    for (int i = 1; i <= ESP32C6_CPU_INT_COUNT; i++) {
++        if (line_should_assert(s, i)) {
++            eip |= BIT(i);
++        }
++    }
++    return eip;
++}
++
++static uint64_t plic_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    ESP32C6IntMatrixState *s = ESP32C6_INTMATRIX(opaque);
++
++    if (addr == PLIC_ENABLE_OFF) {
++        return s->irq_enabled;
++    } else if (addr == PLIC_EIP_OFF) {
++        return compute_eip(s);
++    } else if (addr >= PLIC_PRI_START && addr < PLIC_PRI_END) {
++        uint32_t line = (addr - PLIC_PRI_START) / 4;
++        if (line <= ESP32C6_CPU_INT_COUNT) {
++            return s->irq_prio[line];
++        }
++    } else if (addr == PLIC_THRESH_OFF) {
++        return s->irq_thres;
++    }
++    return 0;
++}
++
++static void plic_write(void *opaque, hwaddr addr, uint64_t value,
++                       unsigned int size)
++{
++    ESP32C6IntMatrixState *s = ESP32C6_INTMATRIX(opaque);
++
++    if (addr == PLIC_ENABLE_OFF) {
++        const uint64_t prev = s->irq_enabled;
++        s->irq_enabled = value;
++        for (int i = 0; i <= ESP32C6_CPU_INT_COUNT; i++) {
++            if ((value & BIT(i)) != (prev & BIT(i))) {
++                update_line(s, i);
++            }
++        }
++    } else if (addr >= PLIC_PRI_START && addr < PLIC_PRI_END) {
++        uint32_t line = (addr - PLIC_PRI_START) / 4;
++        if (line <= ESP32C6_CPU_INT_COUNT) {
++            s->irq_prio[line] = value & 0xf;
++            update_line(s, line);
++        }
++    } else if (addr == PLIC_THRESH_OFF) {
++        const uint8_t prio = value & 0xf;
++        if (prio != s->irq_thres) {
++            s->irq_thres = prio;
++            refresh_all(s);
++        }
++    }
++}
++
++static const MemoryRegionOps plic_ops = {
++    .read  = plic_read,
++    .write = plic_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++/* ------------------------------------------------------------------ */
++/*  QOM boilerplate                                                    */
++/* ------------------------------------------------------------------ */
++
++/*
++ * Notifier registered with the CPU so that any guest write to the mie CSR
++ * (which goes through our custom mie ops in target/riscv/esp_cpu.c) refreshes
++ * the per-line IRQ assertion state — bits in mie can mask or unmask lines
++ * independently of PLIC_MXINT_ENABLE_REG.
++ */
++static void esp32c6_intmatrix_mie_changed(void *opaque)
++{
++    ESP32C6IntMatrixState *s = ESP32C6_INTMATRIX(opaque);
++    refresh_all(s);
++}
++
++static void esp32c6_intmatrix_reset_hold(Object *obj, ResetType type)
++{
++    ESP32C6IntMatrixState *s = ESP32C6_INTMATRIX(obj);
++
++    memset(s->irq_map, 0, sizeof(s->irq_map));
++    memset(s->irq_prio, 0, sizeof(s->irq_prio));
++    s->irq_thres = 0;
++    s->irq_levels[0] = 0;
++    s->irq_levels[1] = 0;
++    s->irq_trigger = 0;
++    s->irq_enabled = 0;
++    for (int i = 0; i <= ESP32C6_CPU_INT_COUNT; i++) {
++        qemu_irq_lower(s->out_irqs[i]);
++    }
++
++    /* The C6 silicon resets `mie` to 0 (TRM Reg 1.8) and the BootROM is
++     * expected to program it before handing control to the bootloader/app.
++     * To keep direct-loaded images (BIST, single-binary tests, anything that
++     * skips the BootROM) on equal footing with BootROM-launched code, we
++     * preload `mie` to "all bits enabled" here.  This routes through our
++     * custom mie CSR ops, so it also populates `cpu->mie_enabled` and fires
++     * a refresh.  Any subsequent guest `csrw mie, …` overrides it. */
++    if (s->cpu) {
++        riscv_csr_write(&s->cpu->parent_obj.env, CSR_MIE, 0xFFFFFFFFu);
++    }
++}
++
++static void esp32c6_intmatrix_realize(DeviceState *dev, Error **errp)
++{
++    ESP32C6IntMatrixState *s = ESP32C6_INTMATRIX(dev);
++    if (s->cpu) {
++        esp_cpu_set_mie_changed_cb(s->cpu, esp32c6_intmatrix_mie_changed, s);
++    }
++    esp32c6_intmatrix_reset_hold(OBJECT(dev), RESET_TYPE_COLD);
++}
++
++static void esp32c6_intmatrix_init(Object *obj)
++{
++    ESP32C6IntMatrixState *s = ESP32C6_INTMATRIX(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->map_iomem, obj, &map_ops, s,
++                          TYPE_ESP32C6_INTMATRIX ".map",
++                          ESP32C6_INTMATRIX_MAP_IO_SIZE);
++    sysbus_init_mmio(sbd, &s->map_iomem);
++
++    memory_region_init_io(&s->plic_iomem, obj, &plic_ops, s,
++                          TYPE_ESP32C6_INTMATRIX ".plic",
++                          ESP32C6_PLIC_IO_SIZE);
++    sysbus_init_mmio(sbd, &s->plic_iomem);
++
++    qdev_init_gpio_in(DEVICE(s), irq_handler, ESP32C6_INT_MATRIX_INPUTS);
++    qdev_init_gpio_out_named(DEVICE(s), s->out_irqs,
++                             ESP32C6_INT_MATRIX_OUTPUT_NAME,
++                             ESP32C6_CPU_INT_COUNT + 1);
++}
++
++static Property esp32c6_intmatrix_props[] = {
++    DEFINE_PROP_LINK("cpu", ESP32C6IntMatrixState, cpu,
++                     TYPE_ESP_RISCV_CPU, EspRISCVCPU *),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void esp32c6_intmatrix_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    rc->phases.hold = esp32c6_intmatrix_reset_hold;
++    dc->realize = esp32c6_intmatrix_realize;
++    device_class_set_props(dc, esp32c6_intmatrix_props);
++}
++
++static const TypeInfo esp32c6_intmatrix_info = {
++    .name          = TYPE_ESP32C6_INTMATRIX,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(ESP32C6IntMatrixState),
++    .instance_init = esp32c6_intmatrix_init,
++    .class_init    = esp32c6_intmatrix_class_init,
++};
++
++static void esp32c6_intmatrix_register_types(void)
++{
++    type_register_static(&esp32c6_intmatrix_info);
++}
++
++type_init(esp32c6_intmatrix_register_types)
+diff --git a/hw/riscv/meson.build b/hw/riscv/meson.build
+index e610daa..7d07e98 100644
+--- a/hw/riscv/meson.build
++++ b/hw/riscv/meson.build
+@@ -16,6 +16,11 @@ riscv_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
+         'esp32c3.c',
+ 	    'esp32c3_picsimlab.c',
+ ))
++riscv_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
++        'esp32c6_clk.c',
++        'esp32c6.c',
++        'esp32c6_intmatrix.c',
++))
+ riscv_ss.add(when: 'CONFIG_RISCV_IOMMU', if_true: files('riscv-iommu.c', 'riscv-iommu-pci.c'))
+ 
+ hw_arch += {'riscv': riscv_ss}
+diff --git a/hw/ssi/esp32c3_spi.c b/hw/ssi/esp32c3_spi.c
+index e8bd33a..980b71a 100644
+--- a/hw/ssi/esp32c3_spi.c
++++ b/hw/ssi/esp32c3_spi.c
+@@ -165,13 +165,16 @@ static void esp32c3_spi_perform_transaction(ESP32C3SpiState *s, ESP32C3SpiTransa
+ 
+ static inline void esp32c3_spi_get_addr(ESP32C3SpiState *s, uint32_t* addr, uint32_t* len)
+ {
+-    const uint32_t address = FIELD_EX32(s->mem_addr, SPI_MEM_ADDR, USR_ADDR_VALUE);
++    uint32_t address = FIELD_EX32(s->mem_addr, SPI_MEM_ADDR, USR_ADDR_VALUE);
++    const uint32_t address_len = FIELD_EX32(s->mem_user1, SPI_MEM_USER1, USR_ADDR_BITLEN);
++    *len = (address_len + 1) / 8;
++
++    if (s->addr_phase_has_wb_mode && *len == 4) {
++        address = (address << 8) | FIELD_EX32(s->mem_rd_st, SPI_MEM_RD_STATUS, WB_MODE);
++    }
+     /* SPI Flash expects the address to be sent with MSB first. We make the assumption that
+      * the host computer uses a little-endian CPU. */
+     *addr = bswap32(address);
+-
+-    const uint32_t address_len = FIELD_EX32(s->mem_user1, SPI_MEM_USER1, USR_ADDR_BITLEN);
+-    *len = (address_len + 1) / 8;
+ }
+ 
+ static inline void esp32c3_spi_get_dummy(ESP32C3SpiState *s, uint32_t* len)
+diff --git a/hw/ssi/esp32c6_spi.c b/hw/ssi/esp32c6_spi.c
+new file mode 100644
+index 0000000..a8fca9e
+--- /dev/null
++++ b/hw/ssi/esp32c6_spi.c
+@@ -0,0 +1,33 @@
++/*
++ * ESP32-C6 SPI
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/ssi/esp32c6_spi.h"
++
++static void esp32c6_spi_init(Object *obj)
++{
++    ESP32C6SpiState *s = ESP32C6_SPI(obj);
++
++    s->parent.addr_phase_has_wb_mode = true;
++}
++
++static const TypeInfo esp32c6_spi_info = {
++    .name = TYPE_ESP32C6_SPI,
++    .parent = TYPE_ESP32C3_SPI,
++    .instance_size = sizeof(ESP32C6SpiState),
++    .instance_init = esp32c6_spi_init,
++};
++
++static void esp32c6_spi_register_types(void)
++{
++    type_register_static(&esp32c6_spi_info);
++}
++
++type_init(esp32c6_spi_register_types)
+diff --git a/hw/ssi/meson.build b/hw/ssi/meson.build
+index 365ddc7..48bd57e 100644
+--- a/hw/ssi/meson.build
++++ b/hw/ssi/meson.build
+@@ -13,6 +13,7 @@ system_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal-ospi.c'))
+ system_ss.add(when: 'CONFIG_IMX', if_true: files('imx_spi.c'))
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_spi.c','esp32_rmt.c','picsimlab_spi.c'))
+ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp32c3_spi.c'))
++system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp32c6_spi.c'))
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32s3_spi.c','esp32s3_gpspi.c'))
+ system_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_spi_host.c'))
+ system_ss.add(when: 'CONFIG_BCM2835_SPI', if_true: files('bcm2835_spi.c'))
+diff --git a/hw/timer/esp32c6_systimer.c b/hw/timer/esp32c6_systimer.c
+new file mode 100644
+index 0000000..20033f9
+--- /dev/null
++++ b/hw/timer/esp32c6_systimer.c
+@@ -0,0 +1,33 @@
++/*
++ * ESP32-C6 System Timer
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "hw/sysbus.h"
++#include "hw/registerfields.h"
++#include "hw/boards.h"
++#include "hw/timer/esp32c6_systimer.h"
++
++static void esp32c6_systimer_class_init(ObjectClass *klass, void *data)
++{
++}
++
++static const TypeInfo esp32c6_systimer_info = {
++    .name = TYPE_ESP32C6_SYSTIMER,
++    .parent = TYPE_ESP32C3_SYSTIMER,
++    .instance_size = sizeof(ESP32C6SysTimerState),
++    .class_init = esp32c6_systimer_class_init,
++    .class_size = sizeof(ESP32C6SysTimerClass),
++};
++
++static void esp32c6_systimer_register_types(void)
++{
++    type_register_static(&esp32c6_systimer_info);
++}
++
++type_init(esp32c6_systimer_register_types)
+diff --git a/hw/timer/esp32c6_timg.c b/hw/timer/esp32c6_timg.c
+new file mode 100644
+index 0000000..b19dfdf
+--- /dev/null
++++ b/hw/timer/esp32c6_timg.c
+@@ -0,0 +1,25 @@
++/*
++ * ESP32-C6 Timer Group
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qom/object.h"
++#include "hw/timer/esp32c6_timg.h"
++
++static const TypeInfo esp32c6_timg_info = {
++    .name = TYPE_ESP32C6_TIMG,
++    .parent = TYPE_ESP32C3_TIMG,
++    .instance_size = sizeof(ESP32C6TimgState),
++};
++
++static void esp32c6_timg_register_types(void)
++{
++    type_register_static(&esp32c6_timg_info);
++}
++
++type_init(esp32c6_timg_register_types)
+diff --git a/hw/timer/meson.build b/hw/timer/meson.build
+index 3ae213d..e03261e 100644
+--- a/hw/timer/meson.build
++++ b/hw/timer/meson.build
+@@ -37,6 +37,10 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
+     'esp_systimer.c',
+     'esp32c3_systimer.c'
+ ))
++system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
++    'esp32c6_timg.c',
++    'esp32c6_systimer.c',
++))
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
+     'esp_timg.c',
+     'esp32s3_timg.c',
+diff --git a/include/hw/char/esp32c3_uart.h b/include/hw/char/esp32c3_uart.h
+index a43ec1d..e667404 100644
+--- a/include/hw/char/esp32c3_uart.h
++++ b/include/hw/char/esp32c3_uart.h
+@@ -33,8 +33,19 @@ typedef struct ESP32C3UARTClass {
+     /* Virtual attributes/methods overriden */
+     void (*parent_uart_write)(void *opaque, hwaddr addr, uint64_t value, unsigned int size);
+     uint64_t (*parent_uart_read)(void *opaque, hwaddr addr, unsigned int size);
++
++    /* Offset of UART_RXD_CNT_REG on chips with the ESP32-C6 register layout, where it
++     * is past the ESP32 register block and AUTOBAUD_EN has moved in CONF0. Zero on the
++     * ESP32-C3 layout. (Espressif esp-develop) */
++    hwaddr rxd_cnt_reg;
+ } ESP32C3UARTClass;
+ 
++/* UART registers that differ on ESP32-C6 and newer chips */
++#define ESP32C6_UART_RXD_CNT_REG 0x84
++REG32(ESP32C6_UART_CONF0_SYNC, 0x20)
++    FIELD(ESP32C6_UART_CONF0_SYNC, AUTOBAUD_EN, 19, 1)
++    FIELD(ESP32C6_UART_CONF0_SYNC, RXFIFO_RST, 22, 1)
++
+ 
+ /**
+  * Define the ESP32-C3 specific registers, or the ones that saw their address or fields
+diff --git a/include/hw/char/esp32c6_uart.h b/include/hw/char/esp32c6_uart.h
+new file mode 100644
+index 0000000..e49532e
+--- /dev/null
++++ b/include/hw/char/esp32c6_uart.h
+@@ -0,0 +1,25 @@
++/*
++ * ESP32-C6 UART
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "esp32c3_uart.h"
++
++#define TYPE_ESP32C6_UART "esp32c6_soc.uart"
++#define ESP32C6_UART(obj)           OBJECT_CHECK(ESP32C6UARTState, (obj), TYPE_ESP32C6_UART)
++#define ESP32C6_UART_GET_CLASS(obj) OBJECT_GET_CLASS(ESP32C6UARTClass, obj, TYPE_ESP32C6_UART)
++#define ESP32C6_UART_CLASS(klass)   OBJECT_CLASS_CHECK(ESP32C6UARTClass, klass, TYPE_ESP32C6_UART)
++
++typedef struct ESP32C6UARTState {
++    ESP32C3UARTState parent;
++} ESP32C6UARTState;
++
++typedef struct ESP32C6UARTClass {
++    ESP32C3UARTClass parent_class;
++} ESP32C6UARTClass;
+diff --git a/include/hw/dma/esp32c6_gdma.h b/include/hw/dma/esp32c6_gdma.h
+new file mode 100644
+index 0000000..0461e98
+--- /dev/null
++++ b/include/hw/dma/esp32c6_gdma.h
+@@ -0,0 +1,27 @@
++/*
++ * ESP32-C6 GDMA
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/dma/esp32c3_gdma.h"
++
++#define TYPE_ESP32C6_GDMA "esp32c6.gdma"
++#define ESP32C6_GDMA(obj)           OBJECT_CHECK(ESP32C6GdmaState, (obj), TYPE_ESP32C6_GDMA)
++#define ESP32C6_GDMA_GET_CLASS(obj) OBJECT_GET_CLASS(ESP32C6GdmaClass, obj, TYPE_ESP32C6_GDMA)
++#define ESP32C6_GDMA_CLASS(klass)   OBJECT_CLASS_CHECK(ESP32C6GdmaClass, klass, TYPE_ESP32C6_GDMA)
++
++#define ESP32C6_GDMA_CHANNEL_COUNT  ESP32C3_GDMA_CHANNEL_COUNT
++
++typedef struct ESP32C6GdmaState {
++    ESP32C3GdmaState parent;
++} ESP32C6GdmaState;
++
++typedef struct ESP32C6GdmaClass {
++    ESP32C3GdmaClass parent_class;
++} ESP32C6GdmaClass;
+diff --git a/include/hw/dma/esp_gdma.h b/include/hw/dma/esp_gdma.h
+index d555249..22cbf08 100644
+--- a/include/hw/dma/esp_gdma.h
++++ b/include/hw/dma/esp_gdma.h
+@@ -129,6 +129,8 @@ typedef struct ESPGdmaClass {
+ 
+     /* All the attributes and method that are common to all instances must be stored here */
+     size_t m_channel_count;
++    /* Base of the internal RAM that descriptor addresses are relative to */
++    uint32_t ram_addr;
+ 
+     /* Virtual methods */
+     /**
+diff --git a/include/hw/gpio/esp32c6_gpio.h b/include/hw/gpio/esp32c6_gpio.h
+new file mode 100644
+index 0000000..51d38a8
+--- /dev/null
++++ b/include/hw/gpio/esp32c6_gpio.h
+@@ -0,0 +1,27 @@
++/*
++ * ESP32-C6 GPIO
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "esp32c3_gpio.h"
++
++#define TYPE_ESP32C6_GPIO "esp32c6.gpio"
++#define ESP32C6_GPIO(obj)           OBJECT_CHECK(ESP32C6GPIOState, (obj), TYPE_ESP32C6_GPIO)
++#define ESP32C6_GPIO_GET_CLASS(obj) OBJECT_GET_CLASS(ESP32C6GPIOClass, obj, TYPE_ESP32C6_GPIO)
++#define ESP32C6_GPIO_CLASS(klass)   OBJECT_CLASS_CHECK(ESP32C6GPIOClass, klass, TYPE_ESP32C6_GPIO)
++
++#define ESP32C6_STRAP_MODE_FLASH_BOOT 0x8
++
++typedef struct ESP32C6GPIOState {
++    ESP32C3GPIOState parent;
++} ESP32C6GPIOState;
++
++typedef struct ESP32C6GPIOClass {
++    ESP32C3GPIOClass parent_class;
++} ESP32C6GPIOClass;
+diff --git a/include/hw/misc/esp32c6_aes.h b/include/hw/misc/esp32c6_aes.h
+new file mode 100644
+index 0000000..25f141e
+--- /dev/null
++++ b/include/hw/misc/esp32c6_aes.h
+@@ -0,0 +1,28 @@
++/*
++ * ESP32-C6 AES accelerator, also used by ESP32-C5, ESP32-H2 and ESP32-H4
++ *
++ * These chips have the registers of the shared esp_aes model at the same
++ * offsets. Their extra registers, for pseudo rounds and for GCM on ESP32-H2,
++ * are not used by IDF's default config and are not modelled. ESP32-P4 has its
++ * own type, which adds the GCM block mode.
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/misc/esp_aes.h"
++
++#define TYPE_ESP32C6_AES "misc.esp32c6.aes"
++#define TYPE_ESP32P4_AES "misc.esp32p4.aes"
++
++typedef struct ESP32C6AesState {
++    ESPAesState parent;
++} ESP32C6AesState;
++
++typedef struct ESP32C6AesClass {
++    ESPAesClass parent_class;
++} ESP32C6AesClass;
+diff --git a/include/hw/misc/esp32c6_cache.h b/include/hw/misc/esp32c6_cache.h
+new file mode 100644
+index 0000000..d145e73
+--- /dev/null
++++ b/include/hw/misc/esp32c6_cache.h
+@@ -0,0 +1,83 @@
++/*
++ * ESP32-C6 Cache (EXTMEM) controller
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++#include "hw/hw.h"
++#include "hw/registerfields.h"
++#include "sysemu/block-backend.h"
++
++#define TYPE_ESP32C6_CACHE "esp32c6.cache"
++#define ESP32C6_CACHE(obj)           OBJECT_CHECK(ESP32C6CacheState, (obj), TYPE_ESP32C6_CACHE)
++#define ESP32C6_CACHE_GET_CLASS(obj) OBJECT_GET_CLASS(ESP32C6CacheState, obj, TYPE_ESP32C6_CACHE)
++#define ESP32C6_CACHE_CLASS(klass)   OBJECT_CLASS_CHECK(ESP32C6CacheState, klass, TYPE_ESP32C6_CACHE)
++
++/*
++ * ESP32-C6 cache region: data and instruction memory share the same
++ * cached region (no separate DBUS area like on the ESP32-C3).
++ */
++#define ESP32C6_CACHE_BASE 0x42000000
++
++/* C6 MMU: 256 entries * 64KB = 16MB region */
++#define ESP32C6_MMU_ENTRY_COUNT     256
++#define ESP32C6_PAGE_SIZE           (64 * 1024)
++#define ESP32C6_EXTMEM_REGION_SIZE  (ESP32C6_MMU_ENTRY_COUNT * ESP32C6_PAGE_SIZE)
++
++/**
++ * Size of the Cache I/O register space (same as C3)
++ */
++#define ESP32C6_CACHE_IO_SIZE 0x1000
++
++/**
++ * C6 cache register count (registers span offsets 0x000 to ~0x200)
++ */
++#define ESP32C6_CACHE_REG_COUNT (0x200 / sizeof(uint32_t))
++
++/**
++ * Convert a register address to its index in the registers array
++ */
++#define ESP32C6_CACHE_REG_IDX(addr) ((addr) / sizeof(uint32_t))
++
++typedef struct {
++    SysBusDevice parent;
++    BlockBackend *flash_blk;
++    MemoryRegion iomem;
++
++    bool         icache_enable;
++    hwaddr       cache_base;
++    MemoryRegion cache;
++
++    /* Registers for controlling the cache */
++    uint32_t regs[ESP32C6_CACHE_REG_COUNT];
++} ESP32C6CacheState;
++
++
++/* ======================================================================
++ * ESP32-C6 EXTMEM L1 cache register offsets
++ * From ESP-IDF: components/soc/esp32c6/register/soc/extmem_reg.h
++ *
++ * REG32(...) auto-generates the corresponding `A_*` address macros and
++ * `R_*` register-index macros, while FIELD(...) generates the bit shift,
++ * mask and `_SHIFT`/`_MASK` helpers used to read/write fields.
++ * ====================================================================== */
++
++REG32(EXTMEM_C6_L1_CACHE_CTRL,          0x004)
++REG32(EXTMEM_C6_L1_CACHE_FREEZE_CTRL,   0x02C)
++    FIELD(EXTMEM_C6_L1_CACHE_FREEZE_CTRL, EN,   16, 1)
++    FIELD(EXTMEM_C6_L1_CACHE_FREEZE_CTRL, DONE, 18, 1)
++REG32(EXTMEM_C6_L1_CACHE_SYNC_CTRL,     0x098)
++    FIELD(EXTMEM_C6_L1_CACHE_SYNC_CTRL, ENA,  0, 1)
++    FIELD(EXTMEM_C6_L1_CACHE_SYNC_CTRL, DONE, 4, 1)
++REG32(EXTMEM_C6_L1_CACHE_PRELOAD_CTRL,  0x0D8)
++    FIELD(EXTMEM_C6_L1_CACHE_PRELOAD_CTRL, ENA,  0, 1)
++    FIELD(EXTMEM_C6_L1_CACHE_PRELOAD_CTRL, DONE, 1, 1)
++REG32(EXTMEM_C6_L1_CACHE_AUTOLOAD_CTRL, 0x134)
++    FIELD(EXTMEM_C6_L1_CACHE_AUTOLOAD_CTRL, ENA,  0, 1)
++    FIELD(EXTMEM_C6_L1_CACHE_AUTOLOAD_CTRL, DONE, 1, 1)
+diff --git a/include/hw/misc/esp32c6_i2c_ana_mst.h b/include/hw/misc/esp32c6_i2c_ana_mst.h
+new file mode 100644
+index 0000000..9ad1f71
+--- /dev/null
++++ b/include/hw/misc/esp32c6_i2c_ana_mst.h
+@@ -0,0 +1,26 @@
++/*
++ * ESP32-C6 I2C Analog Master controller
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++
++#define TYPE_ESP32C6_I2C_ANA_MST "esp32c6.i2c_ana_mst"
++#define ESP32C6_I2C_ANA_MST(obj) OBJECT_CHECK(ESP32C6I2cAnaMstState, (obj), TYPE_ESP32C6_I2C_ANA_MST)
++
++#define ESP32C6_I2C_ANA_MST_IO_SIZE 0x100
++#define ESP32C6_I2C_ANA_MST_BASE    0x600AF800
++
++typedef struct {
++    SysBusDevice parent;
++    MemoryRegion iomem;
++    uint32_t i2c0_ctrl;
++    uint32_t i2c1_ctrl;
++    uint8_t regs[256][16];
++} ESP32C6I2cAnaMstState;
+diff --git a/include/hw/misc/esp32c6_intpri.h b/include/hw/misc/esp32c6_intpri.h
+new file mode 100644
+index 0000000..f730ebc
+--- /dev/null
++++ b/include/hw/misc/esp32c6_intpri.h
+@@ -0,0 +1,29 @@
++/*
++ * ESP32-C6 INTPRI — software-triggered cross-core interrupts
++ *
++ * On the ESP32-C6 the CPU_INTR_FROM_CPU_x registers live in the INTPRI
++ * peripheral block (DR_REG_INTPRI_BASE + 0x90..0x9C) rather than in the
++ * SYSTEM peripheral (as on the C3).
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++
++#define TYPE_ESP32C6_INTPRI "esp32c6.intpri"
++#define ESP32C6_INTPRI(obj) OBJECT_CHECK(ESP32C6IntpriState, (obj), TYPE_ESP32C6_INTPRI)
++
++#define ESP32C6_INTPRI_CPU_INTR_COUNT 4
++#define ESP32C6_INTPRI_IO_SIZE        0x100
++
++typedef struct {
++    SysBusDevice parent;
++    MemoryRegion iomem;
++    qemu_irq irqs[ESP32C6_INTPRI_CPU_INTR_COUNT];
++    uint32_t levels;
++} ESP32C6IntpriState;
+diff --git a/include/hw/misc/esp32c6_jtag.h b/include/hw/misc/esp32c6_jtag.h
+new file mode 100644
+index 0000000..475895b
+--- /dev/null
++++ b/include/hw/misc/esp32c6_jtag.h
+@@ -0,0 +1,32 @@
++/*
++ * ESP32-C6 USB Serial JTAG emulation
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/hw.h"
++#include "hw/sysbus.h"
++#include "hw/registerfields.h"
++#include "chardev/char-fe.h"
++
++#define TYPE_ESP32C6_JTAG "misc.esp32c6.usb_serial_jtag"
++#define ESP32C6_JTAG(obj) OBJECT_CHECK(ESP32C6UsbJtagState, (obj), TYPE_ESP32C6_JTAG)
++
++#define ESP32C6_JTAG_REGS_SIZE (0x84)
++
++/* USB Serial JTAG EP1 register offsets */
++#define USB_SERIAL_JTAG_EP1_REG                  0x00
++#define USB_SERIAL_JTAG_EP1_CONF_REG             0x04
++#define USB_SERIAL_JTAG_SERIAL_IN_EP_DATA_FREE   (1 << 1)
++#define USB_SERIAL_JTAG_WR_DONE                  (1 << 0)
++
++typedef struct ESP32C6UsbJtagState {
++    SysBusDevice parent_object;
++    MemoryRegion iomem;
++    CharBackend chr;
++} ESP32C6UsbJtagState;
+diff --git a/include/hw/misc/esp32c6_lp.h b/include/hw/misc/esp32c6_lp.h
+new file mode 100644
+index 0000000..4c005ca
+--- /dev/null
++++ b/include/hw/misc/esp32c6_lp.h
+@@ -0,0 +1,50 @@
++/*
++ * ESP32-C6 LP (Low Power) domain controller
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++
++#define TYPE_ESP32C6_LP "esp32c6.lp"
++#define ESP32C6_LP(obj) OBJECT_CHECK(ESP32C6LpState, (obj), TYPE_ESP32C6_LP)
++
++#define ESP32C6_LP_IO_SIZE 0x2000
++#define ESP32C6_LP_BASE     0x600B0000
++#define ESP32C6_LP_RESET_GPIO "esp32c6-lp-reset"
++
++typedef enum ESP32C6ResetReason {
++    ESP32C6_CHIP_POWER_ON        = 0x01,
++    ESP32C6_CORE_SW              = 0x03,
++    ESP32C6_CORE_DEEP_SLEEP      = 0x05,
++    ESP32C6_CORE_MWDT0           = 0x07,
++    ESP32C6_CORE_MWDT1           = 0x08,
++    ESP32C6_CORE_RTC_WDT         = 0x09,
++    ESP32C6_CPU0_MWDT0           = 0x0B,
++    ESP32C6_CPU0_SW              = 0x0C,
++    ESP32C6_CPU0_RTC_WDT         = 0x0D,
++    ESP32C6_SYS_BROWN_OUT        = 0x0F,
++    ESP32C6_SYS_RTC_WDT          = 0x10,
++    ESP32C6_CPU0_MWDT1           = 0x11,
++    ESP32C6_SYS_SUPER_WDT        = 0x12,
++    ESP32C6_CORE_EFUSE_CRC       = 0x14,
++    ESP32C6_CORE_USB_UART        = 0x15,
++    ESP32C6_CORE_USB_JTAG        = 0x16,
++    ESP32C6_CPU0_JTAG            = 0x18,
++    ESP32C6_RESET_REASON_MAX     = 0x19,
++} ESP32C6ResetReason;
++
++typedef struct {
++    SysBusDevice parent;
++    MemoryRegion iomem;
++    uint64_t lp_timer_counter;
++    /* LP_AON_STORE0..9: retained general-purpose registers. IDF keeps the boot time and the slow clock calibration here. */
++    uint32_t aon_store[10];
++    ESP32C6ResetReason reset_reason;
++    qemu_irq cpu_reset;
++} ESP32C6LpState;
+diff --git a/include/hw/misc/esp32c6_modem.h b/include/hw/misc/esp32c6_modem.h
+new file mode 100644
+index 0000000..2a2c73a
+--- /dev/null
++++ b/include/hw/misc/esp32c6_modem.h
+@@ -0,0 +1,26 @@
++/*
++ * ESP32-C6 MODEM_LPCON (Modem Low-Power Controller)
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++
++#define TYPE_ESP32C6_MODEM "esp32c6.modem_lpcon"
++#define ESP32C6_MODEM(obj) OBJECT_CHECK(ESP32C6ModemState, (obj), TYPE_ESP32C6_MODEM)
++
++#define ESP32C6_MODEM_IO_SIZE 0x100
++#define ESP32C6_MODEM_BASE    0x600AF000
++
++typedef struct {
++    SysBusDevice parent;
++    MemoryRegion iomem;
++    uint32_t clk_conf;
++    uint32_t clk_conf_force_on;
++    uint32_t rst_conf;
++} ESP32C6ModemState;
+diff --git a/include/hw/misc/esp32c6_pcr.h b/include/hw/misc/esp32c6_pcr.h
+new file mode 100644
+index 0000000..44c5e85
+--- /dev/null
++++ b/include/hw/misc/esp32c6_pcr.h
+@@ -0,0 +1,22 @@
++/*
++ * ESP32-C6 PCR (Peripheral Clock and Reset) controller
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++
++#define TYPE_ESP32C6_PCR "esp32c6.pcr"
++#define ESP32C6_PCR(obj) OBJECT_CHECK(ESP32C6PcrState, (obj), TYPE_ESP32C6_PCR)
++
++#define ESP32C6_PCR_IO_SIZE 0x1000
++
++typedef struct {
++    SysBusDevice parent;
++    MemoryRegion iomem;
++} ESP32C6PcrState;
+diff --git a/include/hw/misc/esp32c6_reg.h b/include/hw/misc/esp32c6_reg.h
+new file mode 100644
+index 0000000..702453c
+--- /dev/null
++++ b/include/hw/misc/esp32c6_reg.h
+@@ -0,0 +1,74 @@
++/*
++ * ESP32-C6 register base addresses and SoC definitions
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++/* Peripheral register base addresses (from ESP-IDF soc/esp32c6/register/soc/reg_base.h) */
++#define DR_REG_UART_BASE                        0x60000000
++#define DR_REG_UART1_BASE                       0x60001000
++#define DR_REG_SPI1_BASE                        0x60003000
++#define DR_REG_TIMERGROUP0_BASE                 0x60008000
++#define DR_REG_TIMERGROUP1_BASE                 0x60009000
++#define DR_REG_SYSTIMER_BASE                    0x6000A000
++#define DR_REG_TWAI_BASE                        0x6000B000
++#define DR_REG_USB_SERIAL_JTAG_BASE             0x6000F000
++#define DR_REG_INTERRUPT_BASE                   0x60010000
++#define DR_REG_GDMA_BASE                        0x60080000
++#define DR_REG_AES_BASE                         0x60088000
++#define DR_REG_SHA_BASE                         0x60089000
++#define DR_REG_ECC_MULT_BASE                    0x6008B000
++#define DR_REG_RSA_BASE                         0x6008A000
++#define DR_REG_HMAC_BASE                        0x6008D000
++#define DR_REG_DIGITAL_SIGNATURE_BASE           0x6008C000
++#define DR_REG_GPIO_BASE                        0x60091000
++#define DR_REG_SYSTEM_BASE                      0x60095000
++#define DR_REG_SYSCON_BASE                      0x60096000
++#define DR_REG_EFUSE_BASE                       0x600B0800
++#define DR_REG_RTC_I2C_BASE                     0x600B1800
++#define DR_REG_RTCCNTL_BASE                     0x600B1C00
++#define DR_REG_ASSIST_DEBUG_BASE                0x600C2000
++#define DR_REG_EXTMEM_BASE                      0x600C8000
++#define DR_REG_AES_XTS_BASE                     0x600CC000
++#define DR_REG_EMAC_BASE                        0x600CD000
++
++#define DR_REG_INTPRI_BASE                      0x600C5000
++#define DR_REG_PLIC_MX_BASE                     0x20001000
++#define DR_REG_PLIC_UX_BASE                     0x20001400
++
++#define ESP32C6_IO_START_ADDR                   (0x60000000)
++#define ESP32C6_UART_COUNT                      2
++#define ESP32C6_TWAI_COUNT                      2
++
++/* ESP32-C6 interrupt source numbers (from IDF soc/esp32c6/interrupts.c) */
++#define C6_ETS_EFUSE_INTR_SOURCE                14
++#define C6_ETS_FROM_CPU_INTR0_SOURCE            22
++#define C6_ETS_GPIO_INTR_SOURCE                 30
++#define C6_ETS_UART0_INTR_SOURCE                43
++#define C6_ETS_UART1_INTR_SOURCE                44
++#define C6_ETS_USB_SERIAL_JTAG_INTR_SOURCE      48
++#define C6_ETS_TG0_T0_LEVEL_INTR_SOURCE         51
++#define C6_ETS_TG0_WDT_LEVEL_INTR_SOURCE        53
++#define C6_ETS_TG1_T0_LEVEL_INTR_SOURCE         54
++#define C6_ETS_TG1_WDT_LEVEL_INTR_SOURCE        56
++#define C6_ETS_SYSTIMER_TARGET0_INTR_SOURCE      57
++#define C6_ETS_SYSTIMER_TARGET1_INTR_SOURCE      58
++#define C6_ETS_SYSTIMER_TARGET2_INTR_SOURCE      59
++#define C6_ETS_DMA_IN_CH0_INTR_SOURCE           66
++#define C6_ETS_DMA_IN_CH1_INTR_SOURCE           67
++#define C6_ETS_DMA_IN_CH2_INTR_SOURCE           68
++#define C6_ETS_DMA_OUT_CH0_INTR_SOURCE          69
++#define C6_ETS_DMA_OUT_CH1_INTR_SOURCE          70
++#define C6_ETS_DMA_OUT_CH2_INTR_SOURCE          71
++#define C6_ETS_SPI2_INTR_SOURCE                 72
++#define C6_ETS_SHA_INTR_SOURCE                   74
++#define C6_ETS_AES_INTR_SOURCE                   73
++#define C6_ETS_RSA_INTR_SOURCE                   75
++#define C6_ETS_ECC_INTR_SOURCE                   76
++
++#define ESP32C6_INT_MATRIX_INPUTS               77
+diff --git a/include/hw/misc/esp32c6_rsa.h b/include/hw/misc/esp32c6_rsa.h
+new file mode 100644
+index 0000000..6045cd1
+--- /dev/null
++++ b/include/hw/misc/esp32c6_rsa.h
+@@ -0,0 +1,30 @@
++/*
++ * RSA accelerator of ESP32-C6, also used by ESP32-C5 and ESP32-H2, and of ESP32-P4
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/misc/esp_rsa.h"
++
++#define TYPE_ESP32C6_RSA "misc.esp32c6.rsa"
++#define TYPE_ESP32P4_RSA "misc.esp32p4.rsa"
++
++/* Value of RSA_DATE_REG on all of these chips, from their rsa_reg.h in IDF */
++#define ESP32C6_RSA_DATE_REG_VALUE  0x20200618
++
++/* Operand sizes follow SOC_RSA_MAX_BIT_LEN: 3072 bits, and 4096 bits on ESP32-P4 */
++#define ESP32C6_RSA_MEM_BLK_SIZE    384
++#define ESP32P4_RSA_MEM_BLK_SIZE    512
++
++typedef struct ESP32C6RsaState {
++    ESPRsaState parent;
++} ESP32C6RsaState;
++
++typedef struct ESP32C6RsaClass {
++    ESPRsaClass parent_class;
++} ESP32C6RsaClass;
+diff --git a/include/hw/misc/esp32c6_sha.h b/include/hw/misc/esp32c6_sha.h
+new file mode 100644
+index 0000000..94e9be8
+--- /dev/null
++++ b/include/hw/misc/esp32c6_sha.h
+@@ -0,0 +1,25 @@
++/*
++ * ESP32-C6 SHA accelerator
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/misc/esp32c3_sha.h"
++
++#define TYPE_ESP32C6_SHA "misc.esp32c6.sha"
++#define ESP32C6_SHA(obj)           OBJECT_CHECK(ESP32C6ShaState, (obj), TYPE_ESP32C6_SHA)
++#define ESP32C6_SHA_GET_CLASS(obj) OBJECT_GET_CLASS(ESP32C6ShaClass, obj, TYPE_ESP32C6_SHA)
++#define ESP32C6_SHA_CLASS(klass)   OBJECT_CLASS_CHECK(ESP32C6ShaClass, klass, TYPE_ESP32C6_SHA)
++
++typedef struct ESP32C6ShaState {
++    ESP32C3ShaState parent;
++} ESP32C6ShaState;
++
++typedef struct ESP32C6ShaClass {
++    ESP32C3ShaClass parent_class;
++} ESP32C6ShaClass;
+diff --git a/include/hw/misc/esp32c6_spi_mem.h b/include/hw/misc/esp32c6_spi_mem.h
+new file mode 100644
+index 0000000..522ca92
+--- /dev/null
++++ b/include/hw/misc/esp32c6_spi_mem.h
+@@ -0,0 +1,38 @@
++/*
++ * ESP32-C6 SPI_MEM (SPI0) controller
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++#include "exec/memory.h"
++#include "sysemu/block-backend.h"
++
++#define TYPE_ESP32C6_SPI_MEM "esp32c6.spi_mem"
++#define ESP32C6_SPI_MEM(obj) OBJECT_CHECK(ESP32C6SpiMemState, (obj), TYPE_ESP32C6_SPI_MEM)
++
++#define ESP32C6_SPI_MEM_IO_SIZE 0x400
++#define ESP32C6_SPI_MEM_BASE    0x60002000
++
++#define C6_MMU_VALID_BIT       (1 << 9)
++#define C6_MMU_PAGE_NUM_MASK   0x1FF
++#define C6_MMU_ENTRY_COUNT     256
++#define C6_MMU_PAGE_SIZE       (64 * 1024)
++
++typedef struct {
++    SysBusDevice parent;
++    MemoryRegion iomem;
++
++    uint32_t mmu_item_index;
++    uint32_t mmu_entries[C6_MMU_ENTRY_COUNT];
++
++    uint32_t mmu_power_ctrl;
++
++    BlockBackend *flash_blk;
++    MemoryRegion *dcache_mr;
++} ESP32C6SpiMemState;
+diff --git a/include/hw/misc/esp_ecc.h b/include/hw/misc/esp_ecc.h
+new file mode 100644
+index 0000000..d360e16
+--- /dev/null
++++ b/include/hw/misc/esp_ecc.h
+@@ -0,0 +1,74 @@
++/*
++ * ECC accelerator of ESP32-C6 and newer chips
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++#include "hw/registerfields.h"
++
++#define TYPE_ESP_ECC "misc.esp.ecc"
++#define ESP_ECC(obj) OBJECT_CHECK(ESPEccState, (obj), TYPE_ESP_ECC)
++#define ESP_ECC_GET_CLASS(obj) OBJECT_GET_CLASS(ESPEccClass, obj, TYPE_ESP_ECC)
++#define ESP_ECC_CLASS(klass) OBJECT_CLASS_CHECK(ESPEccClass, klass, TYPE_ESP_ECC)
++
++#define TYPE_ESP32C5_ECC  "misc.esp32c5.ecc"
++#define TYPE_ESP32C6_ECC  "misc.esp32c6.ecc"
++#define TYPE_ESP32C61_ECC "misc.esp32c61.ecc"
++#define TYPE_ESP32H2_ECC  "misc.esp32h2.ecc"
++#define TYPE_ESP32H4_ECC  "misc.esp32h4.ecc"
++#define TYPE_ESP32P4_ECC  "misc.esp32p4.ecc"
++
++/* The largest parameter is a P-384 coordinate */
++#define ESP_ECC_MAX_BYTES 48
++#define ESP_ECC_MAX_WORDS (ESP_ECC_MAX_BYTES / 4)
++
++/* K, PX, PY, QX, QY, QZ. The chips without the extended modes stop at PY. */
++#define ESP_ECC_PARAM_MAX 6
++
++REG32(ECC_INT_RAW, 0x00C)
++REG32(ECC_INT_ST, 0x010)
++REG32(ECC_INT_ENA, 0x014)
++REG32(ECC_INT_CLR, 0x018)
++REG32(ECC_CONF, 0x01C)
++    FIELD(ECC_CONF, START, 0, 1)
++    FIELD(ECC_CONF, RESET, 1, 1)
++    FIELD(ECC_CONF, KEY_LENGTH, 2, 2)
++REG32(ECC_DATE, 0x0FC)
++REG32(ECC_MEM, 0x100)
++
++/* The fields of CONF after KEY_LENGTH and the memory stride differ per chip. */
++typedef struct ESPEccLayout {
++    uint8_t key_length_bits;
++    uint8_t work_mode_shift;
++    uint8_t work_mode_bits;
++    uint8_t result_shift;
++    uint8_t param_count;
++    uint8_t mem_stride;
++    /* With k = 0, ESP32-C61 boards leave PX and PY as they are; other chips return zeros */
++    bool mul_zero_keeps_point;
++    /* An ESP32-C6 board returns 2P for k = 1 and -2P for k = the curve order */
++    bool mul_small_k_doubles;
++    uint32_t date;
++} ESPEccLayout;
++
++typedef struct ESPEccState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    qemu_irq irq;
++
++    uint32_t conf;
++    bool int_raw;
++    bool int_ena;
++    uint32_t mem[ESP_ECC_PARAM_MAX][ESP_ECC_MAX_WORDS];
++} ESPEccState;
++
++typedef struct ESPEccClass {
++    SysBusDeviceClass parent_class;
++    const ESPEccLayout *layout;
++} ESPEccClass;
+diff --git a/include/hw/misc/esp_ecc_mpi.h b/include/hw/misc/esp_ecc_mpi.h
+new file mode 100644
+index 0000000..ed7a94f
+--- /dev/null
++++ b/include/hw/misc/esp_ecc_mpi.h
+@@ -0,0 +1,20 @@
++/*
++ * Helpers shared by the ESP ECC and ECDSA models
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include <gcrypt.h>
++
++/* Returns the libgcrypt name of a curve and its size in bytes, or NULL for a curve not modelled */
++const char *esp_ecc_curve_name(uint32_t curve, size_t *len);
++
++/* The hardware keeps big numbers as little-endian bytes in 32-bit registers */
++gcry_mpi_t esp_ecc_mpi_from_le(const uint32_t *mem, size_t len);
++void esp_ecc_mpi_to_le(gcry_mpi_t value, uint32_t *mem, size_t len);
++gcry_mpi_point_t esp_ecc_point_from_le(const uint32_t *x, const uint32_t *y, size_t len);
+diff --git a/include/hw/nvram/esp32c6_efuse.h b/include/hw/nvram/esp32c6_efuse.h
+new file mode 100644
+index 0000000..f981cf1
+--- /dev/null
++++ b/include/hw/nvram/esp32c6_efuse.h
+@@ -0,0 +1,26 @@
++/*
++ * ESP32-C6 eFuse emulation
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "esp32c3_efuse.h"
++
++#define TYPE_ESP32C6_EFUSE "nvram.esp32c6.efuse"
++#define ESP32C6_EFUSE(obj)           OBJECT_CHECK(ESP32C6EfuseState, (obj), TYPE_ESP32C6_EFUSE)
++#define ESP32C6_EFUSE_GET_CLASS(obj) OBJECT_GET_CLASS(ESP32C6EfuseClass, obj, TYPE_ESP32C6_EFUSE)
++#define ESP32C6_EFUSE_CLASS(klass)   OBJECT_CLASS_CHECK(ESP32C6EfuseClass, klass, TYPE_ESP32C6_EFUSE)
++
++typedef struct ESP32C6EfuseState {
++    ESP32C3EfuseState parent;
++} ESP32C6EfuseState;
++
++typedef struct ESP32C6EfuseClass {
++    ESP32C3EfuseClass parent_class;
++    DeviceRealize parent_realize;
++} ESP32C6EfuseClass;
+diff --git a/include/hw/riscv/esp32c6_clk.h b/include/hw/riscv/esp32c6_clk.h
+new file mode 100644
+index 0000000..f5b94b4
+--- /dev/null
++++ b/include/hw/riscv/esp32c6_clk.h
+@@ -0,0 +1,25 @@
++/*
++ * ESP32-C6 CPU Clock and Reset
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/riscv/esp32c3_clk.h"
++
++#define TYPE_ESP32C6_CLOCK "esp32c6.soc.clk"
++#define ESP32C6_CLOCK(obj)           OBJECT_CHECK(ESP32C6ClockState, (obj), TYPE_ESP32C6_CLOCK)
++#define ESP32C6_CLOCK_GET_CLASS(obj) OBJECT_GET_CLASS(ESP32C6ClockClass, obj, TYPE_ESP32C6_CLOCK)
++#define ESP32C6_CLOCK_CLASS(klass)   OBJECT_CLASS_CHECK(ESP32C6ClockClass, klass, TYPE_ESP32C6_CLOCK)
++
++typedef struct ESP32C6ClockState {
++    ESP32C3ClockState parent;
++} ESP32C6ClockState;
++
++typedef struct ESP32C6ClockClass {
++    ESP32C3ClockClass parent_class;
++} ESP32C6ClockClass;
+diff --git a/include/hw/riscv/esp32c6_intmatrix.h b/include/hw/riscv/esp32c6_intmatrix.h
+new file mode 100644
+index 0000000..6678d22
+--- /dev/null
++++ b/include/hw/riscv/esp32c6_intmatrix.h
+@@ -0,0 +1,58 @@
++/*
++ * ESP32-C6 Interrupt Matrix + PLIC
++ *
++ * The C6 splits interrupt control across two address blocks:
++ *   - Interrupt mapping registers at DR_REG_INTMTX_BASE (0x60010000)
++ *   - PLIC enable/priority/threshold at DR_REG_PLIC_MX_BASE (0x20001000)
++ *
++ * This device exposes both as separate MMIO regions (region 0 = mapping,
++ * region 1 = PLIC) so the machine code can place them at the correct
++ * addresses.
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/riscv/riscv_hart.h"
++#include "target/riscv/esp_cpu.h"
++#include "hw/hw.h"
++#include "hw/sysbus.h"
++
++#define ESP32C6_INT_MATRIX_INPUTS   77
++#define ESP32C6_CPU_INT_COUNT       (ESP_CPU_INT_LINES)
++
++#define ESP32C6_INT_MATRIX_OUTPUT_NAME "misc.esp32c6.intmatrix.out_irqs"
++
++#define TYPE_ESP32C6_INTMATRIX "misc.esp32c6.intmatrix"
++#define ESP32C6_INTMATRIX(obj) \
++    OBJECT_CHECK(ESP32C6IntMatrixState, (obj), TYPE_ESP32C6_INTMATRIX)
++
++#define ESP32C6_INTMATRIX_MAP_IO_SIZE  0x800
++#define ESP32C6_PLIC_IO_SIZE           0x400
++
++typedef struct ESP32C6IntMatrixState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion map_iomem;
++    MemoryRegion plic_iomem;
++
++    uint8_t irq_map[ESP32C6_INT_MATRIX_INPUTS];
++
++    uint8_t irq_prio[ESP32C6_CPU_INT_COUNT + 1];
++    uint8_t irq_thres;
++    uint64_t irq_enabled;
++    uint64_t irq_trigger;
++
++    /* >64 sources, so use a two-element array */
++    uint64_t irq_levels[2];
++
++    EspRISCVCPU *cpu;
++    qemu_irq out_irqs[ESP32C6_CPU_INT_COUNT + 1];
++} ESP32C6IntMatrixState;
++
++_Static_assert(sizeof(uint64_t) * 2 * 8 >= ESP32C6_INT_MATRIX_INPUTS,
++               "irq_levels[2] must cover all interrupt sources");
+diff --git a/include/hw/ssi/esp32c3_spi.h b/include/hw/ssi/esp32c3_spi.h
+index 3a6e666..bba869e 100644
+--- a/include/hw/ssi/esp32c3_spi.h
++++ b/include/hw/ssi/esp32c3_spi.h
+@@ -45,6 +45,12 @@ typedef struct ESP32C3SpiState {
+     uint32_t data_reg[ESP32C3_SPI_BUF_WORDS];
+     uint32_t mem_sus_st;
+     ESP32C3XtsAesState *xts_aes;
++    /*
++     * A 32-bit address phase is a 24-bit address from SPI_MEM_ADDR followed by
++     * the continuous read mode bits from WB_MODE, on chips that have no dummy
++     * output feature (ESP32-C6). On the others it is a 4-byte address.
++     */
++    bool addr_phase_has_wb_mode;
+ } ESP32C3SpiState;
+ 
+ 
+diff --git a/include/hw/ssi/esp32c6_spi.h b/include/hw/ssi/esp32c6_spi.h
+new file mode 100644
+index 0000000..5f76078
+--- /dev/null
++++ b/include/hw/ssi/esp32c6_spi.h
+@@ -0,0 +1,19 @@
++/*
++ * ESP32-C6 SPI
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/ssi/esp32c3_spi.h"
++
++#define TYPE_ESP32C6_SPI "ssi.esp32c6.spi"
++#define ESP32C6_SPI(obj) OBJECT_CHECK(ESP32C6SpiState, (obj), TYPE_ESP32C6_SPI)
++
++typedef struct ESP32C6SpiState {
++    ESP32C3SpiState parent;
++} ESP32C6SpiState;
+diff --git a/include/hw/timer/esp32c6_systimer.h b/include/hw/timer/esp32c6_systimer.h
+new file mode 100644
+index 0000000..541f04b
+--- /dev/null
++++ b/include/hw/timer/esp32c6_systimer.h
+@@ -0,0 +1,25 @@
++/*
++ * ESP32-C6 System Timer
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/timer/esp32c3_systimer.h"
++
++#define TYPE_ESP32C6_SYSTIMER           "esp32c6.systimer"
++#define ESP32C6_SYSTIMER(obj)           OBJECT_CHECK(ESP32C6SysTimerState, (obj), TYPE_ESP32C6_SYSTIMER)
++#define ESP32C6_SYSTIMER_GET_CLASS(obj) OBJECT_GET_CLASS(ESP32C6SysTimerClass, obj, TYPE_ESP32C6_SYSTIMER)
++#define ESP32C6_SYSTIMER_CLASS(klass)   OBJECT_CLASS_CHECK(ESP32C6SysTimerClass, (klass), TYPE_ESP32C6_SYSTIMER)
++
++typedef struct ESP32C6SysTimerState {
++    ESP32C3SysTimerState parent;
++} ESP32C6SysTimerState;
++
++typedef struct ESP32C6SysTimerClass {
++    ESP32C3SysTimerClass parent_class;
++} ESP32C6SysTimerClass;
+diff --git a/include/hw/timer/esp32c6_timg.h b/include/hw/timer/esp32c6_timg.h
+new file mode 100644
+index 0000000..138ea60
+--- /dev/null
++++ b/include/hw/timer/esp32c6_timg.h
+@@ -0,0 +1,28 @@
++/*
++ * ESP32-C6 Timer Group
++ *
++ * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ *
++ * Velxio: the ESP32-C3 timer group of this tree is the self-contained model
++ * (no esp_timg base, no class struct), so the C6 one subclasses it directly.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++#include "qemu/timer.h"
++#include "hw/timer/esp32c3_timg.h"
++
++#define TYPE_ESP32C6_TIMG           "timer.esp32c6.timg"
++#define ESP32C6_TIMG(obj)           OBJECT_CHECK(ESP32C6TimgState, (obj), TYPE_ESP32C6_TIMG)
++
++#define ESP32C6_T0_IRQ_INTERRUPT        ESP32C3_T0_IRQ_INTERRUPT
++#define ESP32C6_WDT_IRQ_INTERRUPT       ESP32C3_WDT_IRQ_INTERRUPT
++#define ESP32C6_WDT_IRQ_RESET           ESP32C3_WDT_IRQ_RESET
++
++typedef struct ESP32C6TimgState {
++    ESP32C3TimgState parent;
++} ESP32C6TimgState;
+diff --git a/target/riscv/cpu.c b/target/riscv/cpu.c
+index f219f0c..464ee44 100644
+--- a/target/riscv/cpu.c
++++ b/target/riscv/cpu.c
+@@ -942,6 +942,9 @@ static void riscv_cpu_reset_hold(Object *obj, ResetType type)
+     env->misa_mxl = mcc->misa_mxl_max;
+     env->priv = PRV_M;
+     env->mstatus &= ~(MSTATUS_MIE | MSTATUS_MPRV);
++    if (env->mstatus_warl_mask == 0) {
++        env->mstatus_warl_mask = UINT64_MAX;
++    }
+     if (env->misa_mxl > MXL_RV32) {
+         /*
+          * The reset status of SXL/UXL is undefined, but mstatus is WARL
+diff --git a/target/riscv/cpu.h b/target/riscv/cpu.h
+index 284b112..f7e854c 100644
+--- a/target/riscv/cpu.h
++++ b/target/riscv/cpu.h
+@@ -265,6 +265,14 @@ struct CPUArchState {
+      */
+     uint64_t mstatus;
+ 
++    /*
++     * Per-CPU WARL mask for mstatus: only bits set here are writable by the
++     * guest via CSR writes.  Default UINT64_MAX (all bits writable, generic
++     * RISC-V behavior).  The ESP32-C6 restricts it to match silicon, where
++     * MPRV and the S-mode bits are hardwired 0.
++     */
++    uint64_t mstatus_warl_mask;
++
+     uint64_t mip;
+     /*
+      * MIP contains the software writable version of SEIP ORed with the
+diff --git a/target/riscv/csr.c b/target/riscv/csr.c
+index 9846770..6835f1c 100644
+--- a/target/riscv/csr.c
++++ b/target/riscv/csr.c
+@@ -1636,6 +1636,8 @@ static RISCVException write_mstatus(CPURISCVState *env, int csrno,
+         mask |= (MSTATUS_MPELP | MSTATUS_SPELP);
+     }
+ 
++    mask &= env->mstatus_warl_mask;
++
+     mstatus = (mstatus & ~mask) | (val & mask);
+ 
+     env->mstatus = mstatus;
+diff --git a/target/riscv/esp_cpu.c b/target/riscv/esp_cpu.c
+index 34cc13f..37ae56e 100644
+--- a/target/riscv/esp_cpu.c
++++ b/target/riscv/esp_cpu.c
+@@ -47,6 +47,12 @@
+ #define ESP_CPU_CSR_GPIO_IN     0x804
+ #define ESP_CPU_CSR_GPIO_OUT    0x805
+ 
++/* Espressif PMA (Physical Memory Attribute) CSR ranges, ESP32-C6 and later */
++#define ESP_CPU_CSR_PMACFG0     0xBC0
++#define ESP_CPU_CSR_PMACFG15    0xBCF
++#define ESP_CPU_CSR_PMAADDR0    0xBD0
++#define ESP_CPU_CSR_PMAADDR15   0xBDF
++
+ 
+ static RISCVException esp_cpu_csr_predicate(CPURISCVState *env, int csrno) {
+     return RISCV_EXCP_NONE;
+@@ -101,6 +107,10 @@ static RISCVException esp_cpu_csr_read(CPURISCVState *env, int csrno, target_ulo
+         *ret_value = esp_cpu_get_cycles(&s->cc_machine);
+     } else if (csrno >= ESP_CPU_CSR_TSELECT && csrno <= ESP_CPU_CSR_TCONTROL) {
+         /* Nothing special to do here */
++    } else if (csrno >= ESP_CPU_CSR_PMACFG0 && csrno <= ESP_CPU_CSR_PMACFG15) {
++        *ret_value = s->pmacfg[csrno - ESP_CPU_CSR_PMACFG0];
++    } else if (csrno >= ESP_CPU_CSR_PMAADDR0 && csrno <= ESP_CPU_CSR_PMAADDR15) {
++        *ret_value = s->pmaaddr[csrno - ESP_CPU_CSR_PMAADDR0];
+     } else {
+         *ret_value = 0;
+     }
+@@ -117,6 +127,10 @@ static RISCVException esp_cpu_csr_write(CPURISCVState *env, int csrno, target_ul
+         s->cc_machine.cycles = new_value;
+     } else if (csrno >= ESP_CPU_CSR_TSELECT && csrno <= ESP_CPU_CSR_TCONTROL) {
+         /* Nothing special to do here */
++    } else if (csrno >= ESP_CPU_CSR_PMACFG0 && csrno <= ESP_CPU_CSR_PMACFG15) {
++        s->pmacfg[csrno - ESP_CPU_CSR_PMACFG0] = (uint32_t)new_value;
++    } else if (csrno >= ESP_CPU_CSR_PMAADDR0 && csrno <= ESP_CPU_CSR_PMAADDR15) {
++        s->pmaaddr[csrno - ESP_CPU_CSR_PMAADDR0] = (uint32_t)new_value;
+     }
+ 
+     return RISCV_EXCP_NONE;
+@@ -130,6 +144,53 @@ riscv_csr_operations esp_cpu_csr_ops = {
+ };
+ 
+ 
++/**
++ * mie on the ESP32-C6 (Espressif, esp-develop): the four CLINT enables keep
++ * their positions (USIE 0, MSIE 3, UTIE 4, MTIE 7); bits 1:2, 5:6 and 8:31
++ * are the per-line external-interrupt enables (MXIE). A line fires only when
++ * both its MXIE bit and its PLIC_MXINT_ENABLE bit are set. Writes go to
++ * `mie_enabled`; only the CLINT bits reach env->mie, with MEIE forced on so
++ * the generic dispatcher accepts what the interrupt matrix already gated.
++ */
++#define ESP_CPU_MIE_CLINT_MASK \
++    (BIT(0) /* USIE */ | BIT(3) /* MSIE */ | BIT(4) /* UTIE */ | BIT(7) /* MTIE */)
++
++static RISCVException esp_cpu_mie_csr_read(CPURISCVState *env, int csrno,
++                                           target_ulong *ret_value)
++{
++    EspRISCVCPU *s = esp_cpu_riscv_to_cpu(env);
++    *ret_value = s->mie_enabled;
++    return RISCV_EXCP_NONE;
++}
++
++static RISCVException esp_cpu_mie_csr_write(CPURISCVState *env, int csrno,
++                                            target_ulong new_value)
++{
++    EspRISCVCPU *s = esp_cpu_riscv_to_cpu(env);
++    s->mie_enabled = (uint32_t) new_value;
++    env->mie &= ~ESP_CPU_MIE_CLINT_MASK;
++    env->mie |= (new_value & ESP_CPU_MIE_CLINT_MASK) | MIP_MEIP;
++    if (s->mie_changed_cb) {
++        s->mie_changed_cb(s->mie_changed_opaque);
++    }
++    return RISCV_EXCP_NONE;
++}
++
++static riscv_csr_operations esp_cpu_mie_csr_ops = {
++    .predicate = esp_cpu_csr_predicate,
++    .read = esp_cpu_mie_csr_read,
++    .write = esp_cpu_mie_csr_write,
++};
++
++void esp_cpu_set_mie_changed_cb(EspRISCVCPU *cpu,
++                                void (*cb)(void *opaque),
++                                void *opaque)
++{
++    cpu->mie_changed_cb = cb;
++    cpu->mie_changed_opaque = opaque;
++}
++
++
+ static void esp_cpu_update_parent_irq(EspRISCVCPU *cpu)
+ {
+     if (cpu->irq_lines != 0) {
+@@ -190,8 +251,23 @@ static bool esp_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+         return false;
+     }
+ 
++    /* With mie as a per-line bitmap (ESP32-C6) the standard MEIE bit means
++     * nothing: the interrupt matrix has already gated the line, so make sure
++     * the generic `mie & mip` check accepts it, also in the window between a
++     * CPU reset (which clears env->mie) and the first guest mie write. */
++    CPURISCVState *menv = &cpu->parent_obj.env;
++    target_ulong saved_mie = 0;
++    if (cpu->mie_as_bitmap) {
++        saved_mie = menv->mie;
++        menv->mie |= MIP_MEIP;
++    }
++
+     const bool accepted = klass->parent_exec_interrupt(cs, interrupt_request);
+ 
++    if (cpu->mie_as_bitmap) {
++        menv->mie = saved_mie;
++    }
++
+     if (accepted) {
+         CPURISCVState *env = &cpu->parent_obj.env;
+         const bool vectored = (env->mtvec & 3) == 1;
+@@ -208,6 +284,25 @@ static bool esp_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+ }
+ 
+ 
++/**
++ * WFI wake-up. With mie as a per-line bitmap (ESP32-C6) the standard
++ * MEIE bit is not what enables external interrupts, so the generic
++ * (mip & mie) test would never wake the core for one. Other cores keep the
++ * generic test.
++ */
++static bool esp_cpu_has_work(CPUState *cs)
++{
++    EspRISCVCPU *cpu = ESP_CPU(cs);
++    EspRISCVCPUClass *klass = ESP_CPU_GET_CLASS(cpu);
++
++    if (cpu->mie_as_bitmap &&
++        (cpu->irq_lines != 0 || (cs->interrupt_request & CPU_INTERRUPT_HARD))) {
++        return true;
++    }
++    return klass->parent_has_work(cs);
++}
++
++
+ /**
+  * Taken from `cpu.c`, as this function is private in that file
+  */
+@@ -220,6 +315,9 @@ static void esp_cpu_reset(void *opaque)
+ {
+     EspRISCVCPU *cpu = opaque;
+     cpu->irq_lines = 0;
++    cpu->mie_enabled = 0;
++    memset(cpu->pmacfg, 0, sizeof(cpu->pmacfg));
++    memset(cpu->pmaaddr, 0, sizeof(cpu->pmaaddr));
+     qemu_irq_lower(cpu->parent_irq);
+     cpu_reset(CPU(cpu));
+ }
+@@ -238,6 +336,26 @@ static void esp_cpu_realize(DeviceState *dev, Error **errp)
+         error_report("MIP_MEIP already claimed");
+         exit(1);
+     }
++
++    /* CSR operations are global to the target, so the ones that only exist on
++     * the ESP32-C6 are installed when a C6 core is realized: a process runs
++     * one machine, and the ESP32-C3 keeps the stock behaviour. */
++    if (espcpu->has_pma) {
++        for (int i = ESP_CPU_CSR_PMACFG0; i <= ESP_CPU_CSR_PMAADDR15; i++) {
++            riscv_set_csr_ops(i, &esp_cpu_csr_ops);
++        }
++        /* The ESP32-C6 ROM and IDF touch the user trap CSRs (N extension) */
++        riscv_set_csr_ops(CSR_UIE, &esp_cpu_csr_ops);
++        riscv_set_csr_ops(CSR_UTVEC, &esp_cpu_csr_ops);
++        riscv_set_csr_ops(CSR_USCRATCH, &esp_cpu_csr_ops);
++        riscv_set_csr_ops(CSR_UEPC, &esp_cpu_csr_ops);
++        riscv_set_csr_ops(CSR_UCAUSE, &esp_cpu_csr_ops);
++        riscv_set_csr_ops(CSR_UTVAL, &esp_cpu_csr_ops);
++        riscv_set_csr_ops(CSR_UIP, &esp_cpu_csr_ops);
++    }
++    if (espcpu->mie_as_bitmap) {
++        riscv_set_csr_ops(CSR_MIE, &esp_cpu_mie_csr_ops);
++    }
+ }
+ 
+ static struct TCGCPUOps tcg_ops = { 0 };
+@@ -261,6 +379,7 @@ static void esp_cpu_override_tcg_interrupts(Object *obj)
+ 
+     /* Replace it with our overriden implementation */
+     tcg_ops.cpu_exec_interrupt = esp_cpu_exec_interrupt;
++    tcg_ops.cpu_exec_halt = esp_cpu_has_work;
+     cc->tcg_ops = &tcg_ops;
+ }
+ 
+@@ -315,6 +434,8 @@ static void esp_cpu_init(Object *obj)
+ 
+ static Property riscv_harts_props[] = {
+     DEFINE_PROP_UINT32("hartid-base", EspRISCVCPU, hartid_base, 0),
++    DEFINE_PROP_BOOL("has-pma", EspRISCVCPU, has_pma, false),
++    DEFINE_PROP_BOOL("mie-as-bitmap", EspRISCVCPU, mie_as_bitmap, false),
+     DEFINE_PROP_END_OF_LIST(),
+ };
+ 
+@@ -322,12 +443,17 @@ static Property riscv_harts_props[] = {
+ static void esp_cpu_class_init(ObjectClass *klass, void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
++    CPUClass *cc = CPU_CLASS(klass);
+     EspRISCVCPUClass *cpuclass = ESP_CPU_CLASS(klass);
+ 
+     device_class_set_props(dc, riscv_harts_props);
+     /* Save the parent realize function in order to be able to call it later */
+     device_class_set_parent_realize(dc, esp_cpu_realize,
+                                     &cpuclass->parent_realize);
++
++    /* WFI wake-up with mie as a per-line bitmap (ESP32-C6), see above */
++    cpuclass->parent_has_work = cc->has_work;
++    cc->has_work = esp_cpu_has_work;
+ }
+ 
+ static const TypeInfo esp_cpu_info = {
+diff --git a/target/riscv/esp_cpu.h b/target/riscv/esp_cpu.h
+index 2637d8a..23aa168 100644
+--- a/target/riscv/esp_cpu.h
++++ b/target/riscv/esp_cpu.h
+@@ -24,6 +24,15 @@
+ 
+ #define ESP_CPU_IRQ_LINES_NAME "espressif-cpu-irq-lines"
+ 
++/*
++ * mstatus WARL mask of the ESP32-C6: UIE(0), MIE(3), UPIE(4), MPIE(7),
++ * MPP(12:11), TW(21). All other bits (MPRV, SUM, MXR, the S-mode bits...)
++ * are hardwired 0 on silicon.
++ */
++#define ESP32C6_MSTATUS_WARL_MASK  (MSTATUS_MIE | MSTATUS_MPIE | \
++                                    MSTATUS_MPP | MSTATUS_TW | \
++                                    (1UL << 0) | (1UL << 4))
++
+ #define TYPE_ESP_RISCV_CPU      "espressif-riscv-cpu"
+ #define ESP_CPU(obj)            OBJECT_CHECK(EspRISCVCPU, (obj), TYPE_ESP_RISCV_CPU)
+ #define ESP_CPU_GET_CLASS(obj)  OBJECT_GET_CLASS(EspRISCVCPUClass, obj, TYPE_ESP_RISCV_CPU)
+@@ -60,8 +69,34 @@ typedef struct EspRISCVCPU {
+     qemu_irq parent_irq;
+     /* Bitmap of interrupt matrix output lines currently asserted on CPU inputs. */
+     uint32_t irq_lines;
++    /* Espressif PMA (Physical Memory Attribute) extension. Set by the SoC
++     * machine: the ESP32-C6 needs the PMA CSRs, the ESP32-C3 does not. */
++    bool has_pma;
++    /* PMA CSR storage. Enforcement is not modelled; the values round-trip. */
++    uint32_t pmacfg[16];   /* pmacfg0..15  at 0xBC0..0xBCF */
++    uint32_t pmaaddr[16];  /* pmaaddr0..15 at 0xBD0..0xBDF */
++    /* The ESP32-C6 repurposes mie (0x304) as a per-line external-interrupt
++     * enable bitmap (MXIE) next to the four CLINT enables (TRM Reg 1.8,
++     * section 1.6.2). When set, mie CSR writes land in `mie_enabled` and the
++     * interrupt matrix uses it as a second per-line gate. The ESP32-C3 keeps
++     * the standard mie and leaves this off. */
++    bool mie_as_bitmap;
++    uint32_t mie_enabled;
++    /* Called after every guest write to mie (mie_as_bitmap only), so the
++     * interrupt matrix can refresh its lines. */
++    void (*mie_changed_cb)(void *opaque);
++    void *mie_changed_opaque;
+ } EspRISCVCPU;
+ 
++/**
++ * Register a callback invoked after every guest write to the mie CSR.
++ * Only meaningful when mie_as_bitmap is set; `cpu->mie_enabled` is already
++ * updated when it runs.
++ */
++void esp_cpu_set_mie_changed_cb(EspRISCVCPU *cpu,
++                                void (*cb)(void *opaque),
++                                void *opaque);
++
+ 
+ typedef struct EspRISCVCPUClass {
+     /*< private >*/
+@@ -69,5 +104,6 @@ typedef struct EspRISCVCPUClass {
+     DeviceRealize parent_realize;
+     DeviceReset parent_reset;
+     bool (*parent_exec_interrupt)(CPUState *cpu, int interrupt_request);
++    bool (*parent_has_work)(CPUState *cpu);
+ 
+ } EspRISCVCPUClass;
+diff --git a/target/riscv/meson.build b/target/riscv/meson.build
+index 4321512..da27134 100644
+--- a/target/riscv/meson.build
++++ b/target/riscv/meson.build
+@@ -25,6 +25,7 @@ riscv_ss.add(files(
+   'vcrypto_helper.c'
+ ))
+ riscv_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp_cpu.c'))
++riscv_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp_cpu.c'))
+ 
+ riscv_system_ss = ss.source_set()
+ riscv_system_ss.add(files(

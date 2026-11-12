@@ -49,7 +49,7 @@ toolchain. Windows builds go through MSYS2 / MinGW — see
 | File | Architecture | Used for |
 |---|---|---|
 | `libqemu-xtensa.so` | Xtensa LX6 / LX7 | ESP32, ESP32-S3, ESP32-CAM, Arduino Nano ESP32 |
-| `libqemu-riscv32.so` | RISC-V RV32IMC | ESP32-C3, XIAO ESP32-C3 |
+| `libqemu-riscv32.so` | RISC-V RV32IMC / RV32IMAC | ESP32-C3, XIAO ESP32-C3, ESP32-C6, XIAO ESP32-C6 |
 
 The Velxio backend `dlopen`s these at runtime through
 `backend/app/services/qemu_runtime.py`. Drop the freshly built files
@@ -166,6 +166,7 @@ blobs must sit **beside** the library, not elsewhere:
 /app/lib/libqemu-xtensa.so      /app/lib/esp32-v3-rom.bin
 /app/lib/libqemu-riscv32.so     /app/lib/esp32-v3-rom-app.bin
                                 /app/lib/esp32c3-rom.bin
+                                /app/lib/esp32c6-rom.bin
                                 /app/lib/esp32s3_rev0_rom.bin
 ```
 
@@ -181,7 +182,7 @@ next simulation start picks it up. Running from source instead, copy
 into `backend/app/lib/`.
 
 You can also skip the container copy entirely: drop your `.so` files
-plus the four ROM blobs into `prebuilt/qemu/` before
+plus the five ROM blobs into `prebuilt/qemu/` before
 `docker compose build`, and the image build will use them instead of
 downloading anything.
 
@@ -189,8 +190,11 @@ downloading anything.
 
 The QEMU build does not produce the boot ROM dumps Velxio also needs
 (`esp32-v3-rom.bin`, `esp32-v3-rom-app.bin`, `esp32c3-rom.bin`,
-`esp32s3_rev0_rom.bin`). Those come from Espressif's open-source
-toolchain and are redistributable verbatim. The image already includes
+`esp32c6-rom.bin`, `esp32s3_rev0_rom.bin`). Those come from Espressif's open-source
+toolchain and are redistributable verbatim. `esp32c6-rom.bin` (327,680 bytes,
+sha256 `91db14c2419391308b108bac0b15fe3442a9c411cdd7f3fb088767c9fbc4b713`)
+is `pc-bios/esp32c6-rom.bin` from Espressif's QEMU (`esp-develop`, 7411393);
+`prebuilt/qemu/` carries a copy. The image already includes
 them at `/app/lib/`; you only need to replace them if you're working
 from a custom esp-idf version.
 
@@ -215,11 +219,11 @@ without `distlib`; install it and export `PYTHONPATH`.
 Read `build/ninja-link-*.log`, which the script keeps.
 
 **Velxio starts the simulation and QEMU reports an unknown machine
-(`esp32s3-picsimlab`, `esp32-picsimlab`, `esp32c3-picsimlab`)** — you
+(`esp32s3-picsimlab`, `esp32-picsimlab`, `esp32c3-picsimlab`, `esp32c6-picsimlab`)** — you
 built from an upstream clone rather than the source archive. See the
 warning at the top of this document.
 
-## 7. Local patches (libqemu-riscv32, ESP32-C3)
+## 7. Local patches (libqemu-riscv32, ESP32-C3 and ESP32-C6)
 
 The Rust (esp-hal) lane needs ESP32-C3 interrupts that the distributed
 `libqemu-riscv32` does not model. `docs/qemu-patches/` holds the patches. They
@@ -227,7 +231,11 @@ apply to Velxio's `qemu-source-83a944ce` archive (the one its listing names
 for `libqemu-riscv32-amd64` 1.2.7), and the library Velxio uses is built from
 **83a944ce + docs/qemu-patches**. It is not a rebuild of the distributed 1.2.7
 binary (see "Reference build" below). The patches change only the RISC-V
-library; `libqemu-xtensa` stays the distributed one.
+library; `libqemu-xtensa` stays the distributed one (0006 touches
+`hw/dma/esp_gdma.c`, which the Xtensa build also compiles, with the old
+behaviour as default; the Xtensa library is not rebuilt or shipped from this
+tree). 0006-0009 add the ESP32-C6 (`esp32c6`, `esp32c6-picsimlab`); the C3
+machines behave as before.
 
 | Patch | What it does | Origin |
 |---|---|---|
@@ -236,6 +244,10 @@ library; `libqemu-xtensa` stays the distributed one.
 | `0003-esp32c3-picsimlab-capability-marker.patch` | Exports `const int velxio_cap_c3_intr_status = 1`. The worker looks for it and logs one warning line for a Rust run on a library without it. | Velxio |
 | `0004-esp-systimer-carry-subtick-remainder.patch` | The SYSTIMER counter carries its sub-tick (62.5 ns) remainder between reads instead of dropping it on every read; the carry is zeroed on reset. | backport from Velxio `qemu-source-98580369` |
 | `0005-esp-efuse-skip-reload-before-realize.patch` | Fixes a startup abort (`esp_efuse.c:141 assert(s->mirror)`) on every C3 run with `-nic` (a sketch that uses WiFi). The unmodified 83a944ce archive has this bug, the distributed 1.2.7 binary does not, so without it a rebuild does not behave like stock. | backport from Velxio `qemu-source-98580369` |
+| `0006-esp32c6-espressif-soc-models.patch` | Espressif's ESP32-C6 SoC models and plain `-M esp32c6` machine (clock, interrupt matrix + PLIC with INTR_STATUS, INTPRI, PCR, LP, modem, cache, SPI0 MMU, eFuse, UART, TIMG, SYSTIMER, SPI1, GDMA, SHA/AES/RSA/ECC, USB-Serial-JTAG). Adapted to this tree: the CPU gets the C6-only `has-pma` (PMA CSRs) and `mie-as-bitmap` (mie as the per-line MXIE enable, WFI wake-up) properties and a per-CPU mstatus WARL mask, all inactive on the C3; the C6 subclasses get additive base-class fields with the C3 behaviour as default (UART `rxd_cnt_reg` for the C6 register layout, GDMA `ram_addr`, SPI1 `addr_phase_has_wb_mode`). The ROM blob is not in the patch (§5). | Espressif esp-develop `7411393`, adapted |
+| `0007-esp32c3-gpio-pad-count-per-chip.patch` | 0002's GPIO model and the C3 IO_MUX take their pad count from the chip (22 on the C3, 31 on the C6) and, on the C6, reset `FUNCn_OUT_SEL` to 128 (`SIG_GPIO_OUT_IDX`) and `FUNCn_IN_SEL` to 60. Also stops the C3 IO_MUX reading/writing `muxgpios[-1]` on an `IO_MUX_PIN_CTRL` access. | Velxio |
+| `0008-esp32c6-usb-serial-jtag-cdc.patch` | The USB-Serial-JTAG CDC port as a connected host sees it: SOF every millisecond (`SOF_INT_RAW`, `FRAM_NUM`), IN packets read on every flush (`SERIAL_IN_EMPTY`), an OUT (host to guest) FIFO (`SERIAL_OUT_RECV_PKT`, `OUT_EP_DATA_AVAIL`), the interrupt registers and line. Arduino's HWCDC (`Serial` on the XIAO ESP32-C6), IDF's console and esp-println's `auto` mode then write to it. | Velxio |
+| `0009-esp32c6-picsimlab-machine.patch` | `esp32c6-picsimlab`: GPIO (31 pads, source 30), IO_MUX, matrix sync, pin out/dir/in through the pinmap; UART0/1 on host uart ids 0/1 and the USB-Serial-JTAG port on id `0x10` (TX through `picsimlab_uart_tx_event(0x10, b)`, RX through `qemu_picsimlab_uart_receive(0x10, ...)`); APB_SARADC (the C3 model) on source 60 for `set_apin` and one-shot reads; eFuse `DIS_USB_SERIAL_JTAG_ROM_PRINT` set so ROM and bootloader text is on UART0 only; exports `velxio_cap_c6 = 1`. The `qemu_picsimlab_*` exports stay defined once, in `esp32c3_picsimlab.c`, and forward to the running machine (`esp_picsimlab_set_machine_ops`). | Velxio |
 
 Espressif's `40edccac4156` (interrupts lost when MIE=0) is already in the
 83a944ce tree (`esp32c3_intmatrix_update_line`, `EspRISCVCPU.irq_lines`), so
@@ -264,8 +276,8 @@ for p in "$VELXIO"/docs/qemu-patches/0*.patch; do patch -p1 --forward --batch < 
 # 3. the stock build script (about 1 min on 32 cores)
 PATH=$HOME/.local/bin:$PATH bash build_libqemu-esp32.sh
 
-# 4. check and install
-nm -D --defined-only build/libqemu-riscv32.so | grep -E 'velxio_cap_c3_intr_status|qemu_picsimlab_'
+# 4. check and install (the C6 ROM is not built: it comes from prebuilt/qemu, §5)
+nm -D --defined-only build/libqemu-riscv32.so | grep -E 'velxio_cap_|qemu_picsimlab_'
 cp build/libqemu-riscv32.so "$VELXIO"/prebuilt/qemu/libqemu-riscv32.so
 ```
 
@@ -276,7 +288,8 @@ every file outside the current directory, so it can report success having
 applied nothing. `--forward` refuses a patch that is already in, and the dry
 run stops the loop before anything is half-applied. Keep `libqemu-xtensa.so`
 and the ROM blobs from the distributed set. To try the library without
-rebuilding the image: `docker cp build/libqemu-riscv32.so velxio-dev:/app/lib/`.
+rebuilding the image: `docker cp build/libqemu-riscv32.so velxio-dev:/app/lib/`
+(and `docker cp prebuilt/qemu/esp32c6-rom.bin velxio-dev:/app/lib/` once).
 
 ### Reference build
 
@@ -287,6 +300,7 @@ rebuilding the image: `docker cp build/libqemu-riscv32.so velxio-dev:/app/lib/`.
 | distributed `libqemu-riscv32-amd64` 1.2.7 | `f11f7d894b6a6f7f90c62a289b646576ce7763d9baf4c4616dd3acd9f754c7e0` |
 | 83a944ce, unmodified | `d21fe3201fa703421617faca0cf14f33465df4d98f402ae2713e30d4979d09a6` |
 | 83a944ce + docs/qemu-patches 0001-0005 | `5933928178fbc1f60bfffe97d25543bc0caba51945bdf0299a08e9d8ef90a8df` |
+| 83a944ce + docs/qemu-patches 0001-0009 (fresh unpack, the shipped `prebuilt/qemu` library) | `e7fb8467395826c5996304261db8735fd402bb7db556d9f071a7e502fa0017ef` |
 
 These hashes do not reproduce on another machine: the library embeds build
 paths and debug info, and links static glib/slirp from the build host. The
@@ -294,12 +308,15 @@ distributed 1.2.7 was built on Ubuntu 24.04 (GCC 13.3, glibc floor 2.38);
 these builds need glibc 2.34. Compare the interface instead: the `NEEDED`
 list (libgcrypt, libfdt, libz, libm, libc), the exported `qemu_picsimlab_*` /
 `picsimlab_*` symbols (`nm -D --defined-only`; the patched build adds only
-`velxio_cap_c3_intr_status`) and the machines (`esp32c3`, `esp32c3-picsimlab`).
+`velxio_cap_c3_intr_status`, `velxio_cap_c6` and the two internal helpers
+`esp_picsimlab_set_machine_ops` / `esp_picsimlab_pinmap`) and the machines (`esp32c3`,
+`esp32c3-picsimlab`, `esp32c6`, `esp32c6-picsimlab`).
 
 ### Tests
 
 With the library under test as `VELXIO_LIBQEMU_RISCV32` (`esp32c3-rom.bin`
-beside it), in the dev container or a throwaway one from the same image:
+and `esp32c6-rom.bin` beside it), in the dev container or a throwaway one from
+the same image:
 
 - `test/backend/integration/test_esp32c3_rust_interrupts.py`: the seed, the
   Phase 0 embassy and `#[handler]` + busy-wait probes and esp-generate 2.0.0
@@ -316,6 +333,23 @@ beside it), in the dev container or a throwaway one from the same image:
   and ONLOW with the pin host-driven) give the same results on the
   distributed, unmodified-rebuilt and patched libraries, and a WiFi (`-nic`)
   run boots.
+
+ESP32-C6 (`esp32c6-picsimlab`, images in `VELXIO_C6_PROBES`, the shared
+`c6-probes` directory; the Arduino ones compile through the backend if absent):
+
+- `test/backend/integration/test_esp32c6_rust_emulation.py` (the C6 Rust
+  gate): the seed template built with `--features esp32c6` (espflash's IDF 6.1
+  bootloader) boots, prints, blinks GPIO18 at 2 Hz and switches to fast blink
+  through its `#[handler]` GPIO interrupt on GPIO1; `velxio_cap_c6` is
+  exported. esp-println's `auto` mode sees the host's SOF and prints on the
+  USB-Serial-JTAG port (uart 16), so the checks read the merged stream.
+- `test/backend/integration/test_esp32c6_rust_interrupts.py`: the Phase 0
+  embassy + esp-rtos and `#[handler]` + busy-wait probes built for the C6.
+- `test/backend/integration/test_esp32c6_gpio_interrupts.py`: Arduino
+  (XIAO ESP32-C6) `ONLOW` + `INPUT_PULLUP` and `FALLING` as on the C3; HWCDC
+  `Serial` on uart 16 from `setup()` on, host input echoed back, `Serial0` and
+  the boot text on UART0 only; a generic `esp32c6` board on UART0;
+  `micropython-esp32c6.bin` (IDF 5.5.1) boots to a REPL on both ports.
 
 ### Busy-wait timing
 
@@ -342,6 +376,17 @@ keep shift 3: their `delay()` sleeps in the idle task. The worker logs which
 rule chose the setting on every C3 run: the compile lane's `firmware_kind`
 (`'rust'` from the Rust lane, passed through the browser with the firmware),
 else a scan of the image for an esp-hal source path.
+
+The ESP32-C6 uses the same SYSTIMER model and the same rules
+(`RISCV_ICOUNT_POLICY` in the worker), measured on `esp32c6-picsimlab`:
+
+| Image | `-icount` | result |
+|---|---|---|
+| Rust seed / probes (`Delay` 250 ms) | off | 250 ms half-period |
+| Rust DHT22 driver (GPIO2) + DHT22 | off / 5 / 6 / 7 | no response / 3 of 3 frames (833 ms half-period) / 6 of 6 frames (387 ms) / checksum errors |
+| Arduino XIAO C6, `delay(250)` + two prints | 3 / 4 / off | 292 / 291 / 253 ms per loop |
+
+So: Arduino / ESP-IDF shift 3, Rust off, Rust with a line sensor shift 6.
 
 ## License notes
 
