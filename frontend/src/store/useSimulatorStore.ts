@@ -1676,7 +1676,11 @@ interface SimulatorState {
    * Record a board's build. `extras.uf2` is the RP2 hardware-flash artifact
    * (see BoardInstance.compiledUf2); omitted/null for every other family.
    */
-  compileBoardProgram: (boardId: string, program: string, extras?: { uf2?: string | null }) => void;
+  compileBoardProgram: (
+    boardId: string,
+    program: string,
+    extras?: { uf2?: string | null; firmwareKind?: string | null },
+  ) => void;
   loadMicroPythonProgram: (
     boardId: string,
     files: Array<{ name: string; content: string }>,
@@ -2400,8 +2404,10 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
         esp32BridgeEpoch: s.esp32BridgeEpoch + 1,
       }));
       // A build that finished while the board waited goes into the new runtime.
-      const program = get().boards.find((b) => b.id === id)?.compiledProgram;
-      if (program) get().compileBoardProgram(id, program);
+      const waiting = get().boards.find((b) => b.id === id);
+      const program = waiting?.compiledProgram;
+      if (program)
+        get().compileBoardProgram(id, program, { firmwareKind: waiting?.firmwareKind ?? null });
     }
   }
 
@@ -3037,7 +3043,11 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       useEditorStore.getState().setActiveGroup(board.activeFileGroupId);
     },
 
-    compileBoardProgram: (boardId: string, program: string, extras?: { uf2?: string | null }) => {
+    compileBoardProgram: (
+      boardId: string,
+      program: string,
+      extras?: { uf2?: string | null; firmwareKind?: string | null },
+    ) => {
       const board = get().boards.find((b) => b.id === boardId);
       if (!board) {
         console.warn(`[compileBoardProgram] board not found: ${boardId}`);
@@ -3052,7 +3062,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
         // Note: isEsp32Kind() includes C3 boards, so they route through Esp32Bridge
         // for full WiFi/BLE emulation via qemu-system-riscv32.
         const esp32Bridge = getEsp32Bridge(boardId);
-        if (esp32Bridge) esp32Bridge.loadFirmware(program);
+        if (esp32Bridge) esp32Bridge.loadFirmware(program, extras?.firmwareKind ?? null);
       } else if (isStm32BoardKind(board.boardKind)) {
         // STM32: send the compiled .elf (base64) to QEMU via the bridge.
         getStm32Bridge(boardId)?.loadFirmware(program);
@@ -3105,10 +3115,11 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       // The .uf2 rides along for RP2 boards (hardware flash); everything
       // else leaves it null so a stale one never outlives its build.
       const compiledUf2 = extras?.uf2 ?? null;
+      const firmwareKind = extras?.firmwareKind ?? null;
       set((s) => {
         const boards = s.boards.map((b) =>
           b.id === boardId
-            ? { ...b, compiledProgram: program, compiledSourceHash, compiledUf2 }
+            ? { ...b, compiledProgram: program, compiledSourceHash, compiledUf2, firmwareKind }
             : b,
         );
         const isActive = s.activeBoardId === boardId;
@@ -3433,6 +3444,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
                 compiledProgram: null,
                 compiledUf2: null,
                 hasWifi: undefined,
+                firmwareKind: null,
               }
             : b,
         ),
@@ -3672,7 +3684,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
           // Ensure firmware is loaded into the bridge (handles page-refresh case
           // where _pendingFirmware is lost but compiledProgram is still in store).
           if (!esp32Bridge.hasFirmware() && board.compiledProgram) {
-            esp32Bridge.loadFirmware(board.compiledProgram);
+            esp32Bridge.loadFirmware(board.compiledProgram, board.firmwareKind ?? null);
           }
 
           esp32Bridge.connect();

@@ -227,6 +227,10 @@ export interface BoardInstance {
   activeFileGroupId: string;
   languageMode: LanguageMode; // 'arduino' (default), 'micropython' or 'espidf'
   hasWifi?: boolean; // set by compiler — true when sketch uses WiFi
+  /** What built compiledProgram, as the compile lane reports it ('rust' for a
+   *  cargo build). The QEMU worker times Rust images differently; null/undefined
+   *  (uploads, older builds) leaves it to the worker's image scan. */
+  firmwareKind?: string | null;
   wifiStatus?: WifiStatus;
   bleStatus?: BleStatus;
   // ESP32-only — populated when the user opens Board Options... on the

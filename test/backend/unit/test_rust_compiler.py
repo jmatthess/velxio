@@ -997,6 +997,8 @@ class RoutingTests(unittest.TestCase):
         self.assertFalse(resp.has_wifi)
         self.assertEqual(resp.binary_type, "bin")
         self.assertEqual(resp.diagnostics[0]["file"], "src/bin/main.rs")
+        # The worker times Rust images differently; the frontend passes this on.
+        self.assertEqual(resp.firmware_kind, "rust")
 
     def test_rust_on_a_non_esp32_board(self):
         req = CompileRequest(files=[{"name": "Cargo.toml", "content": "x"}],
@@ -1010,9 +1012,10 @@ class RoutingTests(unittest.TestCase):
     def test_arduino_esp32_still_goes_to_esp_idf(self):
         req = CompileRequest(files=[{"name": "sketch.ino", "content": "x"}],
                              board_fqbn="esp32:esp32:esp32c3")
-        _, rust, idf = self._run(req)
+        resp, rust, idf = self._run(req)
         rust.assert_not_called()
         idf.assert_awaited_once()
+        self.assertIsNone(resp.firmware_kind)
 
     def test_rust_error_kind_is_kept(self):
         failed = {"success": False, "stdout": "", "stderr": "error[E0433]: ...",
@@ -1028,6 +1031,7 @@ class RoutingTests(unittest.TestCase):
             resp = run(compile_module._run_compile(req, [{"name": "Cargo.toml", "content": "x"}]))
         self.assertEqual(resp.error_kind, "missing_library")
         self.assertEqual(resp.diagnostics, [])
+        self.assertIsNone(resp.firmware_kind)
 
 
 class AsyncPathTests(unittest.TestCase):

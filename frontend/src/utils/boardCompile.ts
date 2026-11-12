@@ -149,7 +149,10 @@ export async function compileBoardForFlash(
     const uf2 = result.uf2_content ?? null;
     if (opts.record !== false) {
       const sim = useSimulatorStore.getState();
-      sim.compileBoardProgram(board.id, program, { uf2 });
+      sim.compileBoardProgram(board.id, program, {
+        uf2,
+        firmwareKind: result.firmware_kind ?? null,
+      });
       if (result.has_wifi !== undefined) sim.updateBoard(board.id, { hasWifi: result.has_wifi });
     }
     return { ok: true, program, uf2, elapsedMs };

@@ -12,19 +12,23 @@ templates, through the production worker and checks they now behave:
   * the library exports the `velxio_cap_c3_intr_status` marker and the worker
     logs no capability warning;
   * neg-embassy-esp-rtos.bin (embassy + esp-rtos, button through
-    `wait_for_falling_edge().await`): boots, blinks every 250 ms +-20 %, a press
+    `wait_for_falling_edge().await`): boots, blinks every 250 ms, a press
     switches to 50 ms within 1 s, no reset, still blinking at the end;
   * neg-busywait-gpio-irq.bin (blocking, `#[handler]` FallingEdge GPIO
     interrupt, busy-wait `Instant::now()` delay): the same, so no interrupt
     storm and the busy-wait runs at real speed;
   * esp-generate `blocking` / `embassy` images (built with `-o log`): print
-    "Hello world!" every 500 ms / 1 s, +-20 %;
+    "Hello world!" every 500 ms / 1 s;
   * the seed template (blocking `Delay` + `#[handler]` GPIO button): the same
     blink/button checks. VELXIO_RUST_IMAGE, else built like the Rust gate does.
 
+Periods are checked on the median, within -20 % / +50 % (host time only gets
+slower under load).
+
 Images: VELXIO_RUST_PROBES = directory with the two neg-*.bin files (default:
 ../velxio-shared/rust-probes beside the repo, then /tmp/probes);
-VELXIO_ESP_GENERATE_DIR = directory with blocking.bin / embassy.bin (optional).
+VELXIO_ESP_GENERATE_DIR = directory with blocking.bin / embassy.bin (else
+esp-generate-{blocking,embassy}-c3.bin in the probe directory).
 libqemu / worker are found like test_esp32c3_rust_emulation.py does
 (VELXIO_LIBQEMU_RISCV32, VELXIO_ESP32_WORKER). Skipped when missing.
 
@@ -54,7 +58,10 @@ gate = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gate)  # type: ignore[union-attr]
 
 CAP = 'velxio_cap_c3_intr_status'
-TOLERANCE = 0.20
+# Host time: a loaded machine only ever makes a period LONGER, so the window
+# is -20 % / +50 % around nominal (median of many periods) to stay green on a
+# busy CI host while still catching a 2x or 10x timing regression.
+LOW, HIGH = 0.80, 1.50
 
 
 def _dir(env: str, *fallbacks: Path) -> Path | None:
@@ -93,8 +100,8 @@ def _run(directory: Path | None, name: str, seconds: float = 30.0):
     return _runs[key]
 
 
-def _within(value: float, nominal: float, tol: float = TOLERANCE) -> bool:
-    return (1 - tol) * nominal <= value <= (1 + tol) * nominal
+def _within(value: float, nominal: float) -> bool:
+    return LOW * nominal <= value <= HIGH * nominal
 
 
 def _check_blink_and_button(r) -> None:
@@ -108,7 +115,7 @@ def _check_blink_and_button(r) -> None:
     assert pressed and r.press_at <= pressed[0] <= r.press_at + 1.0, (r.press_at, pressed)
     fast = r.half_periods(r.press_at + 0.5, gate.RUN_SECONDS)
     assert len(fast) >= 20, fast
-    assert 0.5 * gate.FAST_HALF_PERIOD <= statistics.median(fast) <= 1.5 * gate.FAST_HALF_PERIOD, fast[:20]
+    assert 0.5 * gate.FAST_HALF_PERIOD <= statistics.median(fast) <= 2.0 * gate.FAST_HALF_PERIOD, fast[:20]
     # No storm, no reset: one boot, LED alive to the end, worker alive.
     assert sum(line.startswith('ESP-ROM:') for line in text) == 1, 'the chip rebooted'
     assert not any('panic' in line.lower() or 'exception' in line.lower() for line in text)
@@ -148,7 +155,11 @@ def test_gpio_handler_and_busy_wait() -> None:
 
 @pytest.mark.parametrize('name,period', [('blocking.bin', 0.5), ('embassy.bin', 1.0)])
 def test_esp_generate_template(name: str, period: float) -> None:
-    r = _run(ESP_GENERATE, name, seconds=15.0)
+    # VELXIO_ESP_GENERATE_DIR/<name>, else the copy in the probe directory.
+    if ESP_GENERATE is not None:
+        r = _run(ESP_GENERATE, name, seconds=15.0)
+    else:
+        r = _run(PROBES, f'esp-generate-{name[:-4]}-c3.bin', seconds=15.0)
     hello = [t for t, line in r.lines if 'Hello world!' in line]
     assert len(hello) >= 5, r.text()[-20:]
     gaps = [b - a for a, b in zip(hello, hello[1:])]

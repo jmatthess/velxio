@@ -706,6 +706,10 @@ class CompileResponse(BaseModel):
     # docs/rust-compile-contract.md). The editor draws its markers from this
     # instead of parsing rustc text. None from the other lanes.
     diagnostics: list[dict] | None = None
+    # What built the program: 'rust' from the Rust lane, None from the others.
+    # The frontend passes it to the QEMU worker with the firmware, which times
+    # a Rust esp-hal image differently (esp32_worker.icount_shift_for_run).
+    firmware_kind: str | None = None
 
     @model_validator(mode="after")
     def _classify(self) -> "CompileResponse":
@@ -983,6 +987,7 @@ async def _run_compile(
             error=result.get("error"),
             error_kind=result.get("error_kind"),
             diagnostics=result.get("diagnostics") or [],
+            firmware_kind="rust" if result["success"] else None,
         )
 
     # One report per compile: never inherit the previous job's.

@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 # Bump when the seed template (services/rust-template) or anything else that
 # changes what a given request builds to changes. It is folded into the
 # compile route's toolchain epoch, so cached artifacts are invalidated.
-RUST_TEMPLATE_VERSION = "2026-11-12.2"
+RUST_TEMPLATE_VERSION = "2026-11-12.3"
 
 # Pinned toolchain (PHASE0.md). Every cargo / rustup subprocess carries it,
 # otherwise a project's rust-toolchain.toml makes the rustup proxy

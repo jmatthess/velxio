@@ -59,6 +59,8 @@ export interface CompileResult {
   /** RP2040 / RP2350: base64 .uf2 for hardware flash (the .bin above feeds the emulator). */
   uf2_content?: string | null;
   has_wifi?: boolean; // True when sketch uses WiFi (ESP32 only)
+  /** 'rust' for a Rust (cargo) build; absent for the other lanes. */
+  firmware_kind?: string | null;
   stdout: string;
   stderr: string;
   error?: string;

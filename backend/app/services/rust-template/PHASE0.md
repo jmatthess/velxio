@@ -180,9 +180,14 @@ shifts 4-6 only scale that, and `shift=auto` averages real time but swings
 
 Now: `icount_shift_for_run` gives a Rust esp-hal image on the C3 no `-icount`
 (guest time = host time), unless a line sensor (DHT22, HC-SR04, IR) is
-attached, which keeps shift 3 for pulse timing. Busy-waits, `Delay`, embassy
-timers all measure 250 ms +-1 % (the seed: 251 ms slow, 51 ms fast). Arduino /
-ESP-IDF images keep shift 3. Measurements: `docs/BUILD-QEMU.md`, "Busy-wait
+attached at start, which gets shift 6: guest-timed pulses (a Rust DHT22 driver
+decodes every frame) at ~1.6x slower busy-waits instead of ~13x at shift 3. A
+line sensor added mid-run prints a `[velxio]` restart note in the serial
+monitor. Busy-waits, `Delay`, embassy timers all measure 250 ms +-1 % on host
+time (the seed: 251 ms slow, 51 ms fast). Arduino / ESP-IDF images keep shift
+3. The worker learns that an image is Rust from the compile lane
+(`firmware_kind: 'rust'`), else by scanning it for an esp-hal source path, and
+logs which rule it used. Measurements: `docs/BUILD-QEMU.md`, "Busy-wait
 timing".
 
 ### 4. The seed

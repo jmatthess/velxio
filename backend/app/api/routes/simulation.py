@@ -112,6 +112,9 @@ async def simulation_websocket(websocket: WebSocket, client_id: str):
                 firmware_b64 = msg_data.get('firmware_b64')
                 sensors      = msg_data.get('sensors', [])
                 wifi_enabled = bool(msg_data.get('wifi_enabled', False))
+                # 'rust' when the Rust lane built the firmware (the worker
+                # times those images differently); absent = let it scan.
+                firmware_kind = msg_data.get('firmware_kind') or None
                 # Who is on the board's SPI bus and how each one is selected
                 # (project board-buses-2026-09, F4). It rides with the start so
                 # the worker knows the bus before the guest clocks a byte.
@@ -129,7 +132,7 @@ async def simulation_websocket(websocket: WebSocket, client_id: str):
                     await esp_lib_manager.start_instance(
                         client_id, board, qemu_callback, firmware_b64, sensors,
                         wifi_enabled=wifi_enabled, wifi_hostfwd_port=wifi_hostfwd_port,
-                        bus_map=bus_map)
+                        bus_map=bus_map, firmware_kind=firmware_kind)
                 else:
                     logger.warning('[%s] libqemu-xtensa not available — using subprocess fallback', client_id)
                     esp_qemu_manager.start_instance(
@@ -144,7 +147,9 @@ async def simulation_websocket(websocket: WebSocket, client_id: str):
                 firmware_b64 = msg_data.get('firmware_b64', '')
                 if firmware_b64:
                     if _use_lib():
-                        esp_lib_manager.load_firmware(client_id, firmware_b64)
+                        esp_lib_manager.load_firmware(
+                            client_id, firmware_b64,
+                            firmware_kind=msg_data.get('firmware_kind') or None)
                     else:
                         esp_qemu_manager.load_firmware(client_id, firmware_b64)
 

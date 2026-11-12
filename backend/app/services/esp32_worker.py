@@ -664,29 +664,86 @@ def _has_line_sensor(sensors: list) -> bool:
 # A Rust esp-hal image on the C3 runs on host time. Its Delay and
 # Instant::now() busy-wait on SYSTIMER reads, and under -icount every MMIO
 # read in the middle of a translation block exits the block and replays it
-# (cpu_io_recompile), so this host managed ~10 M guest instructions/s in
-# that loop: at shift 3 (8 ns per instruction) a 500 ms busy-wait took
-# 6.3-7.3 s of wall time, shifts 4/5/6 scale it by exactly 1/2, 1/4, 1/8
-# (1.53 / 0.74 / 0.37 s per 250 ms), and shift=auto averages real time but
-# swings 180-370 ms per 250 ms period. With -icount off the busy-wait, the
-# SYSTIMER-alarm sleep and embassy all measure 250 ms +-1% and boot cleanly
-# (docs/BUILD-QEMU.md "Local patches", stage 2). Arduino/ESP-IDF images keep
-# shift 3: their delay() sleeps in the idle task, so they never paid this.
-# A Rust run with a line sensor keeps shift 3 too, so a pulse-timing driver
-# sees each GPIO read cost guest-microseconds, not a host callback.
+# (cpu_io_recompile), so the reference host managed ~10 M guest
+# instructions/s in that loop: at shift 3 (8 ns per instruction) a 500 ms
+# busy-wait took 6.3-7.3 s of wall time, shifts 4/5/6 scale it by exactly
+# 1/2, 1/4, 1/8, and shift=auto averages real time but swings 180-370 ms per
+# 250 ms period. With -icount off the busy-wait, the SYSTIMER-alarm sleep and
+# embassy all measure 250 ms +-1 % (docs/BUILD-QEMU.md "Local patches").
+# Arduino/ESP-IDF images keep shift 3: their delay() sleeps in the idle task.
+#
+# A Rust image with a line sensor (DHT22, HC-SR04, IR) needs guest-timed GPIO
+# reads, so it gets -icount, but shift 6 rather than 3: a bit-banged Rust
+# DHT22 driver decoded 12/12 frames at shift 6 (and 4/4 at shift 5, 1/1 at 3),
+# while its 250 ms Delay took ~0.40 s instead of ~3.3 s. Shift 7 broke the
+# checksum (one guest instruction = 128 ns is too coarse for a 26 us bit).
+ICOUNT_SHIFT_RUST_LINE_SENSORS = 6
+
+
 def icount_shift_for_run(machine: str, wifi_enabled: bool, sensors: list,
                          firmware_is_upy: bool,
                          firmware_is_rust: bool = False) -> int | None:
     """The `-icount` shift for this run, or None to leave guest time on host time."""
     if 'c3' in machine:
-        if firmware_is_rust and not _has_line_sensor(sensors):
-            return None
+        if firmware_is_rust:
+            return ICOUNT_SHIFT_RUST_LINE_SENSORS if _has_line_sensor(sensors) else None
         return ICOUNT_SHIFT_C3
     if wifi_enabled or not firmware_is_upy:
         return None
     if not _has_line_sensor(sensors):
         return None
     return ICOUNT_SHIFT_LINE_SENSORS
+
+
+def icount_reason(machine: str, shift: int | None, firmware_is_rust: bool,
+                  rust_rule: str, sensors: list) -> str:
+    """One log line saying which rule picked this run's -icount (C3 runs)."""
+    setting = 'off' if shift is None else str(shift)
+    if 'c3' not in machine:
+        return f'-icount {setting}'
+    if not firmware_is_rust:
+        return f'-icount {setting}: C3 default ({rust_rule})'
+    if shift is None:
+        return (f'-icount off: Rust esp-hal image ({rust_rule}), guest time is host '
+                'time, so busy-wait Delay/Instant run at real speed')
+    return (f'-icount {setting}: Rust esp-hal image ({rust_rule}) with a line sensor; '
+            'pulse timing is guest-timed, and busy-waits (Delay, Instant) run '
+            '~1.5-2x slower than real time on the reference host')
+
+
+def rust_image_rule(firmware_kind, fw_bytes: bytes, scan) -> tuple[bool, str]:
+    """(is a Rust esp-hal image, which rule said so).
+
+    The compile lane's word wins: the frontend passes `firmware_kind`
+    ('rust' from the Rust lane) with the firmware. Without it (an uploaded
+    image, an older client) the image is scanned for an esp-hal source path.
+    """
+    if firmware_kind:
+        kind = str(firmware_kind).lower()
+        return kind == 'rust', f'firmware_kind={kind} from the compile lane'
+    found = bool(scan(fw_bytes))
+    return found, ('image scan: esp-hal source path found' if found
+                   else 'image scan: no esp-hal source path')
+
+
+def restart_needed_note(machine: str, wifi_enabled: bool, sensors: list,
+                        firmware_is_upy: bool, firmware_is_rust: bool,
+                        running_shift: int | None, sensor_type: str, gpio: int) -> str | None:
+    """A sensor attached mid-run that this run's -icount cannot time.
+
+    -icount is fixed at QEMU start. When the sensors now on the board would
+    have picked another setting, say so on the serial monitor rather than let
+    the sensor's driver time out without a word.
+    """
+    wanted = icount_shift_for_run(machine, wifi_enabled, sensors, firmware_is_upy,
+                                  firmware_is_rust)
+    if wanted == running_shift or sensor_type not in LINE_SENSOR_TYPES:
+        return None
+    have = 'off' if running_shift is None else str(running_shift)
+    return (f'\r\n[velxio] {sensor_type} on GPIO{gpio} was added while the simulation '
+            f'runs. It needs -icount {wanted} (guest-timed pulses) and this run started '
+            f'with -icount {have}, so its readings will fail. Stop and start the '
+            'simulation to use it.\r\n')
 
 
 # Exported by a libqemu-riscv32 whose C3 interrupt matrix reports
@@ -730,6 +787,8 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
     initial_sensors   = cfg.get('sensors', [])
     wifi_enabled      = cfg.get('wifi_enabled', False)
     wifi_hostfwd_port = cfg.get('wifi_hostfwd_port', 0)
+    # 'rust' when the Rust compile lane built the firmware; absent = scan it.
+    firmware_kind     = cfg.get('firmware_kind')
 
     # Adjust GPIO pinmap based on chip: ESP32-C3 has only 22 GPIOs; the
     # ESP32-S3 has 49 (GPIO0..48). The identity pinmap's length is what
@@ -880,7 +939,8 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             firmware_is_esp_hal = _mod.firmware_is_esp_hal
         fw_bytes = pad_to_flash_size(base64.b64decode(firmware_b64))
         firmware_is_upy = firmware_is_micropython(fw_bytes)
-        firmware_is_rust = firmware_is_esp_hal(fw_bytes)
+        firmware_is_rust, rust_rule = rust_image_rule(firmware_kind, fw_bytes,
+                                                      firmware_is_esp_hal)
         _cap_warning = c3_rust_capability_warning(machine, firmware_is_rust, lib)
         if _cap_warning:
             _log(_cap_warning)
@@ -917,14 +977,14 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         b'-drive', f'file={firmware_path},if=mtd,format=raw'.encode(),
     ]
 
-    # Deterministic instruction counting for stable timers. Always on for the
-    # ESP32-C3 (RISC-V needs deterministic timing to boot); on the Xtensa
-    # machines only for the runs that need it, see icount_shift_for_run().
+    # Instruction counting, per icount_shift_for_run(): on the ESP32-C3 shift 3
+    # for Arduino/ESP-IDF images, off for a Rust esp-hal image (shift 6 when it
+    # has a line sensor); on the Xtensa machines only for a MicroPython run
+    # with a line sensor.
     icount_shift = icount_shift_for_run(machine, wifi_enabled, initial_sensors, firmware_is_upy,
                                         firmware_is_rust)
-    if 'c3' in machine and icount_shift is None:
-        _log('-icount off: Rust esp-hal image, guest time is host time '
-             '(busy-wait Delay/Instant run at real speed)')
+    if 'c3' in machine:
+        _log(icount_reason(machine, icount_shift, firmware_is_rust, rust_rule, initial_sensors))
     if icount_shift is not None:
         args_list.extend([b'-icount', str(icount_shift).encode()])
         if 'c3' not in machine:
@@ -3512,6 +3572,16 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             gpio = int(cmd['pin'])
             sensor_type = cmd.get('sensor_type', '')
             refuse_unmodelled_line_sensor(cmd)
+            _note = restart_needed_note(
+                machine, wifi_enabled,
+                [{'sensor_type': str(sd.get('type', ''))} for sd in _sensors.values()]
+                + [{'sensor_type': sensor_type}],
+                firmware_is_upy, firmware_is_rust, icount_shift, sensor_type, gpio)
+            if _note:
+                _emit({'type': 'serial_output', 'data': _note, 'uart': 0})
+                _emit({'type': 'system', 'event': 'restart_required',
+                       'reason': 'icount', 'sensor_type': sensor_type, 'pin': gpio})
+                _log(_note.strip())
             with _sensors_lock:
                 # The record replaces whatever was on this pin; an I2C target
                 # it registered goes with it, whatever the new one is.

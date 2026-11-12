@@ -8,7 +8,7 @@
  *   Frontend → Backend
  *     { type: 'start_esp32',        data: { board: BoardKind, firmware_b64?: string } }
  *     { type: 'stop_esp32' }
- *     { type: 'load_firmware',      data: { firmware_b64: string } }
+ *     { type: 'load_firmware',      data: { firmware_b64: string, firmware_kind?: 'rust' } }
  *     { type: 'esp32_serial_input', data: { bytes: number[], uart?: number } }
  *     { type: 'esp32_gpio_in',      data: { pin: number, state: 0 | 1 } }
  *     { type: 'esp32_adc_set',      data: { channel: number, millivolts: number } }
@@ -205,6 +205,12 @@ export class Esp32Bridge {
 
   /** Set to true before connect() to enable WiFi NIC in QEMU. */
   wifiEnabled = false;
+
+  /**
+   * What built the pending firmware ('rust' from the Rust compile lane), sent
+   * with it so the worker need not guess from the image. null = unknown.
+   */
+  firmwareKind: string | null = null;
 
   /**
    * Base64 FAT16 image for the BOARD's own microSD slot, set before connect().
@@ -487,6 +493,7 @@ export class Esp32Bridge {
           // A clock chip's record says the tab's time as of this start.
           sensors: withHostClock(this._pendingSensors),
           wifi_enabled: this.wifiEnabled,
+          ...(this.firmwareKind ? { firmware_kind: this.firmwareKind } : {}),
         },
       });
     };
@@ -785,10 +792,17 @@ export class Esp32Bridge {
    * Load a compiled firmware (base64-encoded .bin) into the running ESP32.
    * If not yet connected, the firmware will be sent on next connect().
    */
-  loadFirmware(firmwareBase64: string): void {
+  loadFirmware(firmwareBase64: string, firmwareKind: string | null = null): void {
     this._pendingFirmware = firmwareBase64;
+    this.firmwareKind = firmwareKind;
     if (this._connected) {
-      this._send({ type: 'load_firmware', data: { firmware_b64: firmwareBase64 } });
+      this._send({
+        type: 'load_firmware',
+        data: {
+          firmware_b64: firmwareBase64,
+          ...(firmwareKind ? { firmware_kind: firmwareKind } : {}),
+        },
+      });
     }
   }
 

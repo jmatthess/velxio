@@ -246,6 +246,7 @@ class EspLibManager:
         wifi_enabled: bool = False,
         wifi_hostfwd_port: int = 0,
         bus_map: dict | None = None,
+        firmware_kind: str | None = None,
     ) -> None:
         # Stop any existing instance for this client_id first
         if client_id in self._instances:
@@ -269,6 +270,8 @@ class EspLibManager:
             # in a command after the start: the guest can clock a byte before a
             # command would arrive (project board-buses-2026-09, F4).
             **({'bus_map': bus_map} if bus_map else {}),
+            # 'rust' from the Rust compile lane; absent = the worker scans the image.
+            **({'firmware_kind': firmware_kind} if firmware_kind else {}),
         })
 
         logger.info('Launching esp32_worker for %s (machine=%s, script=%s, python=%s)',
@@ -367,7 +370,8 @@ class EspLibManager:
         await asyncio.to_thread(_wait_and_kill)
         logger.info('WorkerInstance %s shut down', client_id)
 
-    def load_firmware(self, client_id: str, firmware_b64: str) -> None:
+    def load_firmware(self, client_id: str, firmware_b64: str,
+                      firmware_kind: str | None = None) -> None:
         """Hot-reload firmware: stop the current worker and start a fresh one."""
         with self._instances_lock:
             inst = self._instances.get(client_id)
@@ -380,7 +384,8 @@ class EspLibManager:
         async def _restart() -> None:
             await self.stop_instance(client_id)
             await asyncio.sleep(0.1)
-            await self.start_instance(client_id, board_type, callback, firmware_b64)
+            await self.start_instance(client_id, board_type, callback, firmware_b64,
+                                      firmware_kind=firmware_kind)
 
         asyncio.ensure_future(_restart())
 
