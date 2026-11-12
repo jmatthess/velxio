@@ -32,7 +32,7 @@ export type BoardKind =
   | 'stm32-netduino2' // Netduino 2 (F205, Cortex-M3), QEMU (serial until F205 GPIO wired)
   | 'attiny85'; // AVR ATtiny85, browser emulation (avr8js)
 
-export type LanguageMode = 'arduino' | 'micropython' | 'espidf';
+export type LanguageMode = 'arduino' | 'micropython' | 'espidf' | 'rust';
 
 /** Extra QEMU-Linux board kinds registered at runtime by a private overlay
  *  (proBoardRegistry defs with `piFamily: true`). They route through the same
@@ -97,6 +97,38 @@ export const BOARD_SUPPORTS_ESPIDF = new Set<BoardKind>([
   'xiao-esp32-c3',
   'aitewinrobot-esp32c3-supermini',
 ]);
+
+/** Boards that can build Rust (esp-hal, no_std) projects. Only the simulated
+ *  ESP32-C3 family for now: the image is built for the C3 that Velxio emulates
+ *  (the same source also targets an ESP32-C6 via a cargo feature, but that chip
+ *  is not emulated locally). */
+export const BOARD_SUPPORTS_RUST = new Set<BoardKind>([
+  'esp32-c3',
+  'xiao-esp32-c3',
+  'aitewinrobot-esp32c3-supermini',
+]);
+
+/**
+ * True when `kind` can run `mode`. Arduino is the baseline (a board with no
+ * FQBN simply never gets there); every other mode is opt-in per board. Use it
+ * wherever a persisted/untrusted mode string is applied to a board, so an
+ * old .vlx or a hand-edited project cannot put a Uno into Rust mode.
+ */
+export function boardSupportsLanguageMode(kind: BoardKind, mode: LanguageMode | undefined): boolean {
+  switch (mode) {
+    case undefined:
+    case 'arduino':
+      return true;
+    case 'micropython':
+      return BOARD_SUPPORTS_MICROPYTHON.has(kind);
+    case 'espidf':
+      return BOARD_SUPPORTS_ESPIDF.has(kind);
+    case 'rust':
+      return BOARD_SUPPORTS_RUST.has(kind);
+    default:
+      return false;
+  }
+}
 
 export interface WifiStatus {
   status: string; // 'initializing' | 'connected' | 'got_ip' | 'disconnected'

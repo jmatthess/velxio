@@ -37,7 +37,7 @@ describe('file icon registry', () => {
 
 describe('editor languages', () => {
   it('opens .html, .css and .js files with their Monaco language', () => {
-    const src = readFileSync(join(__dirname, '../components/editor/CodeEditor.tsx'), 'utf8');
+    const src = readFileSync(join(__dirname, '../components/editor/editorLanguage.ts'), 'utf8');
     expect(src).toMatch(/ext === 'html' \|\| ext === 'htm'\) return 'html'/);
     expect(src).toMatch(/ext === 'css'\) return 'css'/);
     expect(src).toMatch(/return 'javascript'/);

@@ -4,6 +4,7 @@
  * Collection of example projects that users can load and run
  */
 
+import { RUST_TEMPLATE_FILES } from './rustTemplate.generated';
 import { circuitExamples } from './examples-circuits';
 import { analogExamples } from './examples-analog';
 import { analogProjectExamples } from './examples-analog-projects';
@@ -87,10 +88,10 @@ export interface ExampleProject {
   code: string;
   /**
    * Optional language mode for the active board. When 'micropython' or
-   * 'espidf', loadExample switches the board into that mode before
+   * 'espidf' or 'rust', loadExample switches the board into that mode before
    * populating files.
    */
-  languageMode?: 'arduino' | 'micropython' | 'espidf';
+  languageMode?: 'arduino' | 'micropython' | 'espidf' | 'rust';
   /**
    * Optional multi-file payload for single-board examples. When present it
    * overrides ``code`` — every entry is loaded into the active file group as-is.
@@ -651,6 +652,60 @@ void app_main(void) {
         id: 'w-gnd',
         start: { componentId: 'led-ext', pinName: 'C' },
         end: { componentId: 'esp32', pinName: 'GND' },
+        color: '#2c3e50',
+      },
+    ],
+  },
+  // ── Rust (esp-hal) on the simulated ESP32-C3. The files are the editor's
+  // Rust seed (the whole Cargo project), so the example and a fresh Rust
+  // project cannot drift apart. ──
+  {
+    id: 'c3-rust-blink',
+    title: 'XIAO ESP32-C3: Rust Blink + Button',
+    description:
+      'Blink an LED on D10 (GPIO10) from a no_std Rust project built with esp-hal, and press the button on D1 (GPIO3) to switch between slow and fast blinking. Pick "Rust" in the language selector to start more projects like this. Rust builds use a polling template for now (interrupt support coming).',
+    category: 'basics',
+    difficulty: 'intermediate',
+    boardType: 'xiao-esp32-c3',
+    languageMode: 'rust',
+    tags: ['esp32-c3', 'rust', 'esp-hal', 'gpio', 'xiao'],
+    code: '',
+    files: RUST_TEMPLATE_FILES.map((f) => ({ name: f.path, content: f.content })),
+    components: [
+      // 220R keeps the LED under its 20 mA rating on a 3.3 V GPIO.
+      { type: 'wokwi-resistor', id: 'r-led', x: 340, y: 120, properties: { value: '220' } },
+      { type: 'wokwi-led', id: 'led-ext', x: 470, y: 100, properties: { color: 'red' } },
+      { type: 'wokwi-pushbutton', id: 'btn1', x: 470, y: 200, properties: { color: 'green' } },
+    ],
+    wires: [
+      {
+        id: 'w-d10-r',
+        start: { componentId: 'xiao-esp32-c3', pinName: 'D10' },
+        end: { componentId: 'r-led', pinName: '1' },
+        color: '#e74c3c',
+      },
+      {
+        id: 'w-r-led',
+        start: { componentId: 'r-led', pinName: '2' },
+        end: { componentId: 'led-ext', pinName: 'A' },
+        color: '#e74c3c',
+      },
+      {
+        id: 'w-led-gnd',
+        start: { componentId: 'led-ext', pinName: 'C' },
+        end: { componentId: 'xiao-esp32-c3', pinName: 'GND' },
+        color: '#2c3e50',
+      },
+      {
+        id: 'w-d1-btn',
+        start: { componentId: 'xiao-esp32-c3', pinName: 'D1' },
+        end: { componentId: 'btn1', pinName: '1.l' },
+        color: '#27ae60',
+      },
+      {
+        id: 'w-btn-gnd',
+        start: { componentId: 'btn1', pinName: '2.l' },
+        end: { componentId: 'xiao-esp32-c3', pinName: 'GND' },
         color: '#2c3e50',
       },
     ],

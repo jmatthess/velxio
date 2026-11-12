@@ -11,6 +11,7 @@ import { useProjectStore } from '../store/useProjectStore';
 import { fqbnForLanguage, type BoardInstance } from '../types/board';
 import { isNoiseBuildLine } from './compilationLogger';
 import { publishCompileOutput } from '../lib/intellisenseRegistry';
+import { publishCompileDiagnostics } from '../lib/compileDiagnostics';
 import { fingerprintSources } from './sourceFingerprint';
 
 /** Per-board compile extras (ESP32 options, SPIFFS, manifest, language, analytics). */
@@ -30,7 +31,13 @@ export function compileOptionsForBoard(
     libraries: board?.libraries,
     // Pure ESP-IDF mode (issue #139): compile the user's app_main() sources
     // without the arduino-esp32 component.
-    language: board?.languageMode === 'espidf' ? 'espidf' : undefined,
+    // Rust (esp-hal) mode: the backend runs cargo instead of ESP-IDF/arduino-cli.
+    language:
+      board?.languageMode === 'espidf'
+        ? 'espidf'
+        : board?.languageMode === 'rust'
+          ? 'rust'
+          : undefined,
     ...more,
   };
 }
@@ -126,6 +133,8 @@ export async function compileBoardForFlash(
     publishCompileOutput(
       result.success ? '' : [result.stderr, result.error].filter(Boolean).join('\n'),
     );
+    // Structured diagnostics (Rust) -> editor markers; empty clears them.
+    publishCompileDiagnostics(result.success ? [] : result.diagnostics);
     const elapsedMs = performance.now() - t0;
     if (!result.success) {
       const text = [result.stderr, result.error].filter(Boolean).join('\n').trim();

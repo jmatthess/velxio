@@ -238,7 +238,7 @@ export interface ProBoardDef {
    */
   defaultFiles?: Partial<
     Record<
-      'arduino' | 'micropython' | 'espidf' | 'python',
+      'arduino' | 'micropython' | 'espidf' | 'rust' | 'python',
       Array<{ name: string; content: string }>
     >
   >;
@@ -430,7 +430,7 @@ export function getBoardLineSupport(kind: string): BoardLineSupport | undefined 
  */
 export function getBoardSeedFiles(
   kind: string,
-  mode: 'arduino' | 'micropython' | 'espidf' | 'python',
+  mode: 'arduino' | 'micropython' | 'espidf' | 'rust' | 'python',
 ): Array<{ name: string; content: string }> | undefined {
   const files = registry.get(kind)?.defaultFiles?.[mode];
   return files && files.length ? files : undefined;

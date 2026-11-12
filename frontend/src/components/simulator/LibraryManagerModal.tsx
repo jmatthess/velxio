@@ -376,7 +376,10 @@ export const LibraryManagerModal: React.FC<LibraryManagerModalProps> = ({ isOpen
     );
   }, [isMpy, mpyGroupId, searchQuery, mpyResults, mpyTick]);
 
-  if (!isOpen) return null;
+  // Rust projects manage crates in Cargo.toml; the Arduino/MicroPython library
+  // index does not apply (the toolbar button is disabled, this covers the
+  // window-event and menu entry points).
+  if (!isOpen || activeBoard?.languageMode === 'rust') return null;
   const browsing = !searchQuery.trim();
 
   // Portaled to <body>: the toolbar ancestor has container-type

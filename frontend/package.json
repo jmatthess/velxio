@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "generate:metadata": "cd .. && npx tsx scripts/generate-component-metadata.ts",
+    "sync:rust-template": "node ../scripts/sync-rust-template.mjs",
     "generate:favicons": "node ../scripts/generate-favicons.mjs",
     "generate:og-image": "node ../scripts/generate-og-image.mjs",
     "generate:sitemap": "node scripts/generate-sitemap.mjs",

@@ -46,6 +46,33 @@ export function isNoiseBuildLine(line: string): boolean {
   return NOISE_LINE_PATTERNS.some((re) => re.test(stripped));
 }
 
+/** `error: ...`, `error[E0425]: ...` — the head line of a rendered rustc/cargo error. */
+const RUST_ERROR_HEAD = /^error(\[[A-Za-z0-9_]+\])?:/;
+const RUST_WARNING_HEAD = /^warning(\[[A-Za-z0-9_]+\])?:/;
+
+/**
+ * Classify one line of Rust build output. Cargo's own status lines
+ * ("Compiling x v1", "Finished ...") arrive on stdout and must not be painted
+ * as errors; rendered rustc diagnostics arrive on stderr as blocks whose head
+ * line carries the level and whose snippet / `-->` / `= note:` lines belong
+ * to the same block, so they inherit the head's colour. `block` is the type
+ * of the block the previous line was in (null between blocks).
+ */
+export function classifyRustLine(
+  line: string,
+  block: CompilationLog['type'] | null,
+): { type: CompilationLog['type']; block: CompilationLog['type'] | null } {
+  const t = line.trim();
+  if (!t) return { type: 'info', block: null };
+  if (RUST_ERROR_HEAD.test(t)) return { type: 'error', block: 'error' };
+  if (RUST_WARNING_HEAD.test(t)) return { type: 'warning', block: 'warning' };
+  // Top-level `note:` / `help:` heads are informational.
+  if (/^(note|help):/.test(t)) return { type: 'info', block: 'info' };
+  // Snippet, arrow, and `= note:` lines inside a diagnostic block.
+  if (block) return { type: block, block };
+  return { type: 'info', block: null };
+}
+
 export function parseCompileResult(
   result: CompileResult,
   board: string,
@@ -55,9 +82,12 @@ export function parseCompileResult(
    *  success, and on failure re-emits only the error/warning lines (for the
    *  red/yellow highlighting the plain live stream lacked). */
   streamedLive = false,
+  /** 'rust' switches stdout/stderr classification to cargo/rustc rules. */
+  language?: string,
 ): CompilationLog[] {
   const logs: CompilationLog[] = [];
   const now = new Date();
+  const isRust = language === 'rust';
 
   logs.push({ timestamp: now, type: 'info', message: `Compiling for ${board}...` });
 
@@ -73,7 +103,20 @@ export function parseCompileResult(
   // stdout — for ESP-IDF/ninja builds, compiler errors appear here.
   // When the live stream already showed it, a successful build has nothing
   // left to say here (re-printing would duplicate the whole log).
-  if (result.stdout && !(streamedLive && result.success)) {
+  if (isRust && result.stdout && !(streamedLive && result.success)) {
+    let block: CompilationLog['type'] | null = null;
+    for (const line of result.stdout.split('\n')) {
+      if (!line.trim()) {
+        block = null;
+        continue;
+      }
+      const c = classifyRustLine(line, block);
+      block = c.block;
+      // Status lines were already shown by the live stream.
+      if (c.type === 'info' && streamedLive) continue;
+      logs.push({ timestamp: now, type: c.type, message: line });
+    }
+  } else if (!isRust && result.stdout && !(streamedLive && result.success)) {
     let inFailedBlock = false;
     for (const line of result.stdout.split('\n')) {
       if (!line.trim()) continue;
@@ -110,7 +153,23 @@ export function parseCompileResult(
   }
 
   // stderr — classify lines as warnings or errors
-  if (result.stderr) {
+  if (isRust && result.stderr) {
+    let block: CompilationLog['type'] | null = null;
+    for (const line of result.stderr.split('\n')) {
+      if (!line.trim()) {
+        block = null;
+        continue;
+      }
+      let c = classifyRustLine(line, block);
+      // Unstructured stderr (e.g. the tail of a cargo failure with no
+      // compiler error) is a failure message, not chatter.
+      if (c.type === 'info' && !block) {
+        c = { type: 'error', block: null };
+      }
+      block = c.block;
+      logs.push({ timestamp: now, type: c.type, message: line });
+    }
+  } else if (result.stderr) {
     for (const line of result.stderr.split('\n')) {
       if (!line.trim()) continue;
       if (isNoiseBuildLine(line)) continue;

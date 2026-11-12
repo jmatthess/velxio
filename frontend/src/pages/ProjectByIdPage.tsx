@@ -6,6 +6,7 @@ import { useProjectStore } from '../store/useProjectStore';
 import { useSEO } from '../utils/useSEO';
 import { EditorPage } from './EditorPage';
 import type { BoardInstance, BoardKind } from '../types/board';
+import { boardSupportsLanguageMode } from '../types/board';
 
 const DOMAIN = 'https://velxio.dev';
 
@@ -175,7 +176,11 @@ export function buildLoadPayload(project: RawProject) {
         serialBaudRate: b.serialBaudRate ?? 0,
         serialMonitorOpen: false,
         activeFileGroupId: b.activeFileGroupId ?? `group-${b.id}`,
-        languageMode: b.languageMode ?? 'arduino',
+        // A mode this board cannot run falls back to Arduino (see
+        // boardSupportsLanguageMode); the saved mode is otherwise kept.
+        languageMode: boardSupportsLanguageMode(b.boardKind as BoardKind, b.languageMode)
+          ? (b.languageMode ?? 'arduino')
+          : 'arduino',
         // ESP32 per-board options + uploaded SPIFFS files. Undefined for
         // pre-feature projects; the compiler falls back to its defaults.
         boardOptions: b.boardOptions,

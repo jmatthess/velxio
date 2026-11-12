@@ -26,7 +26,9 @@ import {
   BOARD_KIND_FQBN,
   BOARD_SUPPORTS_ESPIDF,
   BOARD_SUPPORTS_MICROPYTHON,
+  BOARD_SUPPORTS_RUST,
   EMULATED_WIFI_SSIDS,
+  boardSupportsLanguageMode,
   isKnownBoardKind,
   isPiBoardKind,
   isStm32BoardKind,
@@ -2935,7 +2937,16 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
         addBoard(b.boardKind, b.x, b.y, b.id);
         // Apply the rest of the saved fields that addBoard doesn't set.
         const patch: Partial<BoardInstance> = {};
-        if (b.languageMode && b.languageMode !== 'arduino') patch.languageMode = b.languageMode;
+        // A saved mode the board cannot run (a hand-edited .vlx, or a project
+        // from a build that supported more) falls back to Arduino instead of
+        // putting the board into a mode with no compiler for it.
+        if (
+          b.languageMode &&
+          b.languageMode !== 'arduino' &&
+          boardSupportsLanguageMode(b.boardKind as BoardKind, b.languageMode as LanguageMode)
+        ) {
+          patch.languageMode = b.languageMode as LanguageMode;
+        }
         if (b.name && b.name.trim()) patch.name = b.name;
         if (b.rotation) patch.rotation = normalizeRotation(b.rotation);
         // P2.4 — restore per-board persisted fields that ride in boards_json.
@@ -3392,9 +3403,10 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       const board = get().boards.find((b) => b.id === boardId);
       if (!board) return;
 
-      // Only allow MicroPython / ESP-IDF for supported boards
+      // Only allow MicroPython / ESP-IDF / Rust for supported boards
       if (mode === 'micropython' && !BOARD_SUPPORTS_MICROPYTHON.has(board.boardKind)) return;
       if (mode === 'espidf' && !BOARD_SUPPORTS_ESPIDF.has(board.boardKind)) return;
+      if (mode === 'rust' && !BOARD_SUPPORTS_RUST.has(board.boardKind)) return;
 
       // Stop any running simulation
       if (board.running) get().stopBoard(boardId);
@@ -3428,7 +3440,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       editorStore.deleteFileGroup(board.activeFileGroupId);
       const modeSeed = getBoardSeedFiles(
         board.boardKind,
-        mode === 'micropython' || mode === 'espidf' ? mode : 'arduino',
+        mode === 'micropython' || mode === 'espidf' || mode === 'rust' ? mode : 'arduino',
       );
       editorStore.createFileGroup(board.activeFileGroupId, modeSeed ?? mode);
       editorStore.setActiveGroup(board.activeFileGroupId);
