@@ -28,7 +28,7 @@ stdout        : JSON event lines (one per line, flushed immediately)
                {"type": "gpio_change",  "pin": N,  "state": V}
                {"type": "gpio_dir",     "pin": N,  "dir": V}
                {"type": "gpio_pull",    "pin": N,  "pull": V}   # 0=none 1=up 2=down
-               {"type": "uart_tx",      "uart": N, "byte": V}
+               {"type": "uart_tx",      "uart": N, "byte": V}   # N=16: C6 USB Serial/JTAG
                {"type": "ledc_duty",    "channel": N, "duty_pct": F}
                {"type": "rmt_event",    "channel": N, ...}   (only with VELXIO_RMT_ITEMS=1)
                {"type": "ws2812_update","channel": N, "pixels": [...]}
@@ -43,6 +43,7 @@ stderr        : debug logs (never part of the JSON protocol)
 """
 import base64
 import ctypes
+import dataclasses
 import json
 import os
 import queue
@@ -179,6 +180,34 @@ except ImportError:
     _UartBusTable = _mod.UartBusTable      # type: ignore[assignment]
     _UART_NOT_ROUTED = _mod.NOT_ROUTED     # type: ignore[assignment]
     _uart_owner_of = _mod.owner_of         # type: ignore[assignment]
+
+# Which chip a machine string names: 'esp32' | 'esp32s3' | 'esp32c3' |
+# 'esp32c6'. Every chip switch in this worker goes through it.
+try:
+    from app.services.esp32_signals import chip_family
+except ImportError:
+    import importlib.util, pathlib, sys as _sys
+    _here = pathlib.Path(__file__).parent
+    _spec = importlib.util.spec_from_file_location('esp32_signals', _here / 'esp32_signals.py')
+    _mod = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
+    _sys.modules['esp32_signals'] = _mod
+    _spec.loader.exec_module(_mod)  # type: ignore[union-attr]
+    chip_family = _mod.chip_family         # type: ignore[assignment]
+
+# The RISC-V families (libqemu-riscv32).
+RISCV_FAMILIES = frozenset({'esp32c3', 'esp32c6'})
+
+# GPIO count per family: the identity pinmap's length, which is what
+# picsimlab_wire_gpio iterates. Classic ESP32 GPIO0-39, S3 GPIO0-48 (bank-1
+# named outputs in the widened esp32_gpio model), C3 GPIO0-21, C6 GPIO0-30.
+GPIO_COUNT_BY_FAMILY = {'esp32': 40, 'esp32s3': 49, 'esp32c3': 22, 'esp32c6': 31}
+
+# The UART id QEMU's C6 machine reports for the USB Serial/JTAG controller:
+# picsimlab_uart_tx_event(0x10, byte) for TX, qemu_picsimlab_uart_receive(0x10,
+# ...) for RX. It is the board's main console when the sketch prints through
+# HWCDC (`Serial` on an XIAO_ESP32C6) but it has no pad: its bytes go to the
+# serial monitor only, never to the UART0 TX pad or a chip on the UART table.
+USJ_UART_ID = 0x10
 
 # The level of the pads a module's pull resistor is on (board-buses.md, "Pull
 # resistors on a line"): QEMU's injection keeps the last level written, and a
@@ -458,8 +487,13 @@ def wifi_nic_arg(machine: str, wifi_enabled: bool,
     way round: a sketch the scanner reads as WiFi-less boots, and one that
     uses WiFi still meets the assertion until the fork realizes the eFuse
     first or the run brings an eFuse drive of its own.
+
+    The ESP32-C6 machine models no radio at all, so it never gets a NIC.
     """
-    if 'c3' in machine:
+    family = chip_family(machine)
+    if family == 'esp32c6':
+        return None
+    if family == 'esp32c3':
         if not wifi_enabled:
             return None
         model = 'esp32c3_wifi'
@@ -680,14 +714,37 @@ def _has_line_sensor(sensors: list) -> bool:
 ICOUNT_SHIFT_RUST_LINE_SENSORS = 6
 
 
+@dataclasses.dataclass(frozen=True)
+class RiscvIcountPolicy:
+    """The -icount rules of one RISC-V machine.
+
+    `default`: Arduino/ESP-IDF images. `rust`: a Rust esp-hal image with no
+    line sensor (None = -icount off). `rust_line_sensor`: a Rust image with a
+    DHT22/HC-SR04/IR at start. `label` names the chip in the log line.
+    """
+    label: str
+    default: int
+    rust: int | None
+    rust_line_sensor: int
+
+
+# One entry per RISC-V family. The C6 runs the C3's SYSTIMER model, so it
+# starts from the C3 numbers; re-measured values go here and nowhere else.
+RISCV_ICOUNT_POLICY: dict[str, RiscvIcountPolicy] = {
+    'esp32c3': RiscvIcountPolicy('C3', ICOUNT_SHIFT_C3, None, ICOUNT_SHIFT_RUST_LINE_SENSORS),
+    'esp32c6': RiscvIcountPolicy('C6', ICOUNT_SHIFT_C3, None, ICOUNT_SHIFT_RUST_LINE_SENSORS),
+}
+
+
 def icount_shift_for_run(machine: str, wifi_enabled: bool, sensors: list,
                          firmware_is_upy: bool,
                          firmware_is_rust: bool = False) -> int | None:
     """The `-icount` shift for this run, or None to leave guest time on host time."""
-    if 'c3' in machine:
+    policy = RISCV_ICOUNT_POLICY.get(chip_family(machine))
+    if policy is not None:
         if firmware_is_rust:
-            return ICOUNT_SHIFT_RUST_LINE_SENSORS if _has_line_sensor(sensors) else None
-        return ICOUNT_SHIFT_C3
+            return policy.rust_line_sensor if _has_line_sensor(sensors) else policy.rust
+        return policy.default
     if wifi_enabled or not firmware_is_upy:
         return None
     if not _has_line_sensor(sensors):
@@ -697,12 +754,13 @@ def icount_shift_for_run(machine: str, wifi_enabled: bool, sensors: list,
 
 def icount_reason(machine: str, shift: int | None, firmware_is_rust: bool,
                   rust_rule: str, sensors: list) -> str:
-    """One log line saying which rule picked this run's -icount (C3 runs)."""
+    """One log line saying which rule picked this run's -icount (RISC-V runs)."""
     setting = 'off' if shift is None else str(shift)
-    if 'c3' not in machine:
+    policy = RISCV_ICOUNT_POLICY.get(chip_family(machine))
+    if policy is None:
         return f'-icount {setting}'
     if not firmware_is_rust:
-        return f'-icount {setting}: C3 default ({rust_rule})'
+        return f'-icount {setting}: {policy.label} default ({rust_rule})'
     if shift is None:
         return (f'-icount off: Rust esp-hal image ({rust_rule}), guest time is host '
                 'time, so busy-wait Delay/Instant run at real speed')
@@ -762,11 +820,53 @@ def lib_has_c3_intr_status(lib) -> bool:
 
 def c3_rust_capability_warning(machine: str, firmware_is_rust: bool, lib) -> str | None:
     """One-line warning for a Rust run on a C3 library without the interrupt fix."""
-    if 'c3' not in machine or not firmware_is_rust or lib_has_c3_intr_status(lib):
+    if chip_family(machine) != 'esp32c3' or not firmware_is_rust or lib_has_c3_intr_status(lib):
         return None
     return ('warning: this libqemu-riscv32 lacks ' + C3_INTR_STATUS_CAP + ': esp-hal '
             'interrupt handlers and embassy will hang or storm; rebuild it with '
             'docs/qemu-patches (docs/BUILD-QEMU.md, "Local patches")')
+
+
+# Exported by a libqemu-riscv32 that carries the esp32c6-picsimlab machine with
+# Velxio's C6 patches (picsimlab host ABI, interrupt matrix status, USB
+# Serial/JTAG on UART id 0x10; docs/qemu-patches).
+C6_CAP = 'velxio_cap_c6'
+
+
+def lib_has_c6(lib) -> bool:
+    """True when the loaded libqemu says it carries Velxio's C6 machine."""
+    try:
+        getattr(lib, C6_CAP)
+    except AttributeError:
+        return False
+    return True
+
+
+def c6_rust_capability_warning(machine: str, firmware_is_rust: bool, lib) -> str | None:
+    """The C6 twin of c3_rust_capability_warning: a Rust run on a library
+    without `velxio_cap_c6`."""
+    if chip_family(machine) != 'esp32c6' or not firmware_is_rust or lib_has_c6(lib):
+        return None
+    return ('warning: this libqemu-riscv32 lacks ' + C6_CAP + ': esp-hal '
+            'interrupt handlers and embassy will hang or storm; rebuild it with '
+            'docs/qemu-patches (docs/BUILD-QEMU.md, "Local patches")')
+
+
+def c6_library_warning(machine: str, lib) -> str | None:
+    """Any C6 run on a library without `velxio_cap_c6`: it either has no
+    esp32c6-picsimlab machine at all (QEMU refuses -M) or predates the
+    patches the worker relies on (USB Serial/JTAG output, interrupts)."""
+    if chip_family(machine) != 'esp32c6' or lib_has_c6(lib):
+        return None
+    return ('warning: this libqemu-riscv32 lacks ' + C6_CAP + ': it may not carry the '
+            'esp32c6-picsimlab machine, or predates the C6 patches (no USB '
+            'Serial/JTAG output, no interrupts); rebuild it per docs/BUILD-QEMU.md')
+
+
+def rust_capability_warning(machine: str, firmware_is_rust: bool, lib) -> str | None:
+    """The capability warning for this RISC-V machine's Rust run, if any."""
+    return (c3_rust_capability_warning(machine, firmware_is_rust, lib)
+            or c6_rust_capability_warning(machine, firmware_is_rust, lib))
 
 
 def main() -> None:  # noqa: C901  (complexity OK for inline worker)
@@ -790,14 +890,13 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
     # 'rust' when the Rust compile lane built the firmware; absent = scan it.
     firmware_kind     = cfg.get('firmware_kind')
 
-    # Adjust GPIO pinmap based on chip: ESP32-C3 has only 22 GPIOs; the
-    # ESP32-S3 has 49 (GPIO0..48). The identity pinmap's length is what
+    # Adjust GPIO pinmap based on chip: ESP32-C3 has only 22 GPIOs, the C6
+    # 31; the ESP32-S3 has 49 (GPIO0..48). The identity pinmap's length is what
     # picsimlab_wire_gpio iterates, so the S3 needs 49 for pins 40..48 to be
     # wired to the host (bank-1 named outputs in the widened esp32_gpio model).
-    if 'c3' in machine:
-        _build_pinmap(22)
-    elif 's3' in machine:
-        _build_pinmap(49)
+    family = chip_family(machine)
+    if family != 'esp32':
+        _build_pinmap(GPIO_COUNT_BY_FAMILY[family])
 
     # ── 2. Load DLL ───────────────────────────────────────────────────────────
     _MINGW64_BIN = r'C:\msys64\mingw64\bin'
@@ -941,9 +1040,12 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         firmware_is_upy = firmware_is_micropython(fw_bytes)
         firmware_is_rust, rust_rule = rust_image_rule(firmware_kind, fw_bytes,
                                                       firmware_is_esp_hal)
-        _cap_warning = c3_rust_capability_warning(machine, firmware_is_rust, lib)
+        _cap_warning = rust_capability_warning(machine, firmware_is_rust, lib)
         if _cap_warning:
             _log(_cap_warning)
+        _c6_warning = c6_library_warning(machine, lib)
+        if _c6_warning and not _cap_warning:
+            _log(_c6_warning)
         tmp = tempfile.NamedTemporaryFile(suffix='.bin', delete=False)
         tmp.write(fw_bytes)
         tmp.close()
@@ -977,17 +1079,17 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         b'-drive', f'file={firmware_path},if=mtd,format=raw'.encode(),
     ]
 
-    # Instruction counting, per icount_shift_for_run(): on the ESP32-C3 shift 3
-    # for Arduino/ESP-IDF images, off for a Rust esp-hal image (shift 6 when it
-    # has a line sensor); on the Xtensa machines only for a MicroPython run
-    # with a line sensor.
+    # Instruction counting, per icount_shift_for_run(): on the RISC-V machines
+    # (C3, C6; RISCV_ICOUNT_POLICY) shift 3 for Arduino/ESP-IDF images, off for
+    # a Rust esp-hal image (shift 6 when it has a line sensor); on the Xtensa
+    # machines only for a MicroPython run with a line sensor.
     icount_shift = icount_shift_for_run(machine, wifi_enabled, initial_sensors, firmware_is_upy,
                                         firmware_is_rust)
-    if 'c3' in machine:
+    if family in RISCV_FAMILIES:
         _log(icount_reason(machine, icount_shift, firmware_is_rust, rust_rule, initial_sensors))
     if icount_shift is not None:
         args_list.extend([b'-icount', str(icount_shift).encode()])
-        if 'c3' not in machine:
+        if family not in RISCV_FAMILIES:
             _log(f'-icount {icount_shift}: MicroPython run with a line sensor, '
                  'guest time is instruction-driven (boot takes ~3x longer)')
     elif firmware_is_upy and wifi_enabled and any(
@@ -997,7 +1099,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
 
     # ── WiFi NIC (slirp user-mode networking) ──────────────────────────────
     # Always present on the classic ESP32, on the C3 only for a sketch that
-    # uses WiFi — see wifi_nic_arg().
+    # uses WiFi, never on the S3 or C6 (no radio model) — see wifi_nic_arg().
     nic_arg = wifi_nic_arg(machine, wifi_enabled, wifi_hostfwd_port)
     if nic_arg:
         args_list.extend([b'-nic', nic_arg.encode()])
@@ -1133,6 +1235,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             uart_tx_signals,
             spi_units,
             spi_cs_signals,
+            ledc_route_signal,
         )
     except ImportError:
         import importlib.util as _ilu, pathlib as _pl
@@ -1152,6 +1255,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         uart_tx_signals = sys.modules['esp32_signals'].uart_tx_signals
         spi_units = sys.modules['esp32_signals'].spi_units
         spi_cs_signals = sys.modules['esp32_signals'].spi_cs_signals
+        ledc_route_signal = sys.modules['esp32_signals'].ledc_route_signal
     _signal_router = SignalRouter()
     # The routes the frontend has been told about, as `gpio_routing` events.
     # Kept apart from `_signal_router` on purpose: `_on_gpio_matrix` updates
@@ -1163,6 +1267,10 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
     _uart_tx_sig = uart_tx_signals(machine)
     _spi_unit_of = spi_units(machine)
     _spi_cs_sig = spi_cs_signals(machine)
+    # Pads the LEDC routing scan reads. 40 on every chip but the C6, as it has
+    # always been; the C6's gpio_out_sel has 31 entries and a read past it
+    # would be another block's memory.
+    _route_scan_count = _GPIO_COUNT if family == 'esp32c6' else 40
 
     def _resolve_uart_tx_pad(pad: int) -> int | None:
         """Which UART the guest transmits on through pad `pad` right now.
@@ -1254,15 +1362,14 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             out_sel_ptr = lib.qemu_picsimlab_get_internals(2)
             if not out_sel_ptr:
                 return
-            out_sel = (ctypes.c_uint32 * 40).from_address(out_sel_ptr)
+            out_sel = (ctypes.c_uint32 * _route_scan_count).from_address(out_sel_ptr)
             snapshot: dict[int, int] = {}
-            for gpio_pin in range(40):
-                signal_id = int(out_sel[gpio_pin]) & 0xFF
-                # 0..71 / 88..255 are signal sources velxio doesn't
-                # model yet; include them in the snapshot only if the
-                # firmware actively routed them so future peripherals
-                # can opt in without code changes here.
-                if SIG_LEDC_HS_CH0_OUT_IDX <= signal_id <= SIG_LEDC_LS_CH_LAST:
+            for gpio_pin in range(_route_scan_count):
+                # Only LEDC outputs, in the classic numbering the frontend's
+                # mirror speaks (ledc_route_signal: the classic window as is,
+                # a C6 LEDC_LS_SIG_OUTn translated to its channel's id).
+                signal_id = ledc_route_signal(machine, int(out_sel[gpio_pin]) & 0xFF)
+                if signal_id is not None:
                     snapshot[gpio_pin] = signal_id
             # Diff against what was last EMITTED, not against the router:
             # _on_gpio_matrix has usually updated the router already and a
@@ -1322,7 +1429,10 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                 for gpio_pin in range(n_gpio):
                     reg = int(mux[gpio_pin])
                     pulls[gpio_pin] = 1 if (reg >> 8) & 1 else (2 if (reg >> 7) & 1 else 0)
-            rtcio_ptr = lib.qemu_picsimlab_get_internals(10)  # QEMU_INTERNAL_RTCIO
+            # The RTC pad map above is the classic ESP32's; the C6 has no
+            # RTC_IO block of that shape (its LP IO pulls are not modelled).
+            rtcio_ptr = (lib.qemu_picsimlab_get_internals(10)  # QEMU_INTERNAL_RTCIO
+                         if family != 'esp32c6' else None)
             if rtcio_ptr:
                 rtc = (ctypes.c_uint32 * 256).from_address(rtcio_ptr)
                 for gpio_pin, (idx, ub, db) in rtc_map.items():
@@ -1961,6 +2071,11 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         if _stopped.is_set():
             return
         _emit({'type': 'uart_tx', 'uart': uart_id, 'byte': byte_val})
+        # The C6's USB Serial/JTAG: the serial monitor only. It drives no pad,
+        # so no chip on the UART table hears it, and crash/reboot detection
+        # stays on UART0 (the ROM may print its banner on both).
+        if uart_id == USJ_UART_ID:
+            return
         # The custom chips whose RX leg is on the pad THIS controller drives,
         # asked per byte because the guest can move a port to other pads at
         # any time (F6). A chip on no controller hears nothing, as its silicon
@@ -2050,10 +2165,13 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             return
         try:
             sid_lo = signal_id & 0xFF
-            if signal_id == 0x100:
+            routed = ledc_route_signal(machine, sid_lo)
+            # "Plain GPIO" is 0x100 on the classic matrix, SIG_GPIO_OUT_IDX
+            # 128 on the C6.
+            if signal_id == 0x100 or (family == 'esp32c6' and signal_id == 0x80):
                 _signal_router.clear_routing(gpio)
-            elif SIG_LEDC_HS_CH0_OUT_IDX <= sid_lo <= SIG_LEDC_LS_CH_LAST:
-                _signal_router.update_routing(gpio, sid_lo)
+            elif routed is not None:
+                _signal_router.update_routing(gpio, routed)
             # Other signal_id values fall outside what the frontend
             # SignalRouter currently cares about; future peripherals
             # extend the range above.

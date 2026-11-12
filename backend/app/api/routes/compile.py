@@ -656,7 +656,7 @@ class CompileRequest(BaseModel):
     # 'arduino' = classic Arduino sketch compile. ESP32 boards only.
     language: str | None = None
     # Rust mode only (language='rust'): build for this chip instead of the
-    # board's ('esp32c3' | 'esp32c6'), e.g. a download-only C6 image from a
+    # board's ('esp32c3' | 'esp32c6'), e.g. a C6 image to download from a
     # C3 canvas board. None = the board's chip.
     rust_chip: str | None = None
     # Who triggered this compile: None/'user' = manual UI action,

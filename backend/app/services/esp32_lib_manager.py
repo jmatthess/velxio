@@ -133,10 +133,33 @@ _MACHINE: dict[str, str] = {
     'esp32-c3':                       'esp32c3-picsimlab',
     'xiao-esp32-c3':                  'esp32c3-picsimlab',
     'aitewinrobot-esp32c3-supermini': 'esp32c3-picsimlab',
+    # The frontend sends toQemuBoardType() ('esp32-c6'); the board kind is
+    # accepted too, the way the C3 kinds are.
+    'esp32-c6':                       'esp32c6-picsimlab',
+    'xiao-esp32c6':                   'esp32c6-picsimlab',
 }
 
 # Board types that require the RISC-V library instead of the Xtensa one
-_RISCV_BOARDS = {'esp32-c3', 'xiao-esp32-c3', 'aitewinrobot-esp32c3-supermini'}
+_RISCV_BOARDS = {'esp32-c3', 'xiao-esp32-c3', 'aitewinrobot-esp32c3-supermini',
+                 'esp32-c6', 'xiao-esp32c6'}
+
+# The UART id the C6 machine gives its USB Serial/JTAG (esp32_worker.USJ_UART_ID).
+# Its output reaches the tab as `serial_output` with `uart: 16` and
+# `usb: true`: the board's main console when the sketch prints through HWCDC,
+# but no pad, so the tab must not draw it on UART0's TX pin or deliver it to
+# parts on UART0. Monitor input to UART0 on a C6 is copied to it.
+USJ_UART_ID = 0x10
+_USJ_MACHINES = {'esp32c6-picsimlab'}
+
+
+def _serial_output_payload(uart_id: int, text: str, raw: bytes | None = None) -> dict:
+    """The `serial_output` event body for one flushed chunk."""
+    data: dict = {'data': text, 'uart': uart_id}
+    if raw is not None:
+        data['b64'] = base64.b64encode(raw).decode('ascii')
+    if uart_id == USJ_UART_ID:
+        data['usb'] = True
+    return data
 
 
 # ── UART buffer ───────────────────────────────────────────────────────────────
@@ -186,6 +209,15 @@ class _UartBuffer:
                 self._buf.clear()
                 return text
         return None
+
+
+def _uart_bufs_for(machine: str) -> dict[int, _UartBuffer]:
+    """One chunk buffer per UART the machine reports, USJ included on the C6.
+    A uart_tx for an id with no buffer is dropped."""
+    bufs = {0: _UartBuffer(0), 1: _UartBuffer(1), 2: _UartBuffer(2)}
+    if machine in _USJ_MACHINES:
+        bufs[USJ_UART_ID] = _UartBuffer(USJ_UART_ID)
+    return bufs
 
 
 # ── Per-instance state ────────────────────────────────────────────────────────
@@ -306,12 +338,13 @@ class EspLibManager:
             return
 
         loop = asyncio.get_running_loop()
+        uart_bufs = _uart_bufs_for(machine)
         inst = _WorkerInstance(
             process           = proc,
             stdin_lock        = threading.Lock(),
             callback          = callback,
             board_type        = board_type,
-            uart_bufs         = {0: _UartBuffer(0), 1: _UartBuffer(1), 2: _UartBuffer(2)},
+            uart_bufs         = uart_bufs,
             threads           = [],
             loop              = loop,
             wifi_enabled      = wifi_enabled,
@@ -349,7 +382,7 @@ class EspLibManager:
             text = buf.flush()
             if text:
                 try:
-                    await inst.callback('serial_output', {'data': text, 'uart': buf.uart_id})
+                    await inst.callback('serial_output', _serial_output_payload(buf.uart_id, text))
                 except Exception:
                     pass
 
@@ -401,15 +434,26 @@ class EspLibManager:
     async def send_serial_bytes(
         self, client_id: str, data: bytes, uart_id: int = 0
     ) -> None:
-        """Send bytes to ESP32 UART RX (uart_id 0/1/2)."""
+        """Send bytes to ESP32 UART RX (uart_id 0/1/2, or 16 = the C6's USB
+        Serial/JTAG).
+
+        On a board with a USB Serial/JTAG (the C6) the serial monitor's input
+        (UART0) goes to both UART0 and the USJ: the sketch may read either,
+        and which one `Serial` is depends on CDCOnBoot.
+        """
         with self._instances_lock:
             inst = self._instances.get(client_id)
         if inst and inst.running and inst.process.returncode is None:
-            self._write_cmd(inst, {
-                'cmd':  'uart_send',
-                'uart': uart_id,
-                'data': base64.b64encode(data).decode(),
-            })
+            b64 = base64.b64encode(data).decode()
+            targets = [uart_id]
+            if uart_id == 0 and USJ_UART_ID in inst.uart_bufs:
+                targets.append(USJ_UART_ID)
+            for target in targets:
+                self._write_cmd(inst, {
+                    'cmd':  'uart_send',
+                    'uart': target,
+                    'data': b64,
+                })
 
     def set_adc(self, client_id: str, channel: int, millivolts: int) -> None:
         """Set ADC channel voltage in millivolts (0-3300 mV)."""
@@ -659,10 +703,8 @@ class EspLibManager:
                         raw = buf.feed_raw(byte_val)
                         if raw:
                             text = raw.decode('utf-8', errors='replace')
-                            self._dispatch(inst, 'serial_output', {
-                                'data': text, 'uart': uart_id,
-                                'b64': base64.b64encode(raw).decode('ascii'),
-                            })
+                            self._dispatch(inst, 'serial_output',
+                                           _serial_output_payload(uart_id, text, raw))
                             # Parse WiFi/BLE status from UART0 output
                             if uart_id == 0 and inst.wifi_enabled:
                                 from app.services.wifi_status_parser import parse_serial_text

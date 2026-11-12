@@ -19,6 +19,7 @@ Board types and QEMU machines
   'esp32'    → qemu-system-xtensa   -M esp32
   'esp32-s3' → qemu-system-xtensa   -M esp32s3
   'esp32-c3' → qemu-system-riscv32  -M esp32c3
+  'esp32-c6' → qemu-system-riscv32  -M esp32c6   (no WiFi NIC)
 """
 
 import asyncio
@@ -30,6 +31,7 @@ import tempfile
 import time
 from typing import Callable, Awaitable
 from app.services.wifi_status_parser import parse_serial_text
+from app.services.esp32_signals import chip_family
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +44,10 @@ _MACHINE: dict[str, tuple[str, str]] = {
     'esp32':    (QEMU_XTENSA,  'esp32'),
     'esp32-s3': (QEMU_XTENSA,  'esp32s3'),
     'esp32-c3': (QEMU_RISCV32, 'esp32c3'),
+    # Espressif's QEMU has had `-M esp32c6` since its 9.2.2 release. No WiFi
+    # model on that machine, so it never gets a NIC (see start_instance).
+    'esp32-c6': (QEMU_RISCV32, 'esp32c6'),
+    'xiao-esp32c6': (QEMU_RISCV32, 'esp32c6'),
 }
 
 EventCallback = Callable[[str, dict], Awaitable[None]]
@@ -209,8 +215,11 @@ class EspQemuManager:
             cmd += ['-drive', f'file={firmware_path},if=mtd,format=raw']
 
         # WiFi NIC (slirp user-mode networking)
-        if wifi_enabled:
-            nic_model = 'esp32c3_wifi' if 'c3' in machine else 'esp32_wifi'
+        if wifi_enabled and chip_family(machine) == 'esp32c6':
+            logger.info('WiFi requested on %s: the esp32c6 machine has no radio model, '
+                        'no NIC attached', inst.client_id)
+        elif wifi_enabled:
+            nic_model = 'esp32c3_wifi' if chip_family(machine) == 'esp32c3' else 'esp32_wifi'
             nic_arg = f'user,model={nic_model},net=192.168.4.0/24'
             if wifi_hostfwd_port:
                 nic_arg += f',hostfwd=tcp::{wifi_hostfwd_port}-192.168.4.15:80'

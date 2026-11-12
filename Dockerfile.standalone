@@ -53,7 +53,7 @@ RUN cd /qemu \
       echo "  a) Free personal key from https://velxio.dev/license/signup ," ; \
       echo "     then re-build with --build-arg VELXIO_LICENSE_KEY=vlx_personal_..." ; \
       echo "  b) Build QEMU yourself (see docs/BUILD-QEMU.md) and drop the .so" ; \
-      echo "     files plus the three esp32*-rom.bin files into prebuilt/qemu/." ; \
+      echo "     files plus the esp32*-rom.bin files into prebuilt/qemu/." ; \
       echo "" ; \
       exit 1 ; \
     fi
@@ -95,6 +95,18 @@ RUN echo "[qemu-provider] assets rev ${QEMU_ASSETS_REV}" && cd /qemu \
       else \
         echo "Downloading $asset → $f (velxio.dev) ..." ; \
         curl -fSL -o "$f" "${VELXIO_BINARY_BASE_URL}/${asset}?key=${VELXIO_LICENSE_KEY}" ; \
+      fi ; \
+    done \
+ && for f in esp32c6-rom.bin; do \
+      asset="${f%.bin}" ; \
+      if [ -f "$f" ]; then \
+        echo "Using local $f ($(stat -c%s "$f") bytes)" ; \
+      elif [ -n "${QEMU_RELEASE_URL}" ]; then \
+        echo "Downloading $f (legacy URL, optional) ..." ; \
+        curl -fSL -o "$f" "${QEMU_RELEASE_URL}/$f" || { rm -f "$f" ; echo "WARNING: no $f, ESP32-C6 boards will not boot" ; } ; \
+      else \
+        echo "Downloading $asset → $f (velxio.dev, optional) ..." ; \
+        curl -fSL -o "$f" "${VELXIO_BINARY_BASE_URL}/${asset}?key=${VELXIO_LICENSE_KEY}" || { rm -f "$f" ; echo "WARNING: no $f, ESP32-C6 boards will not boot" ; } ; \
       fi ; \
     done \
  && ls -lh /qemu/
@@ -371,9 +383,12 @@ RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
 # ── ESP32 emulation: pre-built QEMU .so + ROM binaries ──────────────────────
 # Downloaded from GitHub Release (public — no access to qemu-lcgamboa needed)
 # libqemu-xtensa.so    → ESP32 / ESP32-S3 (Xtensa LX6/LX7)
-# libqemu-riscv32.so   → ESP32-C3 (RISC-V RV32IMC)
+# libqemu-riscv32.so   → ESP32-C3 / ESP32-C6 (RISC-V)
 # esp32-v3-rom*.bin    → boot/app ROM images required by esp32-picsimlab machine
 # esp32c3-rom.bin      → ROM image required by esp32c3-picsimlab machine
+# esp32c6-rom.bin      → ROM image required by esp32c6-picsimlab machine
+#                        (optional in the fetch: an image without it builds,
+#                        only the C6 boards cannot boot)
 # esp32s3_rev0_rom.bin → ROM image required by esp32s3-picsimlab machine
 # NOTE: ROM files must live in the same directory as the .so (worker passes -L
 #       to QEMU pointing at os.path.dirname(lib_path))

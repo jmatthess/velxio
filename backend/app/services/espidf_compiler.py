@@ -2150,7 +2150,11 @@ class ESPIDFCompiler:
         board_id, menu_opts = self._fqbn_board_id_and_options(board_fqbn)
         if board_id in self._board_flags_cache:
             return self._apply_menu_overrides(self._board_flags_cache[board_id], menu_opts)
-        flags = {'board': None, 'cdc_on_boot': False}
+        # `cdc_menu`: the board's own CDCOnBoot menu, option -> cdc_on_boot.
+        # The option NAMES do not mean the same thing on every board: on the
+        # XIAO_ESP32C3 `default` is Enabled and `cdc` Disabled, on the
+        # XIAO_ESP32C6 `cdc` is Enabled and `default` Disabled.
+        flags = {'board': None, 'cdc_on_boot': False, 'cdc_menu': {}}
         roots = [
             r
             for r in (
@@ -2172,6 +2176,12 @@ class ESPIDFCompiler:
                     flags['board'] = line.split('=', 1)[1].strip() or None
                 elif line.startswith(f'{board_id}.build.cdc_on_boot='):
                     flags['cdc_on_boot'] = line.split('=', 1)[1].strip() == '1'
+                elif (line.startswith(f'{board_id}.menu.CDCOnBoot.')
+                      and '.build.cdc_on_boot=' in line):
+                    key, val = line.split('=', 1)
+                    opt = key[len(f'{board_id}.menu.CDCOnBoot.'):].split('.', 1)[0]
+                    if opt:
+                        flags['cdc_menu'][opt] = val.strip() == '1'
             if flags['board'] is not None:
                 break
         self._board_flags_cache[board_id] = flags
@@ -2181,13 +2191,25 @@ class ESPIDFCompiler:
     def _apply_menu_overrides(flags: dict, menu_opts: dict) -> dict:
         """Overlay FQBN menu options on the boards.txt base flags.
 
-        Only ``CDCOnBoot`` is understood today (``cdc`` -> 1, ``default`` ->
-        the boards.txt value). Returns a copy so the per-board cache never
-        holds an override.
+        Only ``CDCOnBoot`` is understood today. The board's own menu in
+        boards.txt answers first (``<id>.menu.CDCOnBoot.<opt>.build.
+        cdc_on_boot``), because the option names are per board: the
+        XIAO_ESP32C6 builds with ``Serial`` on the USB Serial/JTAG by default
+        (``cdc_on_boot=1``) and ``CDCOnBoot=default`` is its UART0 fallback.
+        Without that menu (no core on disk, a board with no such menu),
+        ``cdc`` -> 1 and ``default`` -> 0. No option leaves the boards.txt
+        value. Returns a copy so the per-board cache never holds an override.
         """
         cdc = menu_opts.get('CDCOnBoot')
+        if not cdc:
+            return flags
+        menu = flags.get('cdc_menu') or {}
+        if cdc in menu:
+            return {**flags, 'cdc_on_boot': bool(menu[cdc])}
         if cdc == 'cdc':
             return {**flags, 'cdc_on_boot': True}
+        if cdc == 'default':
+            return {**flags, 'cdc_on_boot': False}
         return flags
 
     def _idf_target(self, board_fqbn: str) -> str:
@@ -6481,6 +6503,12 @@ class ESPIDFCompiler:
                 # it does not. Rust Phase 0 (2026-11-12) ran an XIAO_ESP32C3
                 # sketch printing through `Serial` (HWCDC) and got no uart_tx
                 # events at all; only UART0 (`Serial0`) output appeared.
+                # The ESP32-C6 machine (esp32c6-picsimlab) is the exception:
+                # it models the USB Serial/JTAG and reports its TX as UART id
+                # 0x10, which the worker shows on the serial monitor and keeps
+                # off the UART0 pad (esp32_worker.USJ_UART_ID). The
+                # XIAO_ESP32C6 defaults to cdc_on_boot=1 like the real board;
+                # `CDCOnBoot=default` in the FQBN puts Serial back on UART0.
                 board_cmake_lines.append(
                     'add_compile_definitions(ARDUINO_USB_CDC_ON_BOOT=1 ARDUINO_USB_MODE=1)'
                 )

@@ -17,6 +17,39 @@ out of the matrix via `qemu_picsimlab_get_internals(2)`.
 from __future__ import annotations
 
 
+# ── Chip family ───────────────────────────────────────────────────────────
+# One switch for every chip-dependent decision the backend makes. It takes a
+# QEMU machine name ('esp32c6-picsimlab') or a board type the frontend sends
+# ('esp32-c6', 'xiao-esp32c6', 'xiao-esp32-c3') and answers one of four
+# families. It replaced substring tests like `'c3' in machine`, which an
+# `esp32c6-picsimlab` failed silently and fell through to the classic ESP32
+# (40 GPIOs, an Xtensa radio, the classic signal numbers).
+CHIP_FAMILIES = ('esp32', 'esp32s3', 'esp32c3', 'esp32c6')
+
+
+def chip_family(machine: str | None) -> str:
+    """'esp32' | 'esp32s3' | 'esp32c3' | 'esp32c6' for a machine or board type."""
+    key = (machine or '').lower().replace('-', '').replace('_', '')
+    for fam in ('esp32c6', 'esp32c3', 'esp32s3'):
+        if fam in key:
+            return fam
+    return 'esp32'
+
+
+# The *_BY_CHIP tables below are keyed by the board-type spelling.
+_TABLE_KEY = {
+    'esp32': 'esp32',
+    'esp32s3': 'esp32-s3',
+    'esp32c3': 'esp32-c3',
+    'esp32c6': 'esp32-c6',
+}
+
+
+def _chip_of(machine: str) -> str:
+    """The *_BY_CHIP table key for a machine string."""
+    return _TABLE_KEY[chip_family(machine)]
+
+
 # ── LEDC (PWM peripheral) ─────────────────────────────────────────────────
 # Per ESP32 Technical Reference Manual section 4.11, Table 4-3 (GPIO
 # Matrix output signals):
@@ -49,6 +82,7 @@ RMT_SIG_OUT0_IDX_BY_CHIP = {
     'esp32': 87,
     'esp32-s3': 81,
     'esp32-c3': 51,
+    'esp32-c6': 71,
 }
 
 
@@ -56,11 +90,7 @@ def rmt_signal_base(machine: str) -> int | None:
     """The chip's RMT_SIG_OUT0_IDX, from a machine string like 'esp32-s3'."""
     if not machine:
         return None
-    if 'c3' in machine:
-        return RMT_SIG_OUT0_IDX_BY_CHIP['esp32-c3']
-    if 's3' in machine:
-        return RMT_SIG_OUT0_IDX_BY_CHIP['esp32-s3']
-    return RMT_SIG_OUT0_IDX_BY_CHIP['esp32']
+    return RMT_SIG_OUT0_IDX_BY_CHIP[_chip_of(machine)]
 
 
 # I2CEXTn_SDA_OUT_IDX per chip, by controller (ESP-IDF
@@ -68,10 +98,23 @@ def rmt_signal_base(machine: str) -> int | None:
 # controller a pad carries off the matrix, because on these chips any GPIO can
 # be SDA: `Wire1.begin(25, 26)` is the whole of Wire1's pin assignment, and the
 # tab has no table that could say it (project board-buses-2026-09, F5).
+# The C6's LP_I2C is on the LP IO pads, not the GPIO matrix, so it has no
+# entry: only the HP controller I2CEXT0 can be routed to any pad.
 I2C_SDA_OUT_IDX_BY_CHIP = {
     'esp32': {30: 0, 96: 1},
     'esp32-s3': {90: 0, 92: 1},
     'esp32-c3': {54: 0},
+    'esp32-c6': {46: 0},
+}
+
+# I2CEXTn_SCL_OUT_IDX, same headers. Not read by the worker today (the
+# controller is resolved from SDA alone); kept beside SDA so a chip row is
+# complete when a SCL-side use appears.
+I2C_SCL_OUT_IDX_BY_CHIP = {
+    'esp32': {29: 0, 95: 1},
+    'esp32-s3': {89: 0, 91: 1},
+    'esp32-c3': {53: 0},
+    'esp32-c6': {45: 0},
 }
 
 
@@ -79,11 +122,14 @@ def i2c_sda_signals(machine: str) -> dict[int, int]:
     """Matrix signal id -> I2C controller, for the chip a machine string names."""
     if not machine:
         return {}
-    if 'c3' in machine:
-        return I2C_SDA_OUT_IDX_BY_CHIP['esp32-c3']
-    if 's3' in machine:
-        return I2C_SDA_OUT_IDX_BY_CHIP['esp32-s3']
-    return I2C_SDA_OUT_IDX_BY_CHIP['esp32']
+    return I2C_SDA_OUT_IDX_BY_CHIP[_chip_of(machine)]
+
+
+def i2c_scl_signals(machine: str) -> dict[int, int]:
+    """Matrix SCL output signal id -> I2C controller, for a machine string."""
+    if not machine:
+        return {}
+    return I2C_SCL_OUT_IDX_BY_CHIP[_chip_of(machine)]
 
 
 def ledc_signal_for_channel(channel: int) -> int:
@@ -112,6 +158,41 @@ def channel_for_ledc_signal(signal_id: int) -> int | None:
     return None
 
 
+# LEDC output signals per chip, signal id -> velxio's unified LEDC channel
+# (the 0..15 space of ledc_signal_for_channel: HS 0-7, LS 8-15 on the classic
+# ESP32; the newer chips have one low-speed group, numbered 0..N-1 here, which
+# is the channel the QEMU LEDC duty callback reports for them). From the IDF
+# gpio_sig_map.h headers: classic LEDC_HS_SIG_OUT0-7 = 71-78 and
+# LEDC_LS_SIG_OUT0-7 = 79-86; S3 LEDC_LS_SIG_OUT0-7 = 73-80; C3
+# LEDC_LS_SIG_OUT0-5 = 45-50; C6 LEDC_LS_SIG_OUT0-5 = 0-5.
+LEDC_SIG_OUT_IDX_BY_CHIP = {
+    'esp32': {**{71 + n: n for n in range(8)}, **{79 + n: 8 + n for n in range(8)}},
+    'esp32-s3': {73 + n: n for n in range(8)},
+    'esp32-c3': {45 + n: n for n in range(6)},
+    'esp32-c6': {n: n for n in range(6)},
+}
+
+
+def ledc_route_signal(machine: str, signal_id: int) -> int | None:
+    """The signal id to put in the SignalRouter for a pad carrying `signal_id`,
+    or None when that signal is not an LEDC output.
+
+    The router and the frontend's mirror speak one numbering, the classic
+    ESP32's (ledc_signal_for_channel). On the C6 that matters: its LEDC
+    outputs are 0-5 and its signal 71 is RMT_SIG_OUT0, so the classic window
+    would read a NeoPixel pad as LEDC channel 0. A C6 LEDC signal is
+    translated to the classic id of its channel. The other chips keep the
+    classic window as before (the S3/C3 rows above are not applied to them
+    yet: that would change their routing, and is a separate fix).
+    """
+    if chip_family(machine) == 'esp32c6':
+        ch = LEDC_SIG_OUT_IDX_BY_CHIP['esp32-c6'].get(signal_id)
+        return None if ch is None else ledc_signal_for_channel(ch)
+    if SIG_LEDC_HS_CH0_OUT_IDX <= signal_id <= SIG_LEDC_LS_CH_LAST:
+        return signal_id
+    return None
+
+
 # ── Sentinel for "GPIO not routed to any peripheral" ──────────────────────
 # When `gpio_out_sel[N]` carries this value the pin is driven by
 # normal GPIO output (the value in the GPIO_OUT_REG bit N), not a
@@ -125,7 +206,11 @@ __all__ = [
     "SIG_LEDC_LS_CH0_OUT_IDX",
     "SIG_LEDC_LS_CH_LAST",
     "SIG_GPIO_DIRECT_OUT_IDX",
+    "CHIP_FAMILIES",
+    "chip_family",
     "RMT_SIG_OUT0_IDX_BY_CHIP",
+    "LEDC_SIG_OUT_IDX_BY_CHIP",
+    "ledc_route_signal",
     "rmt_signal_base",
     "ledc_signal_for_channel",
     "channel_for_ledc_signal",
@@ -137,10 +222,24 @@ __all__ = [
 # wired to the pad the guest transmits on, follows a `Serial1.begin(9600,
 # SERIAL_8N1, 16, 17)` that moved the port (project board-buses-2026-09, F6).
 # Only the TX signals: a pad's input select (UnRXD_IN) is not in gpio_out_sel.
+# The C6 numbers equal the C3's (U0TXD 6, U1TXD 9) by the headers, not by
+# copying. The C6's LP_UART lives on the LP IO pads and its USB-Serial-JTAG has
+# no matrix signal at all, so neither has an entry.
 UART_TX_OUT_IDX_BY_CHIP = {
     'esp32': {14: 0, 17: 1, 198: 2},
     'esp32-s3': {12: 0, 15: 1, 18: 2},
     'esp32-c3': {6: 0, 9: 1},
+    'esp32-c6': {6: 0, 9: 1},
+}
+
+# UnRXD_IN_IDX per chip, by controller. An INPUT signal: it selects which pad
+# feeds the UART (GPIO_FUNCn_IN_SEL_CFG), which gpio_out_sel does not carry,
+# so nothing reads it yet. Recorded so each chip row is complete.
+UART_RX_IN_IDX_BY_CHIP = {
+    'esp32': {14: 0, 17: 1, 198: 2},
+    'esp32-s3': {12: 0, 15: 1, 18: 2},
+    'esp32-c3': {6: 0, 9: 1},
+    'esp32-c6': {6: 0, 9: 1},
 }
 
 
@@ -148,11 +247,7 @@ def uart_tx_signals(machine: str) -> dict[int, int]:
     """Matrix signal id -> UART controller, for the chip a machine string names."""
     if not machine:
         return {}
-    if 'c3' in machine:
-        return UART_TX_OUT_IDX_BY_CHIP['esp32-c3']
-    if 's3' in machine:
-        return UART_TX_OUT_IDX_BY_CHIP['esp32-s3']
-    return UART_TX_OUT_IDX_BY_CHIP['esp32']
+    return UART_TX_OUT_IDX_BY_CHIP[_chip_of(machine)]
 
 
 # ── SPI: one numbering at the worker's boundary (project board-buses-2026-09) ─
@@ -170,12 +265,13 @@ SPI_UNIT_BY_QEMU_ID_BY_CHIP = {
     'esp32': {0: 2, 1: 3},
     'esp32-s3': {0: 2},
     'esp32-c3': {0: 2},
+    'esp32-c6': {0: 2},
 }
 
 # The chip-select OUTPUT signals of each controller, CS0 first (gpio_sig_map.h:
 # HSPICS0/1/2 = 11, 61, 62 and VSPICS0/1/2 = 68, 69, 70 on the ESP32; FSPICS0-5
 # = 110-115 and SPI3_CS0-2 = 71, 72, 127 on the S3; FSPICS0-5 = 68-73 on the
-# C3). A pad whose gpio_out_sel carries one of these is driven by that
+# C3; FSPICS0 = 68 and FSPICS1-5 = 101-105 on the C6, NOT contiguous). A pad whose gpio_out_sel carries one of these is driven by that
 # controller's own chip select; any other value (SIG_GPIO_DIRECT_OUT_IDX above
 # all) means the pad is a GPIO, and the level the guest writes to it is what a
 # device on the wire sees.
@@ -183,15 +279,8 @@ SPI_CS_OUT_IDX_BY_CHIP = {
     'esp32': {2: (11, 61, 62), 3: (68, 69, 70)},
     'esp32-s3': {2: (110, 111, 112, 113, 114, 115), 3: (71, 72, 127)},
     'esp32-c3': {2: (68, 69, 70, 71, 72, 73)},
+    'esp32-c6': {2: (68, 101, 102, 103, 104, 105)},
 }
-
-
-def _chip_of(machine: str) -> str:
-    if 'c3' in machine:
-        return 'esp32-c3'
-    if 's3' in machine:
-        return 'esp32-s3'
-    return 'esp32'
 
 
 def spi_units(machine: str) -> dict[int, int]:
