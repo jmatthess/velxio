@@ -2156,7 +2156,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
     // UART0 only, as in setBoardType: a bridge that names another UART is
     // talking to a peripheral on the header, not to the console.
     const serialCallback = (ch: string, uart?: number) => {
-      if (!uart) appendSerial(id, ch);
+      if (!uart || uart === 0x10) appendSerial(id, ch); // 0x10 = ESP32-C6 USB-Serial-JTAG
     };
 
     if (isPiBoardKind(boardKind)) {
@@ -2417,7 +2417,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
     // UART0 only, as in setBoardType: a bridge that names another UART is
     // talking to a peripheral on the header, not to the console.
     const serialCallback = (ch: string, uart?: number) => {
-      if (!uart) appendSerial(id, ch);
+      if (!uart || uart === 0x10) appendSerial(id, ch); // 0x10 = ESP32-C6 USB-Serial-JTAG
     };
     const bridge = createEsp32Bridge(id, boardKind);
     bridge.onSerialData = serialCallback;
@@ -3959,7 +3959,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       // Interconnect still sees every byte with its UART number and routes
       // it to a wired board; parts listen on the UART TX bus.
       const serialCallback = (ch: string, uart?: number) => {
-        if (!uart) appendSerial(boardId, ch);
+        if (!uart || uart === 0x10) appendSerial(boardId, ch); // 0x10 = ESP32-C6 USB-Serial-JTAG
       };
 
       if (isEsp32Kind(type as BoardKind)) {
@@ -4106,7 +4106,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       // Interconnect still sees every byte with its UART number and routes
       // it to a wired board; parts listen on the UART TX bus.
       const serialCallback = (ch: string, uart?: number) => {
-        if (!uart) appendSerial(boardId, ch);
+        if (!uart || uart === 0x10) appendSerial(boardId, ch); // 0x10 = ESP32-C6 USB-Serial-JTAG
       };
 
       if (isEsp32Kind(boardType as BoardKind)) {
