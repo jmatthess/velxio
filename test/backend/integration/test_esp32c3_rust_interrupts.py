@@ -18,7 +18,9 @@ templates, through the production worker and checks they now behave:
     interrupt, busy-wait `Instant::now()` delay): the same, so no interrupt
     storm and the busy-wait runs at real speed;
   * esp-generate `blocking` / `embassy` images (built with `-o log`): print
-    "Hello world!" every 500 ms / 1 s, +-20 %.
+    "Hello world!" every 500 ms / 1 s, +-20 %;
+  * the seed template (blocking `Delay` + `#[handler]` GPIO button): the same
+    blink/button checks. VELXIO_RUST_IMAGE, else built like the Rust gate does.
 
 Images: VELXIO_RUST_PROBES = directory with the two neg-*.bin files (default:
 ../velxio-shared/rust-probes beside the repo, then /tmp/probes);
@@ -39,6 +41,7 @@ import ctypes
 import importlib.util
 import os
 import statistics
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -119,6 +122,20 @@ def test_library_exports_capability_marker() -> None:
         pytest.skip('libqemu-riscv32.so not found')
     lib = ctypes.CDLL(str(gate.LIB))
     assert ctypes.c_int.in_dll(lib, CAP).value >= 1
+
+
+def test_seed_template() -> None:
+    if gate.LIB is None or gate.WORKER is None:
+        pytest.skip('libqemu-riscv32.so (+ esp32c3-rom.bin) or esp32_worker.py not found')
+    if 'seed' not in _runs:
+        image = os.environ.get('VELXIO_RUST_IMAGE')
+        if image:
+            firmware = Path(image).read_bytes()
+        else:
+            with tempfile.TemporaryDirectory(prefix='velxio-rust-seed-') as tmp:
+                firmware = gate._build_template(Path(tmp))
+        _runs['seed'] = gate.Run(firmware)
+    _check_blink_and_button(_runs['seed'])
 
 
 def test_embassy_esp_rtos_runs() -> None:

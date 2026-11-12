@@ -4,11 +4,17 @@ Spike date: 2026-11-12, branch `feat/rust-esp32`, run inside the `velxio-dev`
 container (image built from `Dockerfile.standalone`: `python:3.12-slim` on
 Debian 13, libqemu-riscv32.so from `prebuilt/qemu/`).
 
-**Gate result: PASS, with one hard limitation.** An esp-hal 1.2 image boots on
-`esp32c3-picsimlab` under `-icount 3`, blinks, reads the button and prints.
-But **no esp-hal interrupt handler can run** in this emulator (details below).
-So the template keeps interrupts masked, sleeps with `wfi`, and polls the
-button. Interrupt-driven code, embassy and esp-rtos all hang or interrupt-storm.
+**Gate result: PASS.** An esp-hal 1.2 image boots on `esp32c3-picsimlab`,
+blinks, takes the button through a GPIO interrupt and prints.
+
+Status (2026-11-12, later the same day): Phase 0 found that no esp-hal
+interrupt handler could run and that busy-waits ran ~13x slow, so the first
+seed polled the button and slept with a SYSTIMER alarm + `wfi`. Both are fixed
+now: the patched `libqemu-riscv32` (`docs/qemu-patches/`, `docs/BUILD-QEMU.md`
+"Local patches") models the interrupt status registers, and the worker runs
+Rust esp-hal images with `-icount` off. The seed is plain blocking esp-hal:
+`Delay` plus a `#[handler]` GPIO-interrupt button. Sections 2-4 below describe
+the fixed state.
 
 ## Versions (pinned)
 
@@ -22,7 +28,7 @@ button. Interrupt-driven code, embassy and esp-rtos all hang or interrupt-storm.
 | esp-bootloader-esp-idf | `0.6.0` (`esp_app_desc!()`, required by the bootloader) |
 | esp-println | `0.18.0` (default features = `auto` + `colors` + `critical-section`, as esp-generate emits it) |
 | esp-backtrace | `0.20.0` (`panic-handler`, `println`) |
-| critical-section | `1.2.0` (in esp-generate's dependency set; unused by the interim main) |
+| critical-section | `1.2.0` (in esp-generate's dependency set; the seed shares the button with its interrupt handler through it) |
 | esp-riscv-rt / riscv | `0.15.0` / `0.15.0` (via esp-hal) |
 | Host linker for build scripts | Debian `gcc 14.2.0` + `libc6-dev` (`apt-get install gcc libc6-dev`) |
 | Bootloader in the merged image | espflash's bundled ESP-IDF `v6.1-829` 2nd-stage bootloader |
@@ -43,15 +49,14 @@ plus a small Velxio overlay. Every overlay block is marked
 | `build.rs`, `rust-toolchain.toml`, `.cargo/esp-config.toml`, `.clippy.toml`, `.gitignore` | esp-generate, byte-for-byte |
 | `.cargo/config.toml` | esp-generate (first part, byte-for-byte) + overlay appended: a C6 runner (`espflash flash --monitor --chip esp32c6`) and the aliases `cargo c6` (run on a real XIAO C6) and `cargo c6-build` |
 | `Cargo.toml` | esp-generate: same `[package]`, `[[bin]]`, profiles and dependency set. Overlay: the chip feature moves out of each dependency into `[features]` (`default = ["esp32c3"]`, `esp32c3`, `esp32c6`) |
-| `src/lib.rs` | esp-generate `#![no_std]` + overlay `pub mod pins; pub mod sleep;` |
-| `src/bin/main.rs` | overlay, **INTERIM** seed: blink D10 at 2 Hz, button D1 polled, println. It keeps esp-generate's header attributes and app descriptor. It is the seed's active tab |
+| `src/lib.rs` | esp-generate `#![no_std]` + overlay `pub mod pins;` |
+| `src/bin/main.rs` | overlay seed: blink D10 at 2 Hz with `Delay`, button D1 through a `#[handler]` GPIO interrupt (FallingEdge) toggles fast/slow, println. It keeps esp-generate's header attributes and app descriptor. It is the seed's active tab |
 | `src/pins.rs` | overlay: XIAO D0..D10 -> GPIO per chip; `velxio_rust::xiao!(peripherals, D10)`, `pins::D`, `pins::CHIP` |
-| `src/sleep.rs` | overlay, **INTERIM**: Sleeper (SYSTIMER alarm + `wfi`, interrupts masked). Deleted, with its `lib.rs` line, when the QEMU interrupt fix lands |
 | `Cargo.lock` | overlay, generated (145 packages) |
 | `PHASE0.md` | this file: documentation, not a seed file |
 
-`sleep.rs` lives in the lib, not in `src/bin/`: a file in `src/bin/` would be
-auto-discovered as a second binary.
+Extra modules go in the lib (`src/lib.rs`), not in `src/bin/`: a file in
+`src/bin/` would be auto-discovered as a second binary.
 
 The repo-root `.gitattributes` forces LF for `rust-template/**`, so a Windows
 checkout stays byte-identical to esp-generate output.
@@ -149,53 +154,44 @@ flash-header, clock or watchdog problems were seen, and there were no resets in
 30 s. GPIO output events (`gpio_change`, `gpio_dir`) and pull reports
 (`gpio_pull`) work. Input levels from `set_pin` reach `GPIO_IN`.
 
-### 2. esp-hal interrupts cannot be dispatched (the blocker for idiomatic code)
-esp-hal's RISC-V trap handler (`interrupt/riscv.rs` `handle_interrupts`) finds
-the firing peripheral by reading `INTERRUPT_CORE0_INTR_STATUS_0/1`
-(`0x600C20F8/0x600C20FC`). **libqemu's C3 interrupt matrix always returns 0
-there.** Measured:
-- **GPIO interrupt:** `listen(FallingEdge)` maps source 16 to CPU int 17 (map
-  reg `0x600C2040 = 0x11`). After an edge, `GPIO_PCPU_INT` (0x5C) = 0x8, but
-  `GPIO_STATUS` (0x44) stays 0 (also not modelled) and INTR_STATUS stays 0. With
-  MIE enabled, QEMU logged 17,701 `m_external` traps at one `epc` in about 2 s:
-  an interrupt storm. The main loop stops.
-- **Software interrupt:** `SoftwareInterrupt::raise()` writes
-  `SYSTEM_CPU_INTR_FROM_CPU_0` (0x600C0028), then spins on `is_pending()` (the
-  same status register) with interrupts masked. It hangs forever.
-  `esp_rtos::start` does this immediately, so **every esp-rtos / embassy program
-  hangs before its first line runs**. This was confirmed with both TIMG0 and
-  SYSTIMER as the time source, and with icount on and off.
+### 2. esp-hal interrupts work (fixed in libqemu-riscv32)
+History: esp-hal's RISC-V trap handler finds the firing peripheral by reading
+`INTERRUPT_CORE0_INTR_STATUS_0/1` (`0x600C20F8/0x600C20FC`), and the
+distributed library always returned 0 there; `GPIO_STATUS` (0x44) was not
+latched either. A GPIO interrupt stormed (17,701 `m_external` traps in ~2 s),
+and `SoftwareInterrupt::raise()` spun forever, so every esp-rtos / embassy
+program hung in `esp_rtos::start`.
 
-Arduino/ESP-IDF code is unaffected: IDF gives each source its own CPU line and
-never reads INTR_STATUS. The interrupt is delivered to the CPU (the line,
-MEIP, is raised); only the per-source status readback is missing.
+Now: the patched library (`docs/qemu-patches/0001-0003`) returns the raw
+source levels in INTR_STATUS, latches `GPIO_STATUS` per pin interrupt type, and
+makes `GPIO_PCPU_INT` = `STATUS & INT_ENA`. It exports
+`velxio_cap_c3_intr_status`; on a library without it the worker logs one
+warning line for a Rust run. Measured: the embassy + esp-rtos probe and the
+`#[handler]` probe pass the gate, and unmodified esp-generate 2.0.0 blocking and
+embassy templates run (`test_esp32c3_rust_interrupts.py`). Arduino/ESP-IDF C3
+results are unchanged.
 
-**Proper fix (QEMU side, not in this repo):** make the esp32c3 intmatrix return
-the live source levels in `INTR_STATUS_0/1`, and make `GPIO_STATUS` latch edges
-(`PCPU_INT` already works). This belongs with the Phase 5 QEMU source work.
+### 3. Busy-wait timing: real time, because Rust runs with `-icount` off
+History: under `-icount 3` a loop polling `Instant::now()` (what `Delay` does)
+took 3.35 s per 250 ms. Every SYSTIMER MMIO read mid-block makes QEMU exit and
+replay the translation block, so the loop ran at ~10 M guest instructions/s;
+shifts 4-6 only scale that, and `shift=auto` averages real time but swings
+180-370 ms per period.
 
-### 3. Busy-wait timing is ~13x slow under `-icount 3`
-A loop polling `Instant::now()`, which is what `esp_hal::delay::Delay` does,
-gave 3.35 s per 250 ms toggle. Each SYSTIMER MMIO read is expensive in icount
-mode. With icount off the same image was exactly 250 ms, and the image still
-booted without icount. Arduino's `delay()` sleeps in FreeRTOS idle (`wfi`) and
-measures about 275 ms.
+Now: `icount_shift_for_run` gives a Rust esp-hal image on the C3 no `-icount`
+(guest time = host time), unless a line sensor (DHT22, HC-SR04, IR) is
+attached, which keeps shift 3 for pulse timing. Busy-waits, `Delay`, embassy
+timers all measure 250 ms +-1 % (the seed: 251 ms slow, 51 ms fast). Arduino /
+ESP-IDF images keep shift 3. Measurements: `docs/BUILD-QEMU.md`, "Busy-wait
+timing".
 
-### 4. The workaround the template uses
-`src/sleep.rs`:
-- mask interrupts globally (`csrci mstatus, 8`);
-- route `SYSTIMER_TARGET0` to a CPU line with `esp_hal::interrupt::enable`;
-- arm the alarm and `wfi` until `is_interrupt_set()`, then clear it.
-
-A RISC-V core leaves `wfi` on a pending enabled interrupt even with MIE=0, so
-no handler ever runs. This is also valid code on real C3/C6 silicon. Result
-under `-icount 3`: 257 ms median half-period at 2 Hz, 52 ms in fast mode. The
-button is sampled every 10 ms (polled, not an interrupt).
-
-Risk: it uses the `esp_hal::timer::Timer` trait methods `load_value`, `start`,
-`is_interrupt_set` and `clear_interrupt`. These are public but `#[doc(hidden)]`.
-`OneShotTimer` has no public "has fired?" query, and `PeriodicTimer::wait`
-busy-polls MMIO. The `Cargo.lock` + `~1.2.2` pin protects it for now.
+### 4. The seed
+`src/bin/main.rs` is ordinary blocking esp-hal: `Delay::delay_millis`, and a
+button on D1 that `listen(Event::FallingEdge)`s with an
+`Io::set_interrupt_handler` `#[handler]`, which acknowledges the interrupt
+(`clear_interrupt`) and sets a flag the loop reads in a critical section. The
+interim `src/sleep.rs` (SYSTIMER alarm + `wfi` with interrupts masked, button
+polled every 10 ms) is gone. The same code is valid on real C3/C6 silicon.
 
 ### 5. Serial mode: `auto`
 Each esp-println mode was built and run:
@@ -237,15 +233,16 @@ button press (1 → 0 for 300 ms → 1) 5 s after the first toggle:
 
 | Assertion | Result |
 |---|---|
-| runs as `esp32c3-picsimlab` with `-icount 3` | PASS |
+| runs as `esp32c3-picsimlab` on host time (no `-icount`; was `-icount 3` in Phase 0) | PASS |
 | boots, prints `Hello from Rust on esp32c3!` + LED lines on UART0 | PASS |
-| LED (GPIO10) toggles, alternating states, median half-period 175–400 ms | PASS (257 ms, ~493 toggles) |
-| `set_pin` GPIO3 low prints `Button pressed: fast blink` within 1 s, then 25–125 ms | PASS (52 ms) |
+| LED (GPIO10) toggles, alternating states, median half-period 175–400 ms | PASS (251 ms with the interrupt seed; 257 ms with the Phase 0 polling seed) |
+| `set_pin` GPIO3 low prints `Button pressed: fast blink` within 1 s, then 25–125 ms | PASS (51 ms) |
 | no reset loop: one ROM banner, one app banner, no panic, worker alive, LED still toggling at 28 s+ | PASS |
 
-Negative controls (the same gate on rejected variants):
+Negative controls from Phase 0 (on the distributed library):
 - embassy/esp-rtos image: 4 of 5 FAIL (hangs before the banner);
 - busy-wait + GPIO-interrupt image: 3 of 5 FAIL (13x slow, then storm).
+Both pass 5/5 on the patched library with the current worker.
 
 Run inside the container (the image ships neither tests nor pytest):
 

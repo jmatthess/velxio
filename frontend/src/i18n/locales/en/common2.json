@@ -51,8 +51,7 @@
         "title": "Flash to a real board over USB",
         "pick": "Flash which board?",
         "active": "active"
-      },
-      "rustNote": "Rust builds use a polling template for now (interrupt support coming)"
+      }
     },
     "fileExplorer": {
       "workspace": "WORKSPACE",

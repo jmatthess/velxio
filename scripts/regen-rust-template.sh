@@ -11,7 +11,7 @@
 #   deps        Cargo.toml: same [package], [[bin]], profiles, and the same
 #               dependency set (names, versions, features) once the chip
 #               feature is moved out of the dependencies into [features]
-#   overlay     src/bin/main.rs, src/pins.rs, src/sleep.rs, Cargo.lock,
+#   overlay     src/bin/main.rs, src/pins.rs, Cargo.lock,
 #               PHASE0.md (not compared)
 #
 # Needs esp-generate (pinned below) and python3 >= 3.11 on PATH. The dev

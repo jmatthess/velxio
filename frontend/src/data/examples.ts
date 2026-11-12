@@ -663,7 +663,7 @@ void app_main(void) {
     id: 'c3-rust-blink',
     title: 'XIAO ESP32-C3: Rust Blink + Button',
     description:
-      'Blink an LED on D10 (GPIO10) from a no_std Rust project built with esp-hal, and press the button on D1 (GPIO3) to switch between slow and fast blinking. Pick "Rust" in the language selector to start more projects like this. Rust builds use a polling template for now (interrupt support coming).',
+      'Blink an LED on D10 (GPIO10) from a no_std Rust project built with esp-hal, and press the button on D1 (GPIO3) to switch between slow and fast blinking. Pick "Rust" in the language selector to start more projects like this.',
     category: 'basics',
     difficulty: 'intermediate',
     boardType: 'xiao-esp32-c3',

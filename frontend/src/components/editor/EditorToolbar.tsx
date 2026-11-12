@@ -1784,11 +1784,7 @@ export const EditorToolbar = ({
                 if (activeBoardId)
                   setBoardLanguageMode(activeBoardId, e.target.value as LanguageMode);
               }}
-              title={
-                activeBoard.languageMode === 'rust'
-                  ? `${t('editor.toolbar.languageMode')} — ${t('editor.toolbar.rustNote')}`
-                  : t('editor.toolbar.languageMode')
-              }
+              title={t('editor.toolbar.languageMode')}
               style={{
                 background: 'var(--wb-5)',
                 color: 'var(--wb-12)',
@@ -1817,7 +1813,7 @@ export const EditorToolbar = ({
                 <option value="espidf">ESP-IDF</option>
               )}
               {BOARD_SUPPORTS_RUST.has(activeBoard.boardKind) && (
-                <option value="rust" title={t('editor.toolbar.rustNote')}>
+                <option value="rust">
                   Rust
                 </option>
               )}
