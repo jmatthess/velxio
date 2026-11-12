@@ -390,12 +390,32 @@ class TestC6Signals(unittest.TestCase):
         self.assertIn("(signal_id & _sel_mask) == 0x80", src)
         self.assertNotIn("signal_id == 0x80", src)
 
-    def test_ledc_routing_elsewhere_keeps_the_classic_window(self):
-        for machine in ('esp32-picsimlab', 'esp32s3-picsimlab', C3):
-            self.assertEqual(sig.ledc_route_signal(machine, 71), 71)
-            self.assertEqual(sig.ledc_route_signal(machine, 86), 86)
-            self.assertIsNone(sig.ledc_route_signal(machine, 70))
-            self.assertIsNone(sig.ledc_route_signal(machine, 87))
+    def test_ledc_routing_on_the_classic_esp32_keeps_its_window(self):
+        machine = 'esp32-picsimlab'
+        self.assertEqual(sig.ledc_route_signal(machine, 71), 71)
+        self.assertEqual(sig.ledc_route_signal(machine, 86), 86)
+        self.assertIsNone(sig.ledc_route_signal(machine, 70))
+        self.assertIsNone(sig.ledc_route_signal(machine, 87))
+
+    def test_ledc_routing_on_the_s3(self):
+        """S3 LEDC_LS_SIG_OUT0-7 = 73-80 name channels 0-7, the channel the
+        duty IRQ reports; ledcAttach's channel 0 used to read as HS ch2."""
+        s3 = 'esp32s3-picsimlab'
+        for n in range(8):
+            self.assertEqual(sig.ledc_route_signal(s3, 73 + n), sig.ledc_signal_for_channel(n))
+        self.assertEqual(sig.ledc_route_signal('esp32-s3', 73), 71)
+        # SPI3_CS0/1 (71, 72) and RMT_SIG_OUT0 (81) are not LEDC on the S3.
+        for other in (71, 72, 81, 86, 0, 128, 256):
+            self.assertIsNone(sig.ledc_route_signal(s3, other), other)
+
+    def test_ledc_routing_on_the_c3(self):
+        """C3 LEDC_LS_SIG_OUT0-5 = 45-50; its 71-73 are FSPICS3-5, not LEDC."""
+        for machine in (C3, 'esp32-c3', 'xiao-esp32-c3'):
+            for n in range(6):
+                self.assertEqual(sig.ledc_route_signal(machine, 45 + n),
+                                 sig.ledc_signal_for_channel(n))
+            for other in (44, 51, 68, 71, 72, 73, 86, 128):
+                self.assertIsNone(sig.ledc_route_signal(machine, other), other)
 
     def test_ledc_duty_table_length_per_chip(self):
         """get_internals(6) is float[16] on the classic and C6 models but

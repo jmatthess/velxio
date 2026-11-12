@@ -64,6 +64,15 @@ CHIPS = {
     C6: {'plain': C6_PLAIN, 'oen': OEN, 'ledc': lambda ch: ch,
          'rmt0': 71, 'i2c0_sda': 46, 'spi_cs0': 68},
 }
+# The S3 and the C3, for LEDC routing only (their LEDC_LS_SIG_OUTn are 73+n and
+# 45+n; the worker masks their out_sel with 0x1FF, plain pad 256 / 128).
+S3 = 'esp32s3-picsimlab'
+C3 = 'esp32c3-picsimlab'
+LEDC_ONLY = {
+    S3: {'plain': CLASSIC_PLAIN, 'oen': 0, 'ledc': lambda ch: 73 + ch},
+    C3: {'plain': C6_PLAIN, 'oen': 0, 'ledc': lambda ch: 45 + ch},
+}
+CHIPS.update(LEDC_ONLY)
 
 
 @pytest.fixture
@@ -110,7 +119,7 @@ def _flush(w: Worker, gpio: int = 20) -> None:
 
 # ── LEDC ─────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize('machine', [CLASSIC, C6])
+@pytest.mark.parametrize('machine', [CLASSIC, C6, S3, C3])
 def test_ledc_duty_and_routing_reach_the_tab(chip_worker, machine):
     c = CHIPS[machine]
     w = chip_worker(machine)
@@ -131,6 +140,19 @@ def test_c6_rmt_signal_is_not_ledc(chip_worker):
     assert w.wait_for(lambda: w.events('ledc_duty'))
     routes = {e['gpio']: e['signal_id'] for e in w.events('gpio_routing')}
     assert routes == {9: 71}, routes
+
+
+@pytest.mark.parametrize('machine,others', [
+    (S3, {'4': 71, '5': 72, '6': 81}),        # SPI3_CS0/1, RMT_SIG_OUT0
+    (C3, {'4': 71, '5': 72, '6': 73}),        # FSPICS3-5
+])
+def test_s3_c3_non_ledc_signals_in_the_classic_window_route_nowhere(chip_worker, machine, others):
+    w = chip_worker(machine)
+    w.guest('matrix', out_sel={**others, '7': CHIPS[machine]['ledc'](0)})
+    w.guest('dir', slot=-1, value=0x5000 | 40)
+    assert w.wait_for(lambda: w.events('ledc_duty'))
+    routes = {e['gpio']: e['signal_id'] for e in w.events('gpio_routing')}
+    assert routes == {7: 71}, routes
 
 
 def test_c6_plain_pads_are_not_ledc_channel_0(chip_worker):

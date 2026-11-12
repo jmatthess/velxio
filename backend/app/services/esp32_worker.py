@@ -1377,8 +1377,8 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             snapshot: dict[int, int] = {}
             for gpio_pin in range(_route_scan_count):
                 # Only LEDC outputs, in the classic numbering the frontend's
-                # mirror speaks (ledc_route_signal: the classic window as is,
-                # a C6 LEDC_LS_SIG_OUTn translated to its channel's id).
+                # mirror speaks (ledc_route_signal: the classic window as is on
+                # the ESP32, an S3/C3/C6 LEDC_LS_SIG_OUTn translated to its channel's id).
                 signal_id = ledc_route_signal(machine, int(out_sel[gpio_pin]) & 0xFF)
                 if signal_id is not None:
                     snapshot[gpio_pin] = signal_id

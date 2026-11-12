@@ -161,7 +161,8 @@ def channel_for_ledc_signal(signal_id: int) -> int | None:
 # LEDC output signals per chip, signal id -> velxio's unified LEDC channel
 # (the 0..15 space of ledc_signal_for_channel: HS 0-7, LS 8-15 on the classic
 # ESP32; the newer chips have one low-speed group, numbered 0..N-1 here, which
-# is the channel the QEMU LEDC duty callback reports for them). From the IDF
+# is the channel the QEMU LEDC duty callback reports for them; ledc_route_signal
+# applies these rows to every chip but the classic one). From the IDF
 # gpio_sig_map.h headers: classic LEDC_HS_SIG_OUT0-7 = 71-78 and
 # LEDC_LS_SIG_OUT0-7 = 79-86; S3 LEDC_LS_SIG_OUT0-7 = 73-80; C3
 # LEDC_LS_SIG_OUT0-5 = 45-50; C6 LEDC_LS_SIG_OUT0-5 = 0-5.
@@ -178,19 +179,27 @@ def ledc_route_signal(machine: str, signal_id: int) -> int | None:
     or None when that signal is not an LEDC output.
 
     The router and the frontend's mirror speak one numbering, the classic
-    ESP32's (ledc_signal_for_channel). On the C6 that matters: its LEDC
-    outputs are 0-5 and its signal 71 is RMT_SIG_OUT0, so the classic window
-    would read a NeoPixel pad as LEDC channel 0. A C6 LEDC signal is
-    translated to the classic id of its channel. The other chips keep the
-    classic window as before (the S3/C3 rows above are not applied to them
-    yet: that would change their routing, and is a separate fix).
+    ESP32's (ledc_signal_for_channel), and the 0x5000 duty IRQ names the
+    chip's own LEDC channel. So on every chip but the classic one the pad's
+    signal is looked up in that chip's row of LEDC_SIG_OUT_IDX_BY_CHIP and
+    translated to the classic id of its channel:
+
+      - C6: LEDC_LS_SIG_OUT0-5 = 0-5; its 71 is RMT_SIG_OUT0.
+      - S3: LEDC_LS_SIG_OUT0-7 = 73-80. The classic window used to read
+        ledcAttach's channel 0 (signal 73) as HS channel 2, so its duty landed
+        on no pad; 71/72 (SPI3_CS0/1) and 81 (RMT_SIG_OUT0) were misread too.
+      - C3: LEDC_LS_SIG_OUT0-5 = 45-50, outside the classic window, so no pad
+        was ever routed; its 71-73 (FSPICS3-5) were misread as LEDC.
+
+    The classic ESP32 keeps the window, which is its own table (71-86).
     """
-    if chip_family(machine) == 'esp32c6':
-        ch = LEDC_SIG_OUT_IDX_BY_CHIP['esp32-c6'].get(signal_id)
-        return None if ch is None else ledc_signal_for_channel(ch)
-    if SIG_LEDC_HS_CH0_OUT_IDX <= signal_id <= SIG_LEDC_LS_CH_LAST:
-        return signal_id
-    return None
+    fam = chip_family(machine)
+    if fam == 'esp32':
+        if SIG_LEDC_HS_CH0_OUT_IDX <= signal_id <= SIG_LEDC_LS_CH_LAST:
+            return signal_id
+        return None
+    ch = LEDC_SIG_OUT_IDX_BY_CHIP[_TABLE_KEY[fam]].get(signal_id)
+    return None if ch is None else ledc_signal_for_channel(ch)
 
 
 # Length of the float duty table libqemu exposes as get_internals(6)

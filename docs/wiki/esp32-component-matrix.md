@@ -44,32 +44,33 @@ not used: the matrix tests the emulator, not library availability.
 | Row | esp32 | esp32-s3 | esp32-c3 | esp32-c6 |
 |---|---|---|---|---|
 | gpio_button | pass | pass | pass | pass |
-| ledc_servo | pass | xfail (1) | xfail (2) | xfail: pending LEDC model (pass on parity build 7a2abc02) |
+| ledc_servo | pass | pass | pass | xfail: pending LEDC model (pass on parity build 7a2abc02) |
 | i2c_ssd1306 | pass | pass | pass | xfail: pending I2C model (pass on 7a2abc02) |
 | i2c_bmp280 | pass | pass | pass | xfail: pending I2C model (pass on 7a2abc02) |
-| spi_ili9341 | pass | pass | xfail (3) | xfail: pending GPSPI2 model |
-| rmt_ws2812 | pass | xfail (4) | xfail (5) | xfail: pending RMT model |
+| spi_ili9341 | pass | pass | xfail (1) | xfail: pending GPSPI2 model |
+| rmt_ws2812 | pass | xfail (2) | xfail (3) | xfail: pending RMT model |
 | adc_pot | pass | pass | pass | pass |
 | dht22_line | pass | pass | pass | pass |
 
-1. **S3 LEDC routing.** The worker sends `ledc_duty` with the exact duty on
-   channel 0. However, it announces the pad as signal 73, the S3's
-   `LEDC_LS_SIG_OUT0`, and the frontend mirror reads 73 as classic HS
-   channel 2. The duty therefore lands on no pad. `ledc_route_signal` in
-   `esp32_signals.py` applies the classic 71-86 window unchanged on the S3.
-2. **C3 LEDC routing.** The worker sends `ledc_duty` with the exact duty, but
-   the C3's LEDC outputs are signals 45-50, which fall outside the classic
-   window. No `gpio_routing` is sent at all.
-3. **C3 SPI.** In the C3 picsimlab machine, GP-SPI2 is an unimplemented
+1. **C3 SPI.** In the C3 picsimlab machine, GP-SPI2 is an unimplemented
    device: there is no picsimlab_spi shim and the CS handler is commented out.
-4. **S3 RMT.** The S3 machine has no RMT model.
-5. **C3 RMT.** In the C3 picsimlab machine, RMT is an unimplemented device.
+2. **S3 RMT.** The S3 machine has no RMT model.
+3. **C3 RMT.** In the C3 picsimlab machine, RMT is an unimplemented device.
 
-Rows 1 and 2 would be fixed by applying `LEDC_SIG_OUT_IDX_BY_CHIP` to the S3
-and the C3, the way it is already applied to the C6. That change alters S3
-and C3 behaviour, so it is left for a separate change. The C6's LEDC routing
-already uses the C6 table: without an LEDC model, the C6 run already announces
-`gpio_routing {gpio 21, signal 71}` for the servo pad.
+**LEDC routing on every chip.** The servo row used to fail on the S3 and the
+C3. `ledc_route_signal` in `esp32_signals.py` applied the classic 71-86
+window to both chips, so their LEDC pads were announced under the wrong
+channel:
+
+- **S3:** `LEDC_LS_SIG_OUT0` is signal 73, which the window read as HS
+  channel 2. The duty landed on no pad.
+- **C3:** `LEDC_LS_SIG_OUT0-5` are signals 45-50, outside the window, so no
+  pad was ever routed.
+
+It now translates each chip's own row of `LEDC_SIG_OUT_IDX_BY_CHIP` to the
+classic id of the channel, as it already did for the C6. The same switch stops
+three other misreads: the S3's SPI3_CS0/1 (71, 72) and RMT_SIG_OUT0 (81), and
+the C3's FSPICS3-5 (71-73), were all read as LEDC before.
 
 ## Expectations: xfail and skip
 

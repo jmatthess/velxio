@@ -104,14 +104,6 @@ FAMILIES = {
 C3_NO_SPI = ('C3 picsimlab machine: GP-SPI2 is an unimplemented device (no picsimlab_spi shim, '
              'CS handler commented out; picsimlab_spi.c is built for CONFIG_XTENSA_ESP32 only)')
 C3_NO_RMT = 'C3 picsimlab machine: RMT is an unimplemented device (esp32_rmt.c is Xtensa-only)'
-C3_LEDC_ROUTING = ('C3: ledc_duty arrives with the exact duty, but no gpio_routing names the pad: the '
-                   "C3's LEDC_LS_SIG_OUT0-5 are signals 45-50 and the worker still reads only the "
-                   'classic 71-86 window on the C3 (esp32_signals.ledc_route_signal; a C3/S3 routing '
-                   'fix is a behaviour change outside the C6 work), so the frontend cannot place the duty')
-S3_LEDC_ROUTING = ('S3: ledc_duty arrives with the exact duty on channel 0, but the pad is announced as '
-                   "signal 73, which the frontend mirror reads as classic HS channel 2: the S3's "
-                   'LEDC_LS_SIG_OUT0-7 are signals 73-80 and the worker applies the classic 71-86 window '
-                   'unchanged on the S3 (esp32_signals.ledc_route_signal), so the duty lands on no pad')
 S3_NO_RMT = 'S3 picsimlab machine: no RMT model (esp32_rmt.c is the classic-ESP32 layout only)'
 
 
@@ -537,7 +529,7 @@ CASES = [
                             (0.9, {'cmd': 'set_pin', 'pin': p['btn'], 'value': 1})]),
     Case('ledc_servo', 'wokwi-servo', 'esp32-servo', 'LEDC PWM',
          LEDC_SKETCH, PINS['servo'], _ledc_check,
-         expect={'esp32-s3': S3_LEDC_ROUTING, 'esp32-c3': C3_LEDC_ROUTING, 'esp32-c6': pending_q2('ledc', 'LEDC')}),
+         expect={'esp32-c6': pending_q2('ledc', 'LEDC')}),
     Case('i2c_ssd1306', 'wokwi-ssd1306', 'esp32-oled', 'I2C (write)',
          SSD1306_SKETCH, PINS['i2c'], _ssd1306_check,
          sensors=lambda p: [{'sensor_type': 'ssd1306', 'pin': 200, 'addr': 0x3C}],
