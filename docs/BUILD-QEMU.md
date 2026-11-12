@@ -241,8 +241,13 @@ binary (see "Reference build" below). The patches change only the RISC-V
 library; `libqemu-xtensa` stays the distributed one (0006 touches
 `hw/dma/esp_gdma.c`, which the Xtensa build also compiles, with the old
 behaviour as default; the Xtensa library is not rebuilt or shipped from this
-tree). 0006-0009 add the ESP32-C6 (`esp32c6`, `esp32c6-picsimlab`); the C3
-machines behave as before.
+tree). 0006-0009 add the ESP32-C6 (`esp32c6`, `esp32c6-picsimlab`) and
+0010-0013 its LEDC, I2C, SPI and RMT for the host; the C3 machines behave as
+before. The C6 peripherals are new files, or shared models compiled into the
+RISC-V library unchanged (`esp32_i2c.c`, `esp32s3_gpspi.c`, `picsimlab_spi.c`),
+with their meson lines under `CONFIG_RISCV_ESP32C6`; the one shared file they
+touch, `esp32c3_picsimlab.c` (the host ABI), only gains optional SPI pieces
+the C3 does not use.
 
 | Patch | What it does | Origin |
 |---|---|---|
@@ -255,15 +260,23 @@ machines behave as before.
 | `0007-esp32c3-gpio-pad-count-per-chip.patch` | 0002's GPIO model and the C3 IO_MUX take their pad count from the chip (22 on the C3, 31 on the C6) and, on the C6, reset `FUNCn_OUT_SEL` to 128 (`SIG_GPIO_OUT_IDX`) and `FUNCn_IN_SEL` to 60. Also stops the C3 IO_MUX reading/writing `muxgpios[-1]` on an `IO_MUX_PIN_CTRL` access. | Velxio |
 | `0008-esp32c6-usb-serial-jtag-cdc.patch` | The USB-Serial-JTAG CDC port as a connected host sees it: SOF every millisecond (`SOF_INT_RAW`, `FRAM_NUM`), IN packets read on every flush or full 64-byte packet (`SERIAL_IN_EMPTY`), an OUT (host to guest) FIFO (`SERIAL_OUT_RECV_PKT`, `OUT_EP_DATA_AVAIL`; a drop is reported once), the interrupt registers and line; reset clears the FIFOs and sets `CONF0` to 0x4200. Arduino's HWCDC (`Serial` on the XIAO ESP32-C6), IDF's console and esp-println's `auto` mode then write to it. | Velxio |
 | `0009-esp32c6-picsimlab-machine.patch` | `esp32c6-picsimlab`: GPIO (31 pads, source 30), IO_MUX, matrix sync, pin out/dir/in through the pinmap; UART0/1 on host uart ids 0/1 and the USB-Serial-JTAG port on id `0x10` (TX through `picsimlab_uart_tx_event(0x10, b)`, RX through `qemu_picsimlab_uart_receive(0x10, ...)`); APB_SARADC (the C3 model) on source 60 for `set_apin` and one-shot reads; eFuse `DIS_USB_SERIAL_JTAG_ROM_PRINT` set so ROM and bootloader text is on UART0 only; exports `velxio_cap_c6 = 1`. The `qemu_picsimlab_*` exports stay defined once, in `esp32c3_picsimlab.c`, and forward to the running machine (`esp_picsimlab_set_machine_ops`). | Velxio |
+| `0010-esp32c6-ledc.patch` | C6 LEDC (`hw/misc/esp32c6_ledc.c`, new): 6 low-speed channels, 4 timers at 0x60007000 on source 45, with the C6 fields (5-bit `DUTY_RES`, `CLK_DIV` at bit 5, 25-bit duty, `LEDC_CONF` at 0x1F0, 16-range gamma RAM as storage), every register read back, `DUTY_START` self-clearing with `DUTY_CHNG_END`. It owns `PCR_LEDC_SCLK_CONF` (PCR + 0x38, mapped over the PCR, whose model drops writes; IDF aborts when it reads 0 there). The host sees it as the C3 LEDC: the duty in percent in a `float[16]` table (`get_internals(6)`, channels 0-5), then `picsimlab_dir_pin(-1, 0x5000 \| ch << 8 \| percent)`, raised when a channel's effective duty changes (DUTY / 2^res while `SIG_OUT_EN`, else the idle level); `get_internals(4)` / `(5)` are the channel `CONF0` values and timer frequencies. | Velxio |
+| `0011-esp32c6-i2c.patch` | I2C_EXT0 at 0x60004000 on source 50: the ESP32 I2C model (`hw/i2c/esp32_i2c.c`, unchanged) as `I2C_MODEL_ESP32C3` (the C6 has the C3 register map and opcodes) with the `picsimlab_i2c` host slave on its bus, so the host gets `picsimlab_i2c_event(0, addr, event)` as from the C3. Arduino-ESP32 3.x `Wire` (IDF 5.5 `i2c_master`) scans, reads and writes as on the C3. | Velxio |
+| `0012-esp32c6-gpspi2.patch` | GPSPI2 at 0x60081000 on source 76: the ESP32-S3 GPSPI model (`hw/ssi/esp32s3_gpspi.c`, same register map, built into the RISC-V library unchanged) inside a C6 device (`hw/ssi/esp32c6_gpspi.c`) that adds `SPI_DMA_INT_ENA/CLR/RAW/ST/SET` with `TRANS_DONE` (IDF's `spi_master` polls and interrupts on it), and the `picsimlab_spi` host shim (id 0) on its bus: `picsimlab_spi_event(0, mosi << 8)` per byte, `picsimlab_spi_event_batch(0, buf, len)` for write-only transfers, CS0-2 edges as `picsimlab_spi_event(0, ((cs << 1 \| level) << 8) \| 1)`, the classic ESP32 shapes. `esp32c3_picsimlab.c` gains, additively, the Xtensa library's optional batch callback (a trailing field of the callbacks struct, taken when non-NULL), `picsimlab_spi_cs_events` and `qemu_picsimlab_enable_spi_cs_events()`. | Velxio |
+| `0013-esp32c6-rmt.patch` | C6 RMT transmit channels (`hw/misc/esp32c6_rmt.c`, new, the C3/C6 layout): 4 channels (TX 0-1), 48 RAM words each at +0x400, at 0x60006000 on source 49. A channel is paced on the virtual clock in `TX_LIM` chunks (the symbols' real duration from `DIV_CNT` and `PCR_RMT_SCLK_CONF`, PCR + 0x30, which it owns): each word goes to the host as `picsimlab_rmt_event(channel, CONF0, word)`, a frame ending with an all-zero word, then `TX_THR` or `TX_END`. A chunk is read only after the guest took the previous `TX_THR` (cleared it) and had a chunk's time to refill the ping-pong half (bounded when the interrupt is off). Wrap, `ERR`, loop mode with `TX_LOOP` / `LOOP_STOP_EN`. `velxio_cap_c6` becomes 2. | Velxio |
 
-What the ESP32-C6 machine does not model yet: I2C (I2C_EXT0; `Wire` sees no
-device), SPI2 / GPSPI (no SPI peripherals; SPI1 flash is modelled), LEDC
-(`analogWrite` / `ledcWrite` drive nothing; the host reads zero duty), RMT
-(no NeoPixel), MCPWM, PCNT, TWAI, I2S, the WiFi / BLE / 802.15.4 radios
-(`-nic` is never attached), deep / light sleep and the LP core. Those
-registers fall into the unimplemented region (reads 0, writes ignored). The
-UART baud the host is told assumes the default 80 MHz PLL_F80M clock (the C6
-selects UART clocks in PCR, which is not modelled).
+What the ESP32-C6 machine does not model yet: the RMT receive channels,
+carrier and `TX_SIM`; GPSPI2 GDMA transfers (IDF `spi_master` above 64 bytes;
+Arduino's `SPIClass` uses the CPU buffer) and SPI slave mode; the LP_I2C and
+I2C slave mode; LEDC PWM waveforms on the pads (the host gets the duty),
+timer overflow interrupts and stepped fades (a fade jumps to its programmed
+duty); PARLIO (FastLED 3.10 picks it on the C6 unless the sketch defines
+`FASTLED_ESP32_HAS_PARLIO 0`, and then hangs in `show()`), MCPWM, PCNT,
+TWAI, I2S, the WiFi / BLE / 802.15.4 radios (`-nic` is never attached),
+deep / light sleep and the LP core. Those registers fall into the
+unimplemented region (reads 0, writes ignored). The UART baud the host is
+told assumes the default 80 MHz PLL_F80M clock (the C6 selects UART clocks
+in PCR, which is not modelled apart from the LEDC and RMT clock registers).
 
 Espressif's `40edccac4156` (interrupts lost when MIE=0) is already in the
 83a944ce tree (`esp32c3_intmatrix_update_line`, `EspRISCVCPU.irq_lines`), so
@@ -283,11 +296,14 @@ curl -fo qemu-source-83a944ce.tar.gz \
 echo "65169f892030e5487ee5358280ce53dc89f89725d24ce795195df2fa771368a7  qemu-source-83a944ce.tar.gz" \
   | sha256sum -c -
 
-# 2. unpack OUTSIDE any git checkout, dry-run every patch, then apply in order
+# 2. unpack OUTSIDE any git checkout, then dry-run and apply each patch in
+#    order (a patch depends on the ones before it, so it is dry-run on the tree
+#    they made: a dry run of every patch against the bare archive fails at 0007)
 mkdir -p ~/velxio-qemu && tar xzf qemu-source-83a944ce.tar.gz -C ~/velxio-qemu
 cd ~/velxio-qemu/velxio-qemu-83a944ce
-for p in "$VELXIO"/docs/qemu-patches/0*.patch; do patch -p1 --forward --batch --dry-run < "$p"; done
-for p in "$VELXIO"/docs/qemu-patches/0*.patch; do patch -p1 --forward --batch < "$p"; done
+for p in "$VELXIO"/docs/qemu-patches/0*.patch; do
+  patch -p1 --forward --batch --dry-run < "$p" > /dev/null && patch -p1 --forward --batch < "$p"
+done
 
 # 3. the stock build script (about 1 min on 32 cores)
 PATH=$HOME/.local/bin:$PATH bash build_libqemu-esp32.sh
@@ -316,7 +332,8 @@ rebuilding the image: `docker cp build/libqemu-riscv32.so velxio-dev:/app/lib/`
 | distributed `libqemu-riscv32-amd64` 1.2.7 | `f11f7d894b6a6f7f90c62a289b646576ce7763d9baf4c4616dd3acd9f754c7e0` |
 | 83a944ce, unmodified | `d21fe3201fa703421617faca0cf14f33465df4d98f402ae2713e30d4979d09a6` |
 | 83a944ce + docs/qemu-patches 0001-0005 | `5933928178fbc1f60bfffe97d25543bc0caba51945bdf0299a08e9d8ef90a8df` |
-| 83a944ce + docs/qemu-patches 0001-0009 (fresh unpack, the shipped `prebuilt/qemu` library) | `6e37a9732864b88f537bfed1eed0ce06a2de2ef9366d05d17f5105bdbac0a27c` |
+| 83a944ce + docs/qemu-patches 0001-0009 (fresh unpack) | `6e37a9732864b88f537bfed1eed0ce06a2de2ef9366d05d17f5105bdbac0a27c` |
+| 83a944ce + docs/qemu-patches 0001-0013 (fresh unpack, the C6 peripherals) | `ce6145596539c32ce781c14ee7e40e5fe57711640d785cec76d07b7d43ed3f18` |
 
 These hashes do not reproduce on another machine: the library embeds build
 paths and debug info, and links static glib/slirp from the build host. The
@@ -324,8 +341,10 @@ distributed 1.2.7 was built on Ubuntu 24.04 (GCC 13.3, glibc floor 2.38);
 these builds need glibc 2.34. Compare the interface instead: the `NEEDED`
 list (libgcrypt, libfdt, libz, libm, libc), the exported `qemu_picsimlab_*` /
 `picsimlab_*` symbols (`nm -D --defined-only`; the patched build adds only
-`velxio_cap_c3_intr_status`, `velxio_cap_c6` and the two internal helpers
-`esp_picsimlab_set_machine_ops` / `esp_picsimlab_pinmap`) and the machines (`esp32c3`,
+`velxio_cap_c3_intr_status`, `velxio_cap_c6`, the two internal helpers
+`esp_picsimlab_set_machine_ops` / `esp_picsimlab_pinmap`, and from 0012 the
+Xtensa library's `picsimlab_spi_event_batch`, `picsimlab_spi_cs_events` and
+`qemu_picsimlab_enable_spi_cs_events`) and the machines (`esp32c3`,
 `esp32c3-picsimlab`, `esp32c6`, `esp32c6-picsimlab`).
 
 ### Tests

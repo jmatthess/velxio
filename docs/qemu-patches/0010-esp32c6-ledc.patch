@@ -1,0 +1,602 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
+from 83a944ce + docs/qemu-patches (0001-0010, in order).
+Origin: Velxio
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 1f6376bc3dcc6a952c977da33b6fe68f7d3af088 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Thu, 12 Nov 2026 17:42:46 +0000
+Subject: [PATCH] hw/misc/esp32c6_ledc: LEDC for esp32c6-picsimlab
+
+The ESP32-C6 LEDC (low-speed, 6 channels, 4 timers) at 0x60007000 on
+interrupt source 45, per ESP-IDF v5.5 soc/esp32c6 ledc_reg.h. It is a new
+device, not the C3 model: the C6 timer has a 5-bit DUTY_RES and CLK_DIV at
+bit 5, the duty is 25 bits, LEDC_CONF moved to 0x1F0, the function clock is
+selected in PCR_LEDC_SCLK_CONF (PCR + 0x38), and each channel has a 16-range
+gamma (fade) RAM. Every register reads back; the gamma RAM is plain storage;
+DUTY_START clears itself and raises DUTY_CHNG_END.
+
+The PCR model drops writes, and IDF aborts in ledc_ll_get_slow_clk_sel()
+when PCR_LEDC_SCLK_SEL reads 0, so the LEDC device owns that one register
+(a second MMIO region the machine maps over the PCR at priority 1, reset
+SCLK_EN = 1, SEL = 0).
+
+The host sees the LEDC as it sees the C3 one: the exact duty in percent in
+a float[16] table (qemu_picsimlab_get_internals(6), channels 0-5), then
+picsimlab_dir_pin(-1, 0x5000 | ch << 8 | percent) through the GPIO sync
+line; get_internals(4) and (5) return the channel CONF0 values and the timer
+frequencies. The duty is DUTY / 2^DUTY_RES of the channel timer while
+SIG_OUT_EN is set, the idle level (0 or 100 %) otherwise, and the line is
+raised when it changes. Arduino-ESP32 3.x ledcWrite / analogWrite and
+ESP32Servo report the duty they program (25/50/75/100 %, a 1.5 ms pulse at
+50 Hz as 7.5 %), and ledcReadFreq() reads back 5000 Hz.
+---
+ hw/misc/esp32c6_ledc.c         | 340 +++++++++++++++++++++++++++++++++
+ hw/misc/meson.build            |   1 +
+ hw/riscv/esp32c6_picsimlab.c   |  30 ++-
+ include/hw/misc/esp32c6_ledc.h |  98 ++++++++++
+ 4 files changed, 465 insertions(+), 4 deletions(-)
+ create mode 100644 hw/misc/esp32c6_ledc.c
+ create mode 100644 include/hw/misc/esp32c6_ledc.h
+
+diff --git a/hw/misc/esp32c6_ledc.c b/hw/misc/esp32c6_ledc.c
+new file mode 100644
+index 0000000..60a88eb
+--- /dev/null
++++ b/hw/misc/esp32c6_ledc.c
+@@ -0,0 +1,340 @@
++/*
++ * ESP32-C6 LED PWM controller (LEDC)
++ *
++ * The register file of the C6 LEDC (low-speed channels only: 6 channels,
++ * 4 timers), per ESP-IDF v5.5 components/soc/esp32c6/register/soc/ledc_reg.h.
++ * The channel and timer registers sit where the C3's do, but the fields do
++ * not: DUTY_RES is 5 bits and CLK_DIV starts at bit 5 (10.8 fixed point),
++ * the duty is 25 bits (integer part << 4), LEDC_CONF moved to 0x1F0, the
++ * function clock is selected in PCR_LEDC_SCLK_CONF (PCR + 0x38, which this
++ * device owns because the PCR model drops writes: ledc_ll_get_slow_clk_sel()
++ * aborts on a 0 there), and each channel has a gamma (fade) RAM of 16
++ * ranges, kept as plain storage. Every register reads back.
++ *
++ * No PWM waveform is generated. The host gets the effective duty of each
++ * channel, as the ESP32-C3 model reports it: the exact percentage in
++ * duty[ch] (qemu_picsimlab_get_internals(6), float[16]) and then the
++ * "esp32c6_ledc_sync" line raised with 0x5000 | ch << 8 | integer percent
++ * (picsimlab_dir_pin(-1, ...) on the host). The duty is
++ * DUTY / 2^DUTY_RES of the channel's timer while SIG_OUT_EN is set, and the
++ * idle level (0 or 100 %) while it is not. The line is raised whenever that
++ * value changes: after a DUTY, CONF0, CONF1, timer or clock write. A fade
++ * jumps to its programmed start duty, and DUTY_CHNG_END is raised at once
++ * when DUTY_START is written, so a driver waiting for the fade end does not
++ * hang.
++ *
++ * Copyright (c) 2026 Velxio local patch
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/sysbus.h"
++#include "hw/irq.h"
++#include "hw/misc/esp32c6_ledc.h"
++
++#define ESP32C6_LEDC_DATE_DEFAULT   34672976
++#define ESP32C6_PCR_LEDC_SCLK_RESET (1u << 22)      /* SCLK_EN = 1, SEL = 0 */
++
++static inline uint32_t ledc_reg(Esp32C6LEDCState *s, hwaddr addr)
++{
++    return s->regs[addr / 4];
++}
++
++static uint32_t esp32c6_ledc_sclk_hz(Esp32C6LEDCState *s)
++{
++    if (!FIELD_EX32(s->sclk_conf, C6PCR_LEDC_SCLK_CONF, SCLK_EN)) {
++        return 0;
++    }
++    switch (FIELD_EX32(s->sclk_conf, C6PCR_LEDC_SCLK_CONF, SCLK_SEL)) {
++    case 1:
++        return 80000000;    /* PLL_F80M */
++    case 2:
++        return 17500000;    /* RC_FAST */
++    case 3:
++        return 40000000;    /* XTAL */
++    default:
++        return 0;           /* no clock selected */
++    }
++}
++
++static void esp32c6_ledc_update_irq(Esp32C6LEDCState *s)
++{
++    uint32_t st = ledc_reg(s, A_C6LEDC_INT_RAW) & ledc_reg(s, A_C6LEDC_INT_ENA);
++    qemu_set_irq(s->irq, st != 0);
++}
++
++static void esp32c6_ledc_update_timer(Esp32C6LEDCState *s, int t)
++{
++    uint32_t conf = ledc_reg(s, A_C6LEDC_TIMER0_CONF + 8 * t);
++    uint32_t res = FIELD_EX32(conf, C6LEDC_TIMER0_CONF, DUTY_RES);
++    uint32_t div = FIELD_EX32(conf, C6LEDC_TIMER0_CONF, CLK_DIV);
++    uint32_t hz = esp32c6_ledc_sclk_hz(s);
++
++    if (res == 0 || res > 20 || div == 0 || hz == 0) {
++        s->freq[t] = 0;
++    } else {
++        s->freq[t] = (uint32_t) (hz / ((div / 256.0) * (double) (1u << res)));
++    }
++}
++
++/* The duty the channel's output carries now, in percent */
++static float esp32c6_ledc_effective_duty(Esp32C6LEDCState *s, int ch)
++{
++    hwaddr base = ch * ESP32C6_LEDC_CH_STRIDE;
++    uint32_t conf0 = ledc_reg(s, base + A_C6LEDC_CH0_CONF0);
++
++    if (!FIELD_EX32(conf0, C6LEDC_CH0_CONF0, SIG_OUT_EN)) {
++        return FIELD_EX32(conf0, C6LEDC_CH0_CONF0, IDLE_LV) ? 100.0f : 0.0f;
++    }
++
++    int t = FIELD_EX32(conf0, C6LEDC_CH0_CONF0, TIMER_SEL);
++    uint32_t tconf = ledc_reg(s, A_C6LEDC_TIMER0_CONF + 8 * t);
++    uint32_t res = FIELD_EX32(tconf, C6LEDC_TIMER0_CONF, DUTY_RES);
++    if (res == 0 || res > 20) {
++        return 0.0f;
++    }
++
++    /* DUTY holds the duty << 4 (4 fractional bits); the period is 2^res */
++    uint32_t duty = FIELD_EX32(ledc_reg(s, base + A_C6LEDC_CH0_DUTY), C6LEDC_CH0_DUTY, DUTY);
++    double pct = 100.0 * (double) duty / (16.0 * (double) (1u << res));
++    return pct > 100.0 ? 100.0f : (float) pct;
++}
++
++static void esp32c6_ledc_refresh(Esp32C6LEDCState *s)
++{
++    for (int ch = 0; ch < ESP32C6_LEDC_CHANNEL_CNT; ch++) {
++        float d = esp32c6_ledc_effective_duty(s, ch);
++        if (d != s->duty[ch]) {
++            s->duty[ch] = d;
++            int pct = (int) d;
++            qemu_set_irq(s->ledc_sync[0], 0x5000 | (ch << 8) | (pct & 0xFF));
++        }
++    }
++}
++
++static uint64_t esp32c6_ledc_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    Esp32C6LEDCState *s = ESP32C6_LEDC(opaque);
++
++    if (addr >= ESP32C6_LEDC_REGS_SIZE) {
++        return 0;
++    }
++
++    switch (addr) {
++    case A_C6LEDC_INT_ST:
++        return ledc_reg(s, A_C6LEDC_INT_RAW) & ledc_reg(s, A_C6LEDC_INT_ENA);
++    case A_C6LEDC_INT_CLR:
++        return 0;
++    case A_C6LEDC_CH0_GAMMA_RD_DATA ... A_C6LEDC_CH5_GAMMA_RD_DATA: {
++        if ((addr & 0xF) == 0xC) {
++            int ch = (addr - A_C6LEDC_CH0_GAMMA_WR) / 0x10;
++            uint32_t a = ledc_reg(s, A_C6LEDC_CH0_GAMMA_RD_ADDR + 0x10 * ch);
++            return s->gamma_ram[ch][a % ESP32C6_LEDC_GAMMA_RANGES];
++        }
++        break;
++    }
++    default:
++        break;
++    }
++
++    /* Channel DUTY_R: the duty the channel runs with now (the fade is not
++     * stepped, so the programmed one) */
++    if (addr < ESP32C6_LEDC_CHANNEL_CNT * ESP32C6_LEDC_CH_STRIDE &&
++        (addr % ESP32C6_LEDC_CH_STRIDE) == A_C6LEDC_CH0_DUTY_R) {
++        hwaddr base = addr - A_C6LEDC_CH0_DUTY_R;
++        return FIELD_EX32(ledc_reg(s, base + A_C6LEDC_CH0_DUTY), C6LEDC_CH0_DUTY, DUTY);
++    }
++
++    return ledc_reg(s, addr);
++}
++
++static void esp32c6_ledc_write(void *opaque, hwaddr addr,
++                               uint64_t value, unsigned int size)
++{
++    Esp32C6LEDCState *s = ESP32C6_LEDC(opaque);
++    uint32_t v = value;
++
++    if (addr >= ESP32C6_LEDC_REGS_SIZE) {
++        return;
++    }
++
++    if (addr < ESP32C6_LEDC_CHANNEL_CNT * ESP32C6_LEDC_CH_STRIDE) {
++        int ch = addr / ESP32C6_LEDC_CH_STRIDE;
++        hwaddr off = addr % ESP32C6_LEDC_CH_STRIDE;
++
++        switch (off) {
++        case A_C6LEDC_CH0_CONF0:
++            /* PARA_UP is a write trigger, it reads 0 */
++            v = FIELD_DP32(v, C6LEDC_CH0_CONF0, PARA_UP, 0);
++            s->regs[addr / 4] = v;
++            s->channel_conf0_reg[ch] = v;
++            break;
++        case A_C6LEDC_CH0_DUTY:
++            s->regs[addr / 4] = FIELD_EX32(v, C6LEDC_CH0_DUTY, DUTY);
++            break;
++        case A_C6LEDC_CH0_CONF1:
++            if (FIELD_EX32(v, C6LEDC_CH0_CONF1, DUTY_START)) {
++                /* The new duty (and fade) is taken at once: DUTY_START
++                 * clears itself and the fade ends */
++                v = FIELD_DP32(v, C6LEDC_CH0_CONF1, DUTY_START, 0);
++                s->regs[A_C6LEDC_INT_RAW / 4] |=
++                    1u << (ESP32C6_LEDC_INT_DUTY_CHNG_END_SHIFT + ch);
++                esp32c6_ledc_update_irq(s);
++            }
++            s->regs[addr / 4] = v;
++            break;
++        case A_C6LEDC_CH0_DUTY_R:
++            return;     /* read-only */
++        default:
++            s->regs[addr / 4] = v;
++            break;
++        }
++        esp32c6_ledc_refresh(s);
++        return;
++    }
++
++    switch (addr) {
++    case A_C6LEDC_TIMER0_CONF:
++    case A_C6LEDC_TIMER0_CONF + 8:
++    case A_C6LEDC_TIMER0_CONF + 16:
++    case A_C6LEDC_TIMER0_CONF + 24: {
++        int t = (addr - A_C6LEDC_TIMER0_CONF) / 8;
++        s->regs[addr / 4] = FIELD_DP32(v, C6LEDC_TIMER0_CONF, PARA_UP, 0);
++        esp32c6_ledc_update_timer(s, t);
++        esp32c6_ledc_refresh(s);
++        break;
++    }
++    case A_C6LEDC_TIMER0_VALUE:
++    case A_C6LEDC_TIMER0_VALUE + 8:
++    case A_C6LEDC_TIMER0_VALUE + 16:
++    case A_C6LEDC_TIMER3_VALUE:
++    case A_C6LEDC_INT_ST:
++        break;  /* read-only */
++    case A_C6LEDC_INT_ENA:
++        s->regs[addr / 4] = v & ESP32C6_LEDC_INT_MASK;
++        esp32c6_ledc_update_irq(s);
++        break;
++    case A_C6LEDC_INT_CLR:
++        s->regs[A_C6LEDC_INT_RAW / 4] &= ~v;
++        esp32c6_ledc_update_irq(s);
++        break;
++    case A_C6LEDC_INT_RAW:
++        /* R/WTC/SS: writing 1 clears, as INT_CLR does */
++        s->regs[addr / 4] &= ~v;
++        esp32c6_ledc_update_irq(s);
++        break;
++    case A_C6LEDC_CH0_GAMMA_WR_ADDR:
++    case A_C6LEDC_CH0_GAMMA_WR_ADDR + 0x10:
++    case A_C6LEDC_CH0_GAMMA_WR_ADDR + 0x20:
++    case A_C6LEDC_CH0_GAMMA_WR_ADDR + 0x30:
++    case A_C6LEDC_CH0_GAMMA_WR_ADDR + 0x40:
++    case A_C6LEDC_CH0_GAMMA_WR_ADDR + 0x50: {
++        /* Writing the address stores GAMMA_WR into that range of the RAM */
++        int ch = (addr - A_C6LEDC_CH0_GAMMA_WR_ADDR) / 0x10;
++        s->regs[addr / 4] = v;
++        s->gamma_ram[ch][v % ESP32C6_LEDC_GAMMA_RANGES] =
++            ledc_reg(s, A_C6LEDC_CH0_GAMMA_WR + 0x10 * ch);
++        break;
++    }
++    case A_C6LEDC_CONF:
++        s->regs[addr / 4] = v;
++        break;
++    default:
++        s->regs[addr / 4] = v;
++        break;
++    }
++}
++
++static uint64_t esp32c6_ledc_sclk_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    Esp32C6LEDCState *s = ESP32C6_LEDC(opaque);
++    return addr == 0 ? s->sclk_conf : 0;
++}
++
++static void esp32c6_ledc_sclk_write(void *opaque, hwaddr addr,
++                                    uint64_t value, unsigned int size)
++{
++    Esp32C6LEDCState *s = ESP32C6_LEDC(opaque);
++    if (addr != 0) {
++        return;
++    }
++    s->sclk_conf = value;
++    for (int t = 0; t < ESP32C6_LEDC_TIMER_CNT; t++) {
++        esp32c6_ledc_update_timer(s, t);
++    }
++    esp32c6_ledc_refresh(s);
++}
++
++static const MemoryRegionOps esp32c6_ledc_ops = {
++    .read = esp32c6_ledc_read,
++    .write = esp32c6_ledc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++};
++
++static const MemoryRegionOps esp32c6_ledc_sclk_ops = {
++    .read = esp32c6_ledc_sclk_read,
++    .write = esp32c6_ledc_sclk_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++};
++
++static void esp32c6_ledc_reset_hold(Object *obj, ResetType type)
++{
++    Esp32C6LEDCState *s = ESP32C6_LEDC(obj);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->gamma_ram, 0, sizeof(s->gamma_ram));
++    memset(s->channel_conf0_reg, 0, sizeof(s->channel_conf0_reg));
++    memset(s->freq, 0, sizeof(s->freq));
++    memset(s->duty, 0, sizeof(s->duty));
++    s->regs[A_C6LEDC_DATE / 4] = ESP32C6_LEDC_DATE_DEFAULT;
++    s->sclk_conf = ESP32C6_PCR_LEDC_SCLK_RESET;
++    qemu_irq_lower(s->irq);
++}
++
++static void esp32c6_ledc_init(Object *obj)
++{
++    Esp32C6LEDCState *s = ESP32C6_LEDC(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp32c6_ledc_ops, s,
++                          TYPE_ESP32C6_LEDC, ESP32C6_LEDC_IO_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    memory_region_init_io(&s->sclk_iomem, obj, &esp32c6_ledc_sclk_ops, s,
++                          TYPE_ESP32C6_LEDC ".pcr_sclk", 4);
++    sysbus_init_mmio(sbd, &s->sclk_iomem);
++    sysbus_init_irq(sbd, &s->irq);
++    qdev_init_gpio_out_named(DEVICE(s), s->ledc_sync, ESP32C6_LEDC_SYNC, 1);
++
++    s->regs[A_C6LEDC_DATE / 4] = ESP32C6_LEDC_DATE_DEFAULT;
++    s->sclk_conf = ESP32C6_PCR_LEDC_SCLK_RESET;
++}
++
++static void esp32c6_ledc_class_init(ObjectClass *klass, void *data)
++{
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++    rc->phases.hold = esp32c6_ledc_reset_hold;
++}
++
++static const TypeInfo esp32c6_ledc_info = {
++    .name = TYPE_ESP32C6_LEDC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Esp32C6LEDCState),
++    .instance_init = esp32c6_ledc_init,
++    .class_init = esp32c6_ledc_class_init,
++};
++
++static void esp32c6_ledc_register_types(void)
++{
++    type_register_static(&esp32c6_ledc_info);
++}
++
++type_init(esp32c6_ledc_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index c773ee0..1526c70 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -194,6 +194,7 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
+   'esp_sha.c',
+   'esp32c3_sha.c',
+   'esp32c6_sha.c',
++  'esp32c6_ledc.c',
+ ))
+ 
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 7c1d4fe..bc745ee 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -50,6 +50,7 @@
+ #include "hw/misc/esp32c6_modem.h"
+ #include "hw/misc/esp32c3_iomux.h"
+ #include "hw/misc/esp32c3_saradc.h"
++#include "hw/misc/esp32c6_ledc.h"
+ #include "hw/misc/unimp.h"
+ #include "hw/char/esp32c6_uart.h"
+ #include "hw/gpio/esp32c6_gpio.h"
+@@ -78,6 +79,8 @@
+ #define DR_REG_IO_MUX_BASE          0x60090000
+ #define DR_REG_APB_SARADC_BASE      0x6000E000
+ #define C6_ETS_APB_ADC_INTR_SOURCE  60
++#define DR_REG_LEDC_BASE            0x60007000
++#define C6_ETS_LEDC_INTR_SOURCE     45
+ #define ESP32C6_GPIO_COUNT          31
+ 
+ /* Capability marker for the host: this library has the esp32c6-picsimlab
+@@ -99,6 +102,7 @@ struct Esp32C6PicsimlabState {
+     ESP32C6GPIOState gpio;
+     Esp32C3IomuxState iomux;
+     Esp32c3SarAdcState saradc;
++    Esp32C6LEDCState ledc;
+     ESP32C6CacheState cache;
+     ESP32C6EfuseState efuse;
+     ESP32C6ClockState clock;
+@@ -155,9 +159,6 @@ static qemu_irq c6_pin_irq[ESP32C6_GPIO_COUNT + 1];
+ #define QEMU_INTERNAL_UART0_BAUD 7
+ #define QEMU_INTERNAL_UART1_BAUD 8
+ 
+-/* No LEDC model on the C6 yet: the host reads zeros (no channel configured) */
+-static uint32_t c6_no_ledc[64];
+-
+ static uint32_t *c6_get_internals(int cfg)
+ {
+     switch (cfg) {
+@@ -170,9 +171,12 @@ static uint32_t *c6_get_internals(int cfg)
+     case QEMU_INTERNAL_IOMUX_GPIOS:
+         return c6_s->iomux.parent.muxgpios;
+     case QEMU_INTERNAL_LEDC_CHANNEL_CONF:
++        return c6_s->ledc.channel_conf0_reg;
+     case QEMU_INTERNAL_LEDC_TIMER_FREQ:
++        return c6_s->ledc.freq;
+     case QEMU_INTERNAL_LEDC_CHANNEL_DUTY:
+-        return c6_no_ledc;
++        /* float[16], channels 0-5 used (the host reads 16) */
++        return (uint32_t *) c6_s->ledc.duty;
+     case QEMU_INTERNAL_UART0_BAUD:
+         return &c6_s->uart[0].parent.parent.baud_rate;
+     case QEMU_INTERNAL_UART1_BAUD:
+@@ -464,6 +468,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+     object_initialize_child(OBJECT(machine), "gpio", &ms->gpio, TYPE_ESP32C6_GPIO);
+     object_initialize_child(OBJECT(machine), "iomux", &ms->iomux, TYPE_ESP32C3_IOMUX);
+     object_initialize_child(OBJECT(machine), "saradc", &ms->saradc, TYPE_ESP32C3_SARADC);
++    object_initialize_child(OBJECT(machine), "ledc", &ms->ledc, TYPE_ESP32C6_LEDC);
+     object_initialize_child(OBJECT(machine), "extmem", &ms->cache, TYPE_ESP32C6_CACHE);
+     object_initialize_child(OBJECT(machine), "efuse", &ms->efuse, TYPE_ESP32C6_EFUSE);
+     object_initialize_child(OBJECT(machine), "clock", &ms->clock, TYPE_ESP32C6_CLOCK);
+@@ -568,6 +573,22 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+                            qdev_get_gpio_in(intmatrix_dev, C6_ETS_APB_ADC_INTR_SOURCE));
+     }
+ 
++    /* LEDC (low-speed PWM, 6 channels): the effective duty goes to the host
++     * as on the C3 (0x5000 | ch << 8 | percent on the sync line, the exact
++     * value in get_internals(6)). It also owns PCR_LEDC_SCLK_CONF, mapped
++     * over the PCR, which drops writes. */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->ledc), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->ledc), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_LEDC_BASE, mr, 0);
++        mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->ledc), 1);
++        memory_region_add_subregion_overlap(sys_mem,
++                                            DR_REG_SYSCON_BASE + ESP32C6_PCR_LEDC_SCLK_CONF_OFFSET,
++                                            mr, 1);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->ledc), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_LEDC_INTR_SOURCE));
++    }
++
+     /* Cache (EXTMEM) */
+     {
+         if (blk) {
+@@ -750,6 +771,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+     qemu_irq *psync_irq = qemu_allocate_irqs(c6_psync_irq_handler, NULL, 1);
+     qdev_connect_gpio_out_named(DEVICE(&ms->gpio), ESP32_GPIOS_SYNC, 0, psync_irq[0]);
+     qdev_connect_gpio_out_named(DEVICE(&ms->iomux), ESP32_IOMUX_SYNC, 0, psync_irq[0]);
++    qdev_connect_gpio_out_named(DEVICE(&ms->ledc), ESP32C6_LEDC_SYNC, 0, psync_irq[0]);
+ 
+     const short int *pinmap = esp_picsimlab_pinmap();
+     if (pinmap) {
+diff --git a/include/hw/misc/esp32c6_ledc.h b/include/hw/misc/esp32c6_ledc.h
+new file mode 100644
+index 0000000..9e99303
+--- /dev/null
++++ b/include/hw/misc/esp32c6_ledc.h
+@@ -0,0 +1,98 @@
++/*
++ * ESP32-C6 LED PWM controller (LEDC), low-speed channels only
++ *
++ * Copyright (c) 2026 Velxio local patch
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++#include "hw/registerfields.h"
++
++#define TYPE_ESP32C6_LEDC "misc.esp32c6.ledc"
++#define ESP32C6_LEDC(obj) OBJECT_CHECK(Esp32C6LEDCState, (obj), TYPE_ESP32C6_LEDC)
++
++#define ESP32C6_LEDC_TIMER_CNT      4
++#define ESP32C6_LEDC_CHANNEL_CNT    6
++/* The host reads the duty table as float[16] (the classic ESP32's 16
++ * channels); the C6 fills the first 6. */
++#define ESP32C6_LEDC_DUTY_SLOTS     16
++/* SOC_LEDC_GAMMA_CURVE_FADE_RANGE_MAX */
++#define ESP32C6_LEDC_GAMMA_RANGES   16
++#define ESP32C6_LEDC_REGS_SIZE      0x200
++#define ESP32C6_LEDC_IO_SIZE        0x1000
++
++/* Same host line as the C3 model: 0x5000 | ch << 8 | percent */
++#define ESP32C6_LEDC_SYNC "esp32c6_ledc_sync"
++
++/* PCR_LEDC_SCLK_CONF_REG (PCR + 0x38): the LEDC function clock select. The
++ * PCR model ignores writes, so the LEDC owns this one register (mapped over
++ * the PCR at a higher priority by the machine). */
++#define ESP32C6_PCR_LEDC_SCLK_CONF_OFFSET 0x38
++
++typedef struct Esp32C6LEDCState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    MemoryRegion sclk_iomem;
++    qemu_irq irq;
++    qemu_irq ledc_sync[1];
++
++    uint32_t regs[ESP32C6_LEDC_REGS_SIZE / 4];
++    uint32_t gamma_ram[ESP32C6_LEDC_CHANNEL_CNT][ESP32C6_LEDC_GAMMA_RANGES];
++    uint32_t sclk_conf;
++
++    /* Host view (qemu_picsimlab_get_internals 4, 5, 6) */
++    uint32_t channel_conf0_reg[ESP32C6_LEDC_CHANNEL_CNT];
++    uint32_t freq[ESP32C6_LEDC_TIMER_CNT];
++    float duty[ESP32C6_LEDC_DUTY_SLOTS];
++} Esp32C6LEDCState;
++
++/* Channel n: CONF0 0x00, HPOINT 0x04, DUTY 0x08, CONF1 0x0C, DUTY_R 0x10 */
++#define ESP32C6_LEDC_CH_STRIDE      0x14
++REG32(C6LEDC_CH0_CONF0, 0x00)
++    FIELD(C6LEDC_CH0_CONF0, TIMER_SEL, 0, 2)
++    FIELD(C6LEDC_CH0_CONF0, SIG_OUT_EN, 2, 1)
++    FIELD(C6LEDC_CH0_CONF0, IDLE_LV, 3, 1)
++    FIELD(C6LEDC_CH0_CONF0, PARA_UP, 4, 1)
++REG32(C6LEDC_CH0_HPOINT, 0x04)
++REG32(C6LEDC_CH0_DUTY, 0x08)
++    FIELD(C6LEDC_CH0_DUTY, DUTY, 0, 25)
++REG32(C6LEDC_CH0_CONF1, 0x0C)
++    FIELD(C6LEDC_CH0_CONF1, DUTY_START, 31, 1)
++REG32(C6LEDC_CH0_DUTY_R, 0x10)
++REG32(C6LEDC_CH5_DUTY_R, 0x74)
++
++/* Timer n: CONF 0xA0 + 8n, VALUE 0xA4 + 8n */
++REG32(C6LEDC_TIMER0_CONF, 0xA0)
++    FIELD(C6LEDC_TIMER0_CONF, DUTY_RES, 0, 5)
++    FIELD(C6LEDC_TIMER0_CONF, CLK_DIV, 5, 18)
++    FIELD(C6LEDC_TIMER0_CONF, PAUSE, 23, 1)
++    FIELD(C6LEDC_TIMER0_CONF, RST, 24, 1)
++    FIELD(C6LEDC_TIMER0_CONF, TICK_SEL, 25, 1)
++    FIELD(C6LEDC_TIMER0_CONF, PARA_UP, 26, 1)
++REG32(C6LEDC_TIMER0_VALUE, 0xA4)
++REG32(C6LEDC_TIMER3_VALUE, 0xBC)
++
++REG32(C6LEDC_INT_RAW, 0xC0)
++REG32(C6LEDC_INT_ST, 0xC4)
++REG32(C6LEDC_INT_ENA, 0xC8)
++REG32(C6LEDC_INT_CLR, 0xCC)
++#define ESP32C6_LEDC_INT_DUTY_CHNG_END_SHIFT 4
++#define ESP32C6_LEDC_INT_MASK 0x3FFFF
++
++/* Gamma RAM access, channel n at 0x100 + 0x10n */
++REG32(C6LEDC_CH0_GAMMA_WR, 0x100)
++REG32(C6LEDC_CH0_GAMMA_WR_ADDR, 0x104)
++REG32(C6LEDC_CH0_GAMMA_RD_ADDR, 0x108)
++REG32(C6LEDC_CH0_GAMMA_RD_DATA, 0x10C)
++REG32(C6LEDC_CH5_GAMMA_RD_DATA, 0x15C)
++
++REG32(C6LEDC_CONF, 0x1F0)
++REG32(C6LEDC_DATE, 0x1FC)
++
++REG32(C6PCR_LEDC_SCLK_CONF, 0x00)
++    FIELD(C6PCR_LEDC_SCLK_CONF, SCLK_SEL, 20, 2)
++    FIELD(C6PCR_LEDC_SCLK_CONF, SCLK_EN, 22, 1)
+-- 
+2.34.1
+

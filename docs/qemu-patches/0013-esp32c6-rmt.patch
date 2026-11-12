@@ -1,0 +1,772 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
+from 83a944ce + docs/qemu-patches (0001-0013, in order).
+Origin: Velxio
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From b893785d41e16d164a5ebe17742616afb18fb54a Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Thu, 12 Nov 2026 18:07:06 +0000
+Subject: [PATCH] hw/misc/esp32c6_rmt: RMT transmit channels for
+ esp32c6-picsimlab
+
+The ESP32-C6 RMT at 0x60006000 on interrupt source 49, a new model of the
+C6/C3 register layout (ESP-IDF v5.5 soc/esp32c6 rmt_reg.h), not the classic
+ESP32 one: 4 channels (0-1 TX, 2-3 RX), 48 words of RMT RAM each at RMTMEM
+(+0x400), one CONF0 per TX channel at 0x10 + 4n (TX_START, MEM_RD_RST,
+APB_MEM_RST, TX_CONTI_MODE, MEM_TX_WRAP_EN, TX_STOP, DIV_CNT 15:8,
+MEM_SIZE 18:16, CONF_UPDATE), TX_LIM and the loop counter at 0x58 + 4n,
+INT_RAW/ST/ENA/CLR at 0x38 (TX_END n, ERR 4+n, TX_THR 8+n, TX_LOOP 12+n),
+CHnSTATUS read pointers, the APB FIFO ports, reset values from the header.
+The receive channels keep their registers only; carrier and TX_SIM are not
+modelled.
+
+A TX channel is paced on the virtual clock in chunks of TX_LIM words. At a
+chunk's start its words go to the host as picsimlab_rmt_event(channel,
+CONF0, word), the classic ESP32's shape; at its end (the real duration of
+its symbols, from DIV_CNT and the PCR_RMT_SCLK_CONF clock, a register this
+device owns over the PCR, which drops writes) TX_THR is raised, or TX_END
+after the word with a zero duration that ends the data. That word reaches
+the host too, followed by an all-zero word when it is not one, which is
+what Velxio's WS2812 decoder ends a frame on (the distributed Xtensa
+library hands the host the classic ESP32's zero end word the same way).
+MEM_TX_WRAP_EN wraps the read pointer in the channel's MEM_SIZE blocks,
+without it the end of the block raises ERR.
+
+IDF refills the half of the RAM a chunk was read from in its TX_THR
+interrupt, after clearing the bit, so the next chunk is not read before the
+previous TX_THR is cleared and a chunk's time (at least 20 us) has passed
+since: a slow emulated ISR does not make the channel send stale words. A
+driver that does not take the interrupt (polling INT_RAW, or not refilling)
+gets a bounded wait of 4 chunk times, at least 200 us. In loop mode the
+first pass goes to the host and the later ones are silent; the loop
+counter raises TX_LOOP and LOOP_STOP_EN stops the channel.
+
+Arduino-ESP32 3.x on the XIAO C6: Adafruit_NeoPixel (3 and 60 pixels, 72 and
+1440 symbols through the 48-word ping-pong buffer, every frame exact),
+rgbLedWrite on a second pin (TX channel 1) and FastLED 3.10's RMT driver all
+reach the host as ws2812_update frames on the right pins.
+
+velxio_cap_c6 goes to revision 2: the machine has LEDC, I2C_EXT0, GPSPI2
+and the RMT transmit channels (0010-0013), which the host can check for.
+---
+ hw/misc/esp32c6_rmt.c         | 505 ++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build           |   1 +
+ hw/riscv/esp32c6_picsimlab.c  |  26 +-
+ include/hw/misc/esp32c6_rmt.h | 107 +++++++
+ 4 files changed, 637 insertions(+), 2 deletions(-)
+ create mode 100644 hw/misc/esp32c6_rmt.c
+ create mode 100644 include/hw/misc/esp32c6_rmt.h
+
+diff --git a/hw/misc/esp32c6_rmt.c b/hw/misc/esp32c6_rmt.c
+new file mode 100644
+index 0000000..b270367
+--- /dev/null
++++ b/hw/misc/esp32c6_rmt.c
+@@ -0,0 +1,505 @@
++/*
++ * ESP32-C6 Remote Control peripheral (RMT), transmit channels
++ *
++ * The C6 RMT (ESP-IDF v5.5 soc/esp32c6/register/soc/rmt_reg.h, the C3
++ * layout, not the classic ESP32's): 4 channels, 0-1 transmit and 2-3
++ * receive, 48 words of RMT RAM each at RMTMEM (base + 0x400). A TX channel
++ * has one CONF0 (TX_START 0, MEM_RD_RST 1, APB_MEM_RST 2, TX_CONTI_MODE 3,
++ * MEM_TX_WRAP_EN 4, TX_STOP 7, DIV_CNT 15:8, MEM_SIZE 18:16, CONF_UPDATE 24)
++ * at 0x10 + 4n and a TX_LIM (TX_LIM 8:0, loop count fields) at 0x58 + 4n;
++ * INT_RAW/ST/ENA/CLR at 0x38-0x44 with TX_END bit n, ERR 4+n, TX_THR 8+n,
++ * TX_LOOP 12+n. Receive channels keep their registers only.
++ *
++ * Transmission is paced on the virtual clock in chunks of TX_LIM words: at
++ * the start of a chunk its words go to the host, one
++ * picsimlab_rmt_event(channel, CONF0, word) each (the classic ESP32's
++ * shape); at its end, which comes after the real duration of its symbols
++ * (the DIV_CNT ticks of the clock in PCR_RMT_SCLK_CONF, which this device
++ * owns over the PCR), TX_THR is raised, or TX_END after the word with a zero
++ * duration that ends the data. That word is sent to the host as well, and an
++ * all-zero word follows when it is not one, so the host always sees the
++ * end. With MEM_TX_WRAP_EN the read pointer wraps in the channel's
++ * MEM_SIZE blocks; without it, running off the end raises ERR.
++ *
++ * The guest refills the half of the RAM a chunk came from in its TX_THR
++ * interrupt (IDF's ping-pong mode), after clearing the bit. A chunk is not
++ * read before the previous TX_THR is cleared and a chunk's time has passed
++ * since, so a slow emulated ISR never makes the channel send stale words.
++ * Without the interrupt enabled (a driver polling INT_RAW, or one that does
++ * not refill) that wait is bounded: 4 chunk times, at least 200 us.
++ * In loop mode (TX_CONTI_MODE) the first pass goes to the host and later
++ * passes are silent; with the loop counter on, TX_LOOP is raised after
++ * TX_LOOP_NUM passes and LOOP_STOP_EN stops the channel there. Carrier
++ * modulation, TX_SIM and the receive side are not modelled.
++ *
++ * Copyright (c) 2026 Velxio local patch
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/sysbus.h"
++#include "hw/irq.h"
++#include "hw/misc/esp32c6_rmt.h"
++#include "hw/riscv/esp_picsimlab.h"
++
++#define C6RMT_TX_CONF0_RESET    0x00710200  /* DIV_CNT 2, MEM_SIZE 1, carrier */
++#define C6RMT_RX_CONF0_RESET    0x30FFFF02
++#define C6RMT_RX_CONF1_RESET    0x000001E8
++#define C6RMT_CARRIER_RESET     0x00400040
++#define C6RMT_LIM_RESET         128
++#define C6RMT_SYS_CONF_RESET    0x05000010
++#define C6RMT_DATE_RESET        34636307
++#define C6PCR_RMT_SCLK_RESET    0x00501000  /* DIV_NUM 1, SEL 1 (PLL_F80M), EN */
++#define C6RMT_WT_BITS           (R_C6RMT_CH0CONF0_TX_START_MASK | R_C6RMT_CH0CONF0_MEM_RD_RST_MASK | \
++                                 R_C6RMT_CH0CONF0_APB_MEM_RST_MASK | R_C6RMT_CH0CONF0_TX_STOP_MASK | \
++                                 R_C6RMT_CH0CONF0_AFIFO_RST_MASK | R_C6RMT_CH0CONF0_CONF_UPDATE_MASK)
++#define C6RMT_MIN_CHUNK_NS      1000
++#define C6RMT_MIN_REFILL_NS     20000
++#define C6RMT_POLL_WAIT_NS      200000
++
++static inline uint32_t rmt_reg(Esp32C6RmtState *s, hwaddr addr)
++{
++    return s->regs[addr / 4];
++}
++
++static inline uint32_t rmt_conf0(Esp32C6RmtState *s, int ch)
++{
++    return rmt_reg(s, A_C6RMT_CH0CONF0 + 4 * ch);
++}
++
++static void esp32c6_rmt_update_irq(Esp32C6RmtState *s)
++{
++    qemu_set_irq(s->irq, (rmt_reg(s, A_C6RMT_INT_RAW) & rmt_reg(s, A_C6RMT_INT_ENA)) != 0);
++}
++
++static void esp32c6_rmt_raise(Esp32C6RmtState *s, uint32_t bits)
++{
++    s->regs[A_C6RMT_INT_RAW / 4] |= bits;
++    esp32c6_rmt_update_irq(s);
++}
++
++/* Duration of one clock tick of TX channel ch, in ns */
++static double esp32c6_rmt_tick_ns(Esp32C6RmtState *s, int ch)
++{
++    double hz;
++    switch (FIELD_EX32(s->sclk_conf, C6PCR_RMT_SCLK_CONF, SEL)) {
++    case 2:
++        hz = 17500000.0;    /* RC_FAST */
++        break;
++    case 3:
++        hz = 40000000.0;    /* XTAL */
++        break;
++    default:
++        hz = 80000000.0;    /* PLL_F80M */
++        break;
++    }
++    double div = FIELD_EX32(s->sclk_conf, C6PCR_RMT_SCLK_CONF, DIV_NUM) + 1;
++    uint32_t b = FIELD_EX32(s->sclk_conf, C6PCR_RMT_SCLK_CONF, DIV_B);
++    if (b) {
++        div += (double) FIELD_EX32(s->sclk_conf, C6PCR_RMT_SCLK_CONF, DIV_A) / b;
++    }
++    uint32_t chdiv = FIELD_EX32(rmt_conf0(s, ch), C6RMT_CH0CONF0, DIV_CNT);
++    return 1e9 * div * (chdiv ? chdiv : 256) / hz;
++}
++
++static uint32_t esp32c6_rmt_block_words(Esp32C6RmtState *s, int ch)
++{
++    uint32_t blocks = FIELD_EX32(rmt_conf0(s, ch), C6RMT_CH0CONF0, MEM_SIZE);
++    blocks = MAX(1, MIN(blocks, ESP32C6_RMT_CHANNELS - ch));
++    return blocks * ESP32C6_RMT_WORDS_PER_CH;
++}
++
++static inline uint32_t esp32c6_rmt_word(Esp32C6RmtState *s, int ch, uint32_t off)
++{
++    return s->ram[(ch * ESP32C6_RMT_WORDS_PER_CH + off) % ESP32C6_RMT_RAM_WORDS];
++}
++
++/* Send one chunk to the host and time its end */
++static void esp32c6_rmt_send_chunk(Esp32C6RmtState *s, int ch)
++{
++    Esp32C6RmtTxChannel *c = &s->tx[ch];
++    uint32_t conf0 = rmt_conf0(s, ch);
++    uint32_t block = esp32c6_rmt_block_words(s, ch);
++    uint32_t lim = FIELD_EX32(rmt_reg(s, A_C6RMT_CH0_TX_LIM + 4 * ch), C6RMT_CH0_TX_LIM, TX_LIM);
++    bool wrap = FIELD_EX32(conf0, C6RMT_CH0CONF0, MEM_TX_WRAP_EN);
++    uint64_t ticks = 0;
++
++    if (lim == 0 || lim > block) {
++        lim = block;
++    }
++    c->chunk_ended = false;
++    c->chunk_error = false;
++    for (uint32_t n = 0; n < lim; n++) {
++        if (c->rd >= block) {
++            if (!wrap) {
++                c->chunk_error = true;
++                break;
++            }
++            c->rd = 0;
++        }
++        uint32_t w = esp32c6_rmt_word(s, ch, c->rd++);
++        uint32_t d0 = w & 0x7FFF, d1 = (w >> 16) & 0x7FFF;
++        if (c->emit) {
++            picsimlab_rmt_event(ch, conf0, w);
++        }
++        ticks += d0 + d1;
++        if (d0 == 0 || d1 == 0) {
++            /* The end marker. The host's decoder ends a frame on a word whose
++             * two durations are zero: send one if this word is not that. */
++            if (c->emit && (d0 | d1) != 0) {
++                picsimlab_rmt_event(ch, conf0, 0);
++            }
++            c->chunk_ended = true;
++            break;
++        }
++    }
++    c->chunk_ns = MAX((int64_t) (ticks * esp32c6_rmt_tick_ns(s, ch)), C6RMT_MIN_CHUNK_NS);
++    timer_mod_ns(&c->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + c->chunk_ns);
++}
++
++static void esp32c6_rmt_stop(Esp32C6RmtState *s, int ch)
++{
++    Esp32C6RmtTxChannel *c = &s->tx[ch];
++    timer_del(&c->timer);
++    c->running = false;
++    c->waiting = false;
++    c->rd = 0;
++}
++
++static void esp32c6_rmt_start(Esp32C6RmtState *s, int ch)
++{
++    Esp32C6RmtTxChannel *c = &s->tx[ch];
++    if (c->running) {
++        return;
++    }
++    c->running = true;
++    c->emit = true;
++    c->waiting = false;
++    c->loops = 0;
++    c->last_thr_clear_ns = INT64_MIN / 2;
++    esp32c6_rmt_send_chunk(s, ch);
++}
++
++/* The data ended (end marker): stop, or start the next loop pass */
++static void esp32c6_rmt_end(Esp32C6RmtState *s, int ch)
++{
++    Esp32C6RmtTxChannel *c = &s->tx[ch];
++    uint32_t conf0 = rmt_conf0(s, ch);
++    uint32_t lim = rmt_reg(s, A_C6RMT_CH0_TX_LIM + 4 * ch);
++
++    c->rd = 0;
++    if (!FIELD_EX32(conf0, C6RMT_CH0CONF0, TX_CONTI_MODE)) {
++        c->running = false;
++        esp32c6_rmt_raise(s, C6RMT_INT_TX_END(ch));
++        return;
++    }
++    c->emit = false;
++    if (!FIELD_EX32(lim, C6RMT_CH0_TX_LIM, TX_LOOP_CNT_EN)) {
++        /* Endless loop: the host has seen the pattern once; the channel stays
++         * busy, silently, until TX_STOP */
++        return;
++    }
++    c->loops++;
++    if (c->loops >= FIELD_EX32(lim, C6RMT_CH0_TX_LIM, TX_LOOP_NUM)) {
++        c->loops = 0;
++        esp32c6_rmt_raise(s, C6RMT_INT_TX_LOOP(ch));
++        if (FIELD_EX32(lim, C6RMT_CH0_TX_LIM, LOOP_STOP_EN)) {
++            c->running = false;
++            esp32c6_rmt_raise(s, C6RMT_INT_TX_END(ch));
++            return;
++        }
++    }
++    esp32c6_rmt_send_chunk(s, ch);
++}
++
++/* A chunk's time has passed */
++static void esp32c6_rmt_chunk_done(Esp32C6RmtState *s, int ch)
++{
++    Esp32C6RmtTxChannel *c = &s->tx[ch];
++
++    if (!c->running) {
++        return;
++    }
++    if (c->chunk_error) {
++        c->running = false;
++        c->rd = 0;
++        esp32c6_rmt_raise(s, C6RMT_INT_TX_ERR(ch));
++        return;
++    }
++    if (c->chunk_ended) {
++        esp32c6_rmt_end(s, ch);
++        return;
++    }
++
++    /* TX_LIM words sent. The next chunk is read from RAM the guest refills
++     * when it takes TX_THR (clears it): wait until it has taken the previous
++     * one, then give it a chunk's time. With the interrupt enabled (IDF)
++     * the wait is open-ended; a driver that polls INT_RAW instead (esp-hal)
++     * or does not refill at all gets a bounded wait. */
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    if (rmt_reg(s, A_C6RMT_INT_RAW) & C6RMT_INT_TX_THR(ch)) {
++        bool irq = rmt_reg(s, A_C6RMT_INT_ENA) & C6RMT_INT_TX_THR(ch);
++        if (!c->waiting) {
++            c->waiting = true;
++            c->wait_deadline_ns = irq ? INT64_MAX :
++                now + MAX(4 * c->chunk_ns, C6RMT_POLL_WAIT_NS);
++        }
++        if (now < c->wait_deadline_ns) {
++            if (!irq) {
++                timer_mod_ns(&c->timer, c->wait_deadline_ns);
++            }
++            return;     /* or resumed by the INT_CLR write */
++        }
++    } else {
++        int64_t ready = c->last_thr_clear_ns + MAX(c->chunk_ns, C6RMT_MIN_REFILL_NS);
++        if (now < ready) {
++            timer_mod_ns(&c->timer, ready);
++            return;
++        }
++    }
++    c->waiting = false;
++    esp32c6_rmt_raise(s, C6RMT_INT_TX_THR(ch));
++    esp32c6_rmt_send_chunk(s, ch);
++}
++
++static void esp32c6_rmt_timer0(void *opaque)
++{
++    esp32c6_rmt_chunk_done(opaque, 0);
++}
++
++static void esp32c6_rmt_timer1(void *opaque)
++{
++    esp32c6_rmt_chunk_done(opaque, 1);
++}
++
++static void esp32c6_rmt_int_cleared(Esp32C6RmtState *s, uint32_t bits)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    for (int ch = 0; ch < ESP32C6_RMT_TX_CHANNELS; ch++) {
++        Esp32C6RmtTxChannel *c = &s->tx[ch];
++        if (!(bits & C6RMT_INT_TX_THR(ch))) {
++            continue;
++        }
++        c->last_thr_clear_ns = now;
++        if (c->waiting && c->running) {
++            /* Give the guest a chunk's time to refill before reading on */
++            c->waiting = false;
++            timer_mod_ns(&c->timer, now + MAX(c->chunk_ns, C6RMT_MIN_REFILL_NS));
++        }
++    }
++}
++
++static uint64_t esp32c6_rmt_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    Esp32C6RmtState *s = ESP32C6_RMT(opaque);
++
++    if (addr >= ESP32C6_RMT_RAM_OFFSET &&
++        addr < ESP32C6_RMT_RAM_OFFSET + ESP32C6_RMT_RAM_WORDS * 4) {
++        return s->ram[(addr - ESP32C6_RMT_RAM_OFFSET) / 4];
++    }
++    if (addr >= ESP32C6_RMT_REGS_SIZE) {
++        return 0;
++    }
++    switch (addr) {
++    case A_C6RMT_CH0DATA ... A_C6RMT_CH0DATA + 0xC:
++        return 0;
++    case A_C6RMT_CH0STATUS ... A_C6RMT_CH3STATUS: {
++        int ch = (addr - A_C6RMT_CH0STATUS) / 4;
++        if (ch < ESP32C6_RMT_TX_CHANNELS) {
++            Esp32C6RmtTxChannel *c = &s->tx[ch];
++            uint32_t base = ch * ESP32C6_RMT_WORDS_PER_CH;
++            /* MEM_RADDR_EX [8:0], STATE [11:9] (0 idle, 2 sending),
++             * APB_MEM_WADDR [20:12] */
++            return ((base + c->rd) & 0x1FF) | ((c->running ? 2 : 0) << 9) |
++                   (((base + c->apb_wr) & 0x1FF) << 12);
++        }
++        return 0;
++    }
++    case A_C6RMT_INT_ST:
++        return rmt_reg(s, A_C6RMT_INT_RAW) & rmt_reg(s, A_C6RMT_INT_ENA);
++    case A_C6RMT_INT_CLR:
++        return 0;
++    default:
++        return rmt_reg(s, addr);
++    }
++}
++
++static void esp32c6_rmt_write_tx_conf0(Esp32C6RmtState *s, int ch, uint32_t v)
++{
++    Esp32C6RmtTxChannel *c = &s->tx[ch];
++
++    s->regs[(A_C6RMT_CH0CONF0 + 4 * ch) / 4] = v & ~C6RMT_WT_BITS;
++    if (FIELD_EX32(v, C6RMT_CH0CONF0, MEM_RD_RST)) {
++        c->rd = 0;
++    }
++    if (FIELD_EX32(v, C6RMT_CH0CONF0, APB_MEM_RST)) {
++        c->apb_wr = 0;
++    }
++    if (FIELD_EX32(v, C6RMT_CH0CONF0, TX_STOP)) {
++        esp32c6_rmt_stop(s, ch);
++    } else if (FIELD_EX32(v, C6RMT_CH0CONF0, TX_START)) {
++        esp32c6_rmt_start(s, ch);
++    }
++}
++
++static void esp32c6_rmt_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    Esp32C6RmtState *s = ESP32C6_RMT(opaque);
++    uint32_t v = value;
++
++    if (addr >= ESP32C6_RMT_RAM_OFFSET &&
++        addr < ESP32C6_RMT_RAM_OFFSET + ESP32C6_RMT_RAM_WORDS * 4) {
++        s->ram[(addr - ESP32C6_RMT_RAM_OFFSET) / 4] = v;
++        return;
++    }
++    if (addr >= ESP32C6_RMT_REGS_SIZE) {
++        return;
++    }
++    switch (addr) {
++    case A_C6RMT_CH0DATA ... A_C6RMT_CH0DATA + 0xC: {
++        /* APB FIFO access (RMT_APB_FIFO_MASK = 0): append to the channel */
++        int ch = (addr - A_C6RMT_CH0DATA) / 4;
++        Esp32C6RmtTxChannel *c = ch < ESP32C6_RMT_TX_CHANNELS ? &s->tx[ch] : NULL;
++        if (c) {
++            uint32_t block = esp32c6_rmt_block_words(s, ch);
++            s->ram[(ch * ESP32C6_RMT_WORDS_PER_CH + c->apb_wr % block) % ESP32C6_RMT_RAM_WORDS] = v;
++            c->apb_wr = (c->apb_wr + 1) % block;
++        }
++        break;
++    }
++    case A_C6RMT_CH0CONF0:
++    case A_C6RMT_CH1CONF0:
++        esp32c6_rmt_write_tx_conf0(s, (addr - A_C6RMT_CH0CONF0) / 4, v);
++        break;
++    case A_C6RMT_CH0STATUS ... A_C6RMT_CH3STATUS:
++    case A_C6RMT_INT_ST:
++        break;  /* read-only */
++    case A_C6RMT_INT_ENA:
++        s->regs[addr / 4] = v & C6RMT_INT_MASK;
++        esp32c6_rmt_update_irq(s);
++        break;
++    case A_C6RMT_INT_CLR:
++    case A_C6RMT_INT_RAW:       /* R/WTC: writing 1 clears */
++        v &= C6RMT_INT_MASK;
++        s->regs[A_C6RMT_INT_RAW / 4] &= ~v;
++        esp32c6_rmt_update_irq(s);
++        esp32c6_rmt_int_cleared(s, v);
++        break;
++    case A_C6RMT_CH0_TX_LIM:
++    case A_C6RMT_CH1_TX_LIM: {
++        int ch = (addr - A_C6RMT_CH0_TX_LIM) / 4;
++        if (FIELD_EX32(v, C6RMT_CH0_TX_LIM, LOOP_COUNT_RESET)) {
++            s->tx[ch].loops = 0;
++        }
++        s->regs[addr / 4] = FIELD_DP32(v, C6RMT_CH0_TX_LIM, LOOP_COUNT_RESET, 0);
++        break;
++    }
++    case A_C6RMT_DATE:
++        break;
++    default:
++        s->regs[addr / 4] = v;
++        break;
++    }
++}
++
++static uint64_t esp32c6_rmt_sclk_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    Esp32C6RmtState *s = ESP32C6_RMT(opaque);
++    return addr == 0 ? s->sclk_conf : 0;
++}
++
++static void esp32c6_rmt_sclk_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    Esp32C6RmtState *s = ESP32C6_RMT(opaque);
++    if (addr == 0) {
++        s->sclk_conf = value;
++    }
++}
++
++static const MemoryRegionOps esp32c6_rmt_ops = {
++    .read = esp32c6_rmt_read,
++    .write = esp32c6_rmt_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++};
++
++static const MemoryRegionOps esp32c6_rmt_sclk_ops = {
++    .read = esp32c6_rmt_sclk_read,
++    .write = esp32c6_rmt_sclk_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++};
++
++static void esp32c6_rmt_reset_hold(Object *obj, ResetType type)
++{
++    Esp32C6RmtState *s = ESP32C6_RMT(obj);
++
++    for (int ch = 0; ch < ESP32C6_RMT_TX_CHANNELS; ch++) {
++        esp32c6_rmt_stop(s, ch);
++        s->tx[ch].apb_wr = 0;
++        s->tx[ch].loops = 0;
++        s->tx[ch].emit = true;
++    }
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->ram, 0, sizeof(s->ram));
++    s->regs[A_C6RMT_CH0CONF0 / 4] = C6RMT_TX_CONF0_RESET;
++    s->regs[A_C6RMT_CH1CONF0 / 4] = C6RMT_TX_CONF0_RESET;
++    s->regs[A_C6RMT_CH2CONF0 / 4] = C6RMT_RX_CONF0_RESET;
++    s->regs[A_C6RMT_CH3CONF0 / 4] = C6RMT_RX_CONF0_RESET;
++    s->regs[A_C6RMT_CH2CONF1 / 4] = C6RMT_RX_CONF1_RESET;
++    s->regs[A_C6RMT_CH3CONF1 / 4] = C6RMT_RX_CONF1_RESET;
++    s->regs[A_C6RMT_CH0CARRIER_DUTY / 4] = C6RMT_CARRIER_RESET;
++    s->regs[A_C6RMT_CH1CARRIER_DUTY / 4] = C6RMT_CARRIER_RESET;
++    for (int i = 0; i < 4; i++) {
++        s->regs[A_C6RMT_CH0_TX_LIM / 4 + i] = C6RMT_LIM_RESET;
++    }
++    s->regs[A_C6RMT_SYS_CONF / 4] = C6RMT_SYS_CONF_RESET;
++    s->regs[A_C6RMT_DATE / 4] = C6RMT_DATE_RESET;
++    s->sclk_conf = C6PCR_RMT_SCLK_RESET;
++    qemu_irq_lower(s->irq);
++}
++
++static void esp32c6_rmt_init(Object *obj)
++{
++    Esp32C6RmtState *s = ESP32C6_RMT(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp32c6_rmt_ops, s,
++                          TYPE_ESP32C6_RMT, ESP32C6_RMT_IO_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    memory_region_init_io(&s->sclk_iomem, obj, &esp32c6_rmt_sclk_ops, s,
++                          TYPE_ESP32C6_RMT ".pcr_sclk", 4);
++    sysbus_init_mmio(sbd, &s->sclk_iomem);
++    sysbus_init_irq(sbd, &s->irq);
++    timer_init_ns(&s->tx[0].timer, QEMU_CLOCK_VIRTUAL, esp32c6_rmt_timer0, s);
++    timer_init_ns(&s->tx[1].timer, QEMU_CLOCK_VIRTUAL, esp32c6_rmt_timer1, s);
++    esp32c6_rmt_reset_hold(obj, RESET_TYPE_COLD);
++}
++
++static void esp32c6_rmt_class_init(ObjectClass *klass, void *data)
++{
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++    rc->phases.hold = esp32c6_rmt_reset_hold;
++}
++
++static const TypeInfo esp32c6_rmt_info = {
++    .name = TYPE_ESP32C6_RMT,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Esp32C6RmtState),
++    .instance_init = esp32c6_rmt_init,
++    .class_init = esp32c6_rmt_class_init,
++};
++
++static void esp32c6_rmt_register_types(void)
++{
++    type_register_static(&esp32c6_rmt_info);
++}
++
++type_init(esp32c6_rmt_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 1526c70..675d7ee 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -195,6 +195,7 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
+   'esp32c3_sha.c',
+   'esp32c6_sha.c',
+   'esp32c6_ledc.c',
++  'esp32c6_rmt.c',
+ ))
+ 
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 12eb90d..c7abe47 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -51,6 +51,7 @@
+ #include "hw/misc/esp32c3_iomux.h"
+ #include "hw/misc/esp32c3_saradc.h"
+ #include "hw/misc/esp32c6_ledc.h"
++#include "hw/misc/esp32c6_rmt.h"
+ #include "hw/i2c/esp32_i2c.h"
+ #include "hw/ssi/esp32c6_gpspi.h"
+ #include "hw/misc/unimp.h"
+@@ -87,13 +88,16 @@
+ #define C6_ETS_I2C_EXT0_INTR_SOURCE 50
+ #define DR_REG_SPI2_BASE            0x60081000
+ #define C6_ETS_GSPI2_INTR_SOURCE    76
++#define DR_REG_RMT_BASE             0x60006000
++#define C6_ETS_RMT_INTR_SOURCE      49
+ #define ESP32C6_GPIO_COUNT          31
+ 
+ /* Capability marker for the host: this library has the esp32c6-picsimlab
+  * machine (GPIO with interrupts and pad pulls, INTR_STATUS, the USB-Serial-
+- * JTAG CDC port on uart id 0x10). The value is the marker's revision. */
++ * JTAG CDC port on uart id 0x10). The value is the marker's revision:
++ * 2 adds LEDC, I2C_EXT0, GPSPI2 and the RMT transmit channels. */
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_c6 = 1;
++const int velxio_cap_c6 = 2;
+ 
+ struct Esp32C6PicsimlabState {
+     MachineState parent;
+@@ -111,6 +115,7 @@ struct Esp32C6PicsimlabState {
+     Esp32C6LEDCState ledc;
+     Esp32I2CState i2c;
+     Esp32C6GpspiState spi2;
++    Esp32C6RmtState rmt;
+     ESP32C6CacheState cache;
+     ESP32C6EfuseState efuse;
+     ESP32C6ClockState clock;
+@@ -490,6 +495,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+     /* I2C_EXT0 has the C3 register map and command opcodes */
+     ms->i2c.model = I2C_MODEL_ESP32C3;
+     object_initialize_child(OBJECT(machine), "spi2", &ms->spi2, TYPE_ESP32C6_GPSPI);
++    object_initialize_child(OBJECT(machine), "rmt", &ms->rmt, TYPE_ESP32C6_RMT);
+     object_initialize_child(OBJECT(machine), "extmem", &ms->cache, TYPE_ESP32C6_CACHE);
+     object_initialize_child(OBJECT(machine), "efuse", &ms->efuse, TYPE_ESP32C6_EFUSE);
+     object_initialize_child(OBJECT(machine), "clock", &ms->clock, TYPE_ESP32C6_CLOCK);
+@@ -641,6 +647,22 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+         }
+     }
+ 
++    /* RMT (TX channels 0-1): every word a channel sends goes to the host as
++     * picsimlab_rmt_event(channel, CONF0, word), a frame ending with an
++     * all-zero word, as on the classic ESP32. It owns PCR_RMT_SCLK_CONF
++     * (PCR + 0x30) for the transmit pacing. */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->rmt), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rmt), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_RMT_BASE, mr, 0);
++        mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rmt), 1);
++        memory_region_add_subregion_overlap(sys_mem,
++                                            DR_REG_SYSCON_BASE + ESP32C6_PCR_RMT_SCLK_CONF_OFFSET,
++                                            mr, 1);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->rmt), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_RMT_INTR_SOURCE));
++    }
++
+     /* Cache (EXTMEM) */
+     {
+         if (blk) {
+diff --git a/include/hw/misc/esp32c6_rmt.h b/include/hw/misc/esp32c6_rmt.h
+new file mode 100644
+index 0000000..55b4961
+--- /dev/null
++++ b/include/hw/misc/esp32c6_rmt.h
+@@ -0,0 +1,107 @@
++/*
++ * ESP32-C6 Remote Control peripheral (RMT), transmit channels
++ *
++ * Copyright (c) 2026 Velxio local patch
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++#include "hw/registerfields.h"
++#include "qemu/timer.h"
++
++#define TYPE_ESP32C6_RMT "misc.esp32c6.rmt"
++#define ESP32C6_RMT(obj) OBJECT_CHECK(Esp32C6RmtState, (obj), TYPE_ESP32C6_RMT)
++
++#define ESP32C6_RMT_CHANNELS        4       /* 0-1 TX, 2-3 RX */
++#define ESP32C6_RMT_TX_CHANNELS     2
++#define ESP32C6_RMT_WORDS_PER_CH    48      /* SOC_RMT_MEM_WORDS_PER_CHANNEL */
++#define ESP32C6_RMT_RAM_WORDS       (ESP32C6_RMT_CHANNELS * ESP32C6_RMT_WORDS_PER_CH)
++#define ESP32C6_RMT_RAM_OFFSET      0x400   /* RMTMEM = 0x60006400 */
++#define ESP32C6_RMT_REGS_SIZE       0x100
++#define ESP32C6_RMT_IO_SIZE         0x1000
++
++/* PCR_RMT_SCLK_CONF_REG (PCR + 0x30), owned by this device: the PCR model
++ * drops writes, and the transmit pacing needs the clock */
++#define ESP32C6_PCR_RMT_SCLK_CONF_OFFSET 0x30
++
++typedef struct Esp32C6RmtTxChannel {
++    QEMUTimer timer;
++    bool running;
++    bool emit;              /* host events on (off after the first loop pass) */
++    bool chunk_ended;       /* the chunk in flight holds the end marker */
++    bool chunk_error;       /* ... or ran off the end of the memory block */
++    bool waiting;           /* chunk done, the guest has not refilled yet */
++    uint32_t rd;            /* read pointer, words from the channel's block */
++    uint32_t apb_wr;        /* APB FIFO write pointer (CHnDATA) */
++    uint32_t loops;
++    int64_t last_thr_clear_ns;
++    int64_t chunk_ns;
++    int64_t wait_deadline_ns;
++} Esp32C6RmtTxChannel;
++
++typedef struct Esp32C6RmtState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    MemoryRegion sclk_iomem;
++    qemu_irq irq;
++
++    uint32_t regs[ESP32C6_RMT_REGS_SIZE / 4];
++    uint32_t ram[ESP32C6_RMT_RAM_WORDS];
++    uint32_t sclk_conf;
++    Esp32C6RmtTxChannel tx[ESP32C6_RMT_TX_CHANNELS];
++} Esp32C6RmtState;
++
++REG32(C6RMT_CH0DATA, 0x00)
++REG32(C6RMT_CH0CONF0, 0x10)
++    FIELD(C6RMT_CH0CONF0, TX_START, 0, 1)
++    FIELD(C6RMT_CH0CONF0, MEM_RD_RST, 1, 1)
++    FIELD(C6RMT_CH0CONF0, APB_MEM_RST, 2, 1)
++    FIELD(C6RMT_CH0CONF0, TX_CONTI_MODE, 3, 1)
++    FIELD(C6RMT_CH0CONF0, MEM_TX_WRAP_EN, 4, 1)
++    FIELD(C6RMT_CH0CONF0, TX_STOP, 7, 1)
++    FIELD(C6RMT_CH0CONF0, DIV_CNT, 8, 8)
++    FIELD(C6RMT_CH0CONF0, MEM_SIZE, 16, 3)
++    FIELD(C6RMT_CH0CONF0, AFIFO_RST, 23, 1)
++    FIELD(C6RMT_CH0CONF0, CONF_UPDATE, 24, 1)
++REG32(C6RMT_CH1CONF0, 0x14)
++REG32(C6RMT_CH2CONF0, 0x18)
++REG32(C6RMT_CH2CONF1, 0x1C)
++REG32(C6RMT_CH3CONF0, 0x20)
++REG32(C6RMT_CH3CONF1, 0x24)
++REG32(C6RMT_CH0STATUS, 0x28)
++REG32(C6RMT_CH3STATUS, 0x34)
++REG32(C6RMT_INT_RAW, 0x38)
++REG32(C6RMT_INT_ST, 0x3C)
++REG32(C6RMT_INT_ENA, 0x40)
++REG32(C6RMT_INT_CLR, 0x44)
++REG32(C6RMT_CH0CARRIER_DUTY, 0x48)
++REG32(C6RMT_CH1CARRIER_DUTY, 0x4C)
++REG32(C6RMT_CH0_TX_LIM, 0x58)
++    FIELD(C6RMT_CH0_TX_LIM, TX_LIM, 0, 9)
++    FIELD(C6RMT_CH0_TX_LIM, TX_LOOP_NUM, 9, 10)
++    FIELD(C6RMT_CH0_TX_LIM, TX_LOOP_CNT_EN, 19, 1)
++    FIELD(C6RMT_CH0_TX_LIM, LOOP_COUNT_RESET, 20, 1)
++    FIELD(C6RMT_CH0_TX_LIM, LOOP_STOP_EN, 21, 1)
++REG32(C6RMT_CH1_TX_LIM, 0x5C)
++REG32(C6RMT_CH2_RX_LIM, 0x60)
++REG32(C6RMT_CH3_RX_LIM, 0x64)
++REG32(C6RMT_SYS_CONF, 0x68)
++REG32(C6RMT_DATE, 0xCC)
++
++/* INT bits of TX channel n */
++#define C6RMT_INT_TX_END(n)     (1u << (n))
++#define C6RMT_INT_TX_ERR(n)     (1u << (4 + (n)))
++#define C6RMT_INT_TX_THR(n)     (1u << (8 + (n)))
++#define C6RMT_INT_TX_LOOP(n)    (1u << (12 + (n)))
++#define C6RMT_INT_MASK          0x3FFF
++
++REG32(C6PCR_RMT_SCLK_CONF, 0x00)
++    FIELD(C6PCR_RMT_SCLK_CONF, DIV_A, 0, 6)
++    FIELD(C6PCR_RMT_SCLK_CONF, DIV_B, 6, 6)
++    FIELD(C6PCR_RMT_SCLK_CONF, DIV_NUM, 12, 8)
++    FIELD(C6PCR_RMT_SCLK_CONF, SEL, 20, 2)
++    FIELD(C6PCR_RMT_SCLK_CONF, EN, 22, 1)
+-- 
+2.34.1
+

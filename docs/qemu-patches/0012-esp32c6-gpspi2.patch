@@ -1,0 +1,425 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
+from 83a944ce + docs/qemu-patches (0001-0012, in order).
+Origin: Velxio
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From d539a6166e23da34df1880c6a59cb9093175ed43 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Thu, 12 Nov 2026 17:54:44 +0000
+Subject: [PATCH] hw/ssi/esp32c6_gpspi: GPSPI2 with the host SPI shim
+
+GPSPI2 (FSPI) at 0x60081000 on interrupt source 76. The C6 GPSPI shares the
+ESP32-S3 GPSPI register map (CMD.USR bit 24, USER 0x10, MS_DLEN 0x1C, MISC
+0x20, W0-W15 0x98), so the transfers are hw/ssi/esp32s3_gpspi.c, built
+into the RISC-V library unchanged. A new wrapper device
+(ssi.esp32c6.gpspi) contains it and adds what the S3 model leaves out and
+IDF needs: SPI_DMA_INT_ENA/CLR/RAW/ST/SET (0x34-0x44), with TRANS_DONE
+(bit 12) raised when a transaction ends (IDF spi_master polls it and takes
+its interrupt from it). GDMA transfers are not modelled.
+
+The host SPI shim (picsimlab_spi, now in the RISC-V build) sits on its bus,
+the only one on the machine, so its id is 0: picsimlab_spi_event(0,
+mosi << 8) per byte with the host's MISO, picsimlab_spi_event_batch(0, buf,
+len) for write-only transfers, and CS0-2 edges as
+picsimlab_spi_event(0, ((cs << 1 | level) << 8) | 0x01), the classic ESP32
+shapes (esp32_picsimlab.c).
+
+esp32c3_picsimlab.c, which defines the host ABI once for the RISC-V machines,
+gets the Xtensa library's optional SPI pieces, additive: a trailing
+picsimlab_spi_event_batch field in the callbacks struct (taken only when
+non-NULL), picsimlab_spi_cs_events (default 1) and
+qemu_picsimlab_enable_spi_cs_events(). The C3 machine has no SPI shim, so
+nothing it does changes.
+
+Arduino-ESP32 3.x SPIClass on the XIAO C6 (SCK 19, MOSI 18, MISO 20, SS 21):
+transfer(0x9F), transfer(0x00) and a 32-byte writeBytes reach the host in
+order with MISO from the host (0xFF idle), and setHwCs(true) frames
+transfer(0xA5) with CS0 low/high.
+---
+ hw/riscv/esp32c3_picsimlab.c     |  18 ++++
+ hw/riscv/esp32c6_picsimlab.c     |  31 ++++++
+ hw/ssi/esp32c6_gpspi.c           | 164 +++++++++++++++++++++++++++++++
+ hw/ssi/meson.build               |   2 +-
+ include/hw/riscv/esp_picsimlab.h |   3 +
+ include/hw/ssi/esp32c6_gpspi.h   |  40 ++++++++
+ 6 files changed, 257 insertions(+), 1 deletion(-)
+ create mode 100644 hw/ssi/esp32c6_gpspi.c
+ create mode 100644 include/hw/ssi/esp32c6_gpspi.h
+
+diff --git a/hw/riscv/esp32c3_picsimlab.c b/hw/riscv/esp32c3_picsimlab.c
+index e3ef470..8472f40 100644
+--- a/hw/riscv/esp32c3_picsimlab.c
++++ b/hw/riscv/esp32c3_picsimlab.c
+@@ -189,6 +189,10 @@ typedef struct {
+      * signal_id is the raw 9-bit value (0..0x1FF). Same semantics as
+      * the ESP32 (xtensa) variant. */
+     void (*picsimlab_gpio_matrix_cb)(int gpio, int signal_id);
++    /* Optional, as in esp32_picsimlab.c (Xtensa): batched write-only SPI,
++     * used by a GPSPI with the host shim on its bus (esp32c6-picsimlab).
++     * NULL keeps the per-byte picsimlab_spi_event path. */
++    void (*picsimlab_spi_event_batch)(const uint8_t id, const uint8_t *mosi, const int len);
+ } callbacks_t;
+ 
+ //prototypes
+@@ -200,6 +204,7 @@ uint32_t * qemu_picsimlab_get_internals(int cfg);
+ uint32_t  qemu_picsimlab_get_TIOCM(void);
+ int qemu_picsimlab_flash_dump( int64_t offset, void *buf, int bytes);
+ void qemu_picsimlab_uart_receive(const int id, const uint8_t *buf, int size);
++void qemu_picsimlab_enable_spi_cs_events(int enabled);
+ 
+ #define QEMU_INTERNAL_STRAP 0
+ #define QEMU_INTERNAL_GPIO_IN_SEL 1
+@@ -328,6 +333,17 @@ void (*picsimlab_uart_tx_event)(const uint8_t id, const uint8_t value) = place_h
+ static const short int * pinmap = NULL;
+ void (*picsimlab_rmt_event)(const uint8_t channel, const uint32_t config0, const uint32_t value) = place_holder5;
+ void (*picsimlab_gpio_matrix_cb)(int gpio, int signal_id) = place_holder6;
++void (*picsimlab_spi_event_batch)(const uint8_t id, const uint8_t *mosi, const int len) = NULL;
++/* Forward SPI chip-select edges to the host (default on); the host turns them
++ * off when nothing it runs tracks CS (qemu_picsimlab_enable_spi_cs_events,
++ * the Xtensa library's API). Only machines with an SPI host shim (the C6)
++ * raise CS events; the C3 has none. */
++int picsimlab_spi_cs_events = 1;
++
++void qemu_picsimlab_enable_spi_cs_events(int enabled)
++{
++  picsimlab_spi_cs_events = enabled ? 1 : 0;
++}
+ 
+ /* Capability marker for the host. Its presence tells Velxio's worker that
+  * this library reports INTERRUPT_CORE0_INTR_STATUS_0/1 and latches
+@@ -351,6 +367,8 @@ void qemu_picsimlab_register_callbacks(void * arg)
+    * placeholder stays. Lets older clients omit the field. */
+   if (callbacks->picsimlab_gpio_matrix_cb)
+       picsimlab_gpio_matrix_cb = callbacks->picsimlab_gpio_matrix_cb;
++  if (callbacks->picsimlab_spi_event_batch)
++      picsimlab_spi_event_batch = callbacks->picsimlab_spi_event_batch;
+ }
+ 
+ const short int *esp_picsimlab_pinmap(void)
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 547bceb..12eb90d 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -52,6 +52,7 @@
+ #include "hw/misc/esp32c3_saradc.h"
+ #include "hw/misc/esp32c6_ledc.h"
+ #include "hw/i2c/esp32_i2c.h"
++#include "hw/ssi/esp32c6_gpspi.h"
+ #include "hw/misc/unimp.h"
+ #include "hw/char/esp32c6_uart.h"
+ #include "hw/gpio/esp32c6_gpio.h"
+@@ -84,6 +85,8 @@
+ #define C6_ETS_LEDC_INTR_SOURCE     45
+ #define DR_REG_I2C_EXT0_BASE        0x60004000
+ #define C6_ETS_I2C_EXT0_INTR_SOURCE 50
++#define DR_REG_SPI2_BASE            0x60081000
++#define C6_ETS_GSPI2_INTR_SOURCE    76
+ #define ESP32C6_GPIO_COUNT          31
+ 
+ /* Capability marker for the host: this library has the esp32c6-picsimlab
+@@ -107,6 +110,7 @@ struct Esp32C6PicsimlabState {
+     Esp32c3SarAdcState saradc;
+     Esp32C6LEDCState ledc;
+     Esp32I2CState i2c;
++    Esp32C6GpspiState spi2;
+     ESP32C6CacheState cache;
+     ESP32C6EfuseState efuse;
+     ESP32C6ClockState clock;
+@@ -264,6 +268,15 @@ static void c6_psync_irq_handler(void *opaque, int n, int dir)
+     picsimlab_dir_pin(-1, dir);
+ }
+ 
++/* GPSPI2 CS0-2 edges, the classic ESP32's event shape: controller id 0 (the
++ * one host SPI shim), op 0x01, ((cs << 1) | level) in the data byte */
++static void c6_spi_cs_irq_handler(void *opaque, int n, int level)
++{
++    if (picsimlab_spi_cs_events) {
++        picsimlab_spi_event(n >> 2, ((((n & 3) << 1) | level) << 8) | 0x01);
++    }
++}
++
+ static void c6_usj_tx(void *opaque, uint8_t byte)
+ {
+     picsimlab_uart_tx_event(PICSIMLAB_UART_ID_USB_SERIAL_JTAG, byte);
+@@ -476,6 +489,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+     object_initialize_child(OBJECT(machine), "i2c0", &ms->i2c, TYPE_ESP32_I2C);
+     /* I2C_EXT0 has the C3 register map and command opcodes */
+     ms->i2c.model = I2C_MODEL_ESP32C3;
++    object_initialize_child(OBJECT(machine), "spi2", &ms->spi2, TYPE_ESP32C6_GPSPI);
+     object_initialize_child(OBJECT(machine), "extmem", &ms->cache, TYPE_ESP32C6_CACHE);
+     object_initialize_child(OBJECT(machine), "efuse", &ms->efuse, TYPE_ESP32C6_EFUSE);
+     object_initialize_child(OBJECT(machine), "clock", &ms->clock, TYPE_ESP32C6_CLOCK);
+@@ -610,6 +624,23 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+         i2c_slave_create_simple(i2c_bus, "picsimlab_i2c", 0x00);
+     }
+ 
++    /* GPSPI2 (FSPI): the S3 GPSPI model plus the DMA_INT registers, with the
++     * host SPI shim (picsimlab_spi, id 0) on its bus: picsimlab_spi_event(0,
++     * mosi << 8) per byte (MISO from the host), picsimlab_spi_event_batch(0,
++     * buf, len) for write-only transfers, and its CS0-2 edges below. */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->spi2), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi2), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI2_BASE, mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->spi2), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_GSPI2_INTR_SOURCE));
++        ssi_create_peripheral(esp32c6_gpspi_bus(&ms->spi2), "picsimlab_spi");
++        qemu_irq *cs_irq = qemu_allocate_irqs(c6_spi_cs_irq_handler, NULL, ESP32C6_GPSPI_CS_COUNT);
++        for (int i = 0; i < ESP32C6_GPSPI_CS_COUNT; i++) {
++            qdev_connect_gpio_out_named(DEVICE(&ms->spi2), SSI_GPIO_CS, i, cs_irq[i]);
++        }
++    }
++
+     /* Cache (EXTMEM) */
+     {
+         if (blk) {
+diff --git a/hw/ssi/esp32c6_gpspi.c b/hw/ssi/esp32c6_gpspi.c
+new file mode 100644
+index 0000000..5bf4f0d
+--- /dev/null
++++ b/hw/ssi/esp32c6_gpspi.c
+@@ -0,0 +1,164 @@
++/*
++ * ESP32-C6 GPSPI2 (general-purpose SPI master, FSPI)
++ *
++ * The C6 GPSPI2 has the ESP32-S3 GPSPI register map (CMD.USR bit 24, USER
++ * 0x10, MS_DLEN 0x1C, MISC 0x20, W0-W15 0x98-0xD4; ESP-IDF v5.5
++ * soc/esp32c6/register/soc/spi_reg.h), so the transfers are the S3 model's
++ * (hw/ssi/esp32s3_gpspi.c, used as is): CPU-buffer transactions out on an
++ * SSI bus, CS0 around each one, the batched write-only path to the host's
++ * picsimlab_spi shim. This device wraps it and adds what the S3 model leaves
++ * out and IDF needs: the SPI_DMA_INT_* registers (ENA 0x34, CLR 0x38, RAW
++ * 0x3C, ST 0x40, SET 0x44). TRANS_DONE (bit 12) is raised when a transaction
++ * ends, which IDF's spi_master polls (spi_ll_usr_is_done) and takes its
++ * interrupt from; Arduino's SPIClass polls CMD.USR, which the S3 model
++ * clears. GDMA transfers (IDF spi_master over 64 bytes) are not modelled.
++ *
++ * Copyright (c) 2026 Velxio local patch
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/sysbus.h"
++#include "hw/irq.h"
++#include "hw/qdev-core.h"
++#include "hw/ssi/ssi.h"
++#include "hw/registerfields.h"
++#include "hw/ssi/esp32c6_gpspi.h"
++
++REG32(C6SPI_DMA_INT_ENA, 0x34)
++REG32(C6SPI_DMA_INT_CLR, 0x38)
++REG32(C6SPI_DMA_INT_RAW, 0x3C)
++REG32(C6SPI_DMA_INT_ST, 0x40)
++REG32(C6SPI_DMA_INT_SET, 0x44)
++#define C6SPI_INT_REGS_SIZE   0x14
++#define C6SPI_INT_MASK        0x1FFFFF          /* bits 0-20 */
++#define C6SPI_INT_TRANS_DONE  (1u << 12)
++
++static void esp32c6_gpspi_update_irq(Esp32C6GpspiState *s)
++{
++    qemu_set_irq(s->irq, (s->int_raw & s->int_ena) != 0);
++}
++
++/* The S3 model pulses its interrupt line when a transaction ends */
++static void esp32c6_gpspi_done(void *opaque, int n, int level)
++{
++    Esp32C6GpspiState *s = ESP32C6_GPSPI(opaque);
++    if (level) {
++        s->int_raw |= C6SPI_INT_TRANS_DONE;
++        esp32c6_gpspi_update_irq(s);
++    }
++}
++
++static uint64_t esp32c6_gpspi_int_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    Esp32C6GpspiState *s = ESP32C6_GPSPI(opaque);
++    switch (addr + A_C6SPI_DMA_INT_ENA) {
++    case A_C6SPI_DMA_INT_ENA:
++        return s->int_ena;
++    case A_C6SPI_DMA_INT_RAW:
++        return s->int_raw;
++    case A_C6SPI_DMA_INT_ST:
++        return s->int_raw & s->int_ena;
++    default:
++        return 0;   /* CLR and SET are write-only */
++    }
++}
++
++static void esp32c6_gpspi_int_write(void *opaque, hwaddr addr, uint64_t value,
++                                    unsigned int size)
++{
++    Esp32C6GpspiState *s = ESP32C6_GPSPI(opaque);
++    uint32_t v = value & C6SPI_INT_MASK;
++    switch (addr + A_C6SPI_DMA_INT_ENA) {
++    case A_C6SPI_DMA_INT_ENA:
++        s->int_ena = v;
++        break;
++    case A_C6SPI_DMA_INT_CLR:
++    case A_C6SPI_DMA_INT_RAW:       /* R/WTC: writing 1 clears */
++        s->int_raw &= ~v;
++        break;
++    case A_C6SPI_DMA_INT_SET:
++        s->int_raw |= v;
++        break;
++    default:
++        return;
++    }
++    esp32c6_gpspi_update_irq(s);
++}
++
++static const MemoryRegionOps esp32c6_gpspi_int_ops = {
++    .read = esp32c6_gpspi_int_read,
++    .write = esp32c6_gpspi_int_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++};
++
++static void esp32c6_gpspi_realize(DeviceState *dev, Error **errp)
++{
++    Esp32C6GpspiState *s = ESP32C6_GPSPI(dev);
++
++    if (!sysbus_realize(SYS_BUS_DEVICE(s->gpspi), errp)) {
++        return;
++    }
++    memory_region_add_subregion_overlap(&s->container, 0,
++                                        sysbus_mmio_get_region(SYS_BUS_DEVICE(s->gpspi), 0), 0);
++    memory_region_add_subregion_overlap(&s->container, A_C6SPI_DMA_INT_ENA, &s->int_iomem, 1);
++
++    qdev_init_gpio_in_named(dev, esp32c6_gpspi_done, "gpspi-done", 1);
++    sysbus_connect_irq(SYS_BUS_DEVICE(s->gpspi), 0,
++                       qdev_get_gpio_in_named(dev, "gpspi-done", 0));
++    /* CS0-2 (SSI_GPIO_CS) of the S3 device become this device's lines */
++    qdev_pass_gpios(s->gpspi, dev, SSI_GPIO_CS);
++}
++
++static void esp32c6_gpspi_reset_hold(Object *obj, ResetType type)
++{
++    Esp32C6GpspiState *s = ESP32C6_GPSPI(obj);
++    s->int_ena = 0;
++    s->int_raw = 0;
++    qemu_irq_lower(s->irq);
++}
++
++static void esp32c6_gpspi_init(Object *obj)
++{
++    Esp32C6GpspiState *s = ESP32C6_GPSPI(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    s->gpspi = qdev_new(TYPE_ESP32S3_GPSPI);
++    object_property_add_child(obj, "gpspi", OBJECT(s->gpspi));
++    object_unref(OBJECT(s->gpspi));
++
++    memory_region_init(&s->container, obj, TYPE_ESP32C6_GPSPI, ESP32C6_GPSPI_IO_SIZE);
++    memory_region_init_io(&s->int_iomem, obj, &esp32c6_gpspi_int_ops, s,
++                          TYPE_ESP32C6_GPSPI ".dma_int", C6SPI_INT_REGS_SIZE);
++    sysbus_init_mmio(sbd, &s->container);
++    sysbus_init_irq(sbd, &s->irq);
++}
++
++static void esp32c6_gpspi_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++    dc->realize = esp32c6_gpspi_realize;
++    rc->phases.hold = esp32c6_gpspi_reset_hold;
++}
++
++static const TypeInfo esp32c6_gpspi_info = {
++    .name = TYPE_ESP32C6_GPSPI,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Esp32C6GpspiState),
++    .instance_init = esp32c6_gpspi_init,
++    .class_init = esp32c6_gpspi_class_init,
++};
++
++static void esp32c6_gpspi_register_types(void)
++{
++    type_register_static(&esp32c6_gpspi_info);
++}
++
++type_init(esp32c6_gpspi_register_types)
+diff --git a/hw/ssi/meson.build b/hw/ssi/meson.build
+index 48bd57e..cf5b307 100644
+--- a/hw/ssi/meson.build
++++ b/hw/ssi/meson.build
+@@ -13,7 +13,7 @@ system_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal-ospi.c'))
+ system_ss.add(when: 'CONFIG_IMX', if_true: files('imx_spi.c'))
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_spi.c','esp32_rmt.c','picsimlab_spi.c'))
+ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp32c3_spi.c'))
+-system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp32c6_spi.c'))
++system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp32c6_spi.c','esp32c6_gpspi.c','esp32s3_gpspi.c','picsimlab_spi.c'))
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32s3_spi.c','esp32s3_gpspi.c'))
+ system_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_spi_host.c'))
+ system_ss.add(when: 'CONFIG_BCM2835_SPI', if_true: files('bcm2835_spi.c'))
+diff --git a/include/hw/riscv/esp_picsimlab.h b/include/hw/riscv/esp_picsimlab.h
+index f12b2bb..68107c0 100644
+--- a/include/hw/riscv/esp_picsimlab.h
++++ b/include/hw/riscv/esp_picsimlab.h
+@@ -25,6 +25,9 @@ extern uint8_t (*picsimlab_spi_event)(const uint8_t id, const uint16_t event);
+ extern void (*picsimlab_uart_tx_event)(const uint8_t id, const uint8_t value);
+ extern void (*picsimlab_rmt_event)(const uint8_t channel, const uint32_t config0, const uint32_t value);
+ extern void (*picsimlab_gpio_matrix_cb)(int gpio, int signal_id);
++extern void (*picsimlab_spi_event_batch)(const uint8_t id, const uint8_t *mosi, const int len);
++/* 1 (default) while the host wants SPI chip-select events */
++extern int picsimlab_spi_cs_events;
+ 
+ /* UART id the host sees for the USB-Serial-JTAG CDC port (UART0/1 keep 0/1) */
+ #define PICSIMLAB_UART_ID_USB_SERIAL_JTAG 0x10
+diff --git a/include/hw/ssi/esp32c6_gpspi.h b/include/hw/ssi/esp32c6_gpspi.h
+new file mode 100644
+index 0000000..ea5e1af
+--- /dev/null
++++ b/include/hw/ssi/esp32c6_gpspi.h
+@@ -0,0 +1,40 @@
++/*
++ * ESP32-C6 GPSPI2 (general-purpose SPI master)
++ *
++ * Copyright (c) 2026 Velxio local patch
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++
++#define TYPE_ESP32C6_GPSPI "ssi.esp32c6.gpspi"
++#define ESP32C6_GPSPI(obj) OBJECT_CHECK(Esp32C6GpspiState, (obj), TYPE_ESP32C6_GPSPI)
++
++/* The ESP32-S3 GPSPI model (hw/ssi/esp32s3_gpspi.c), whose registers the
++ * C6 GPSPI2 shares, does the transfers */
++#define TYPE_ESP32S3_GPSPI "ssi.esp32s3.gpspi"
++
++#define ESP32C6_GPSPI_IO_SIZE  0x1000
++#define ESP32C6_GPSPI_CS_COUNT 3
++
++typedef struct Esp32C6GpspiState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion container;
++    MemoryRegion int_iomem;
++    DeviceState *gpspi;         /* the ESP32-S3 GPSPI device */
++    qemu_irq irq;
++
++    uint32_t int_ena;
++    uint32_t int_raw;
++} Esp32C6GpspiState;
++
++/* The SPI bus the transfers go out on ("spi" of the S3 device) */
++static inline SSIBus *esp32c6_gpspi_bus(Esp32C6GpspiState *s)
++{
++    return (SSIBus *) qdev_get_child_bus(s->gpspi, "spi");
++}
+-- 
+2.34.1
+
