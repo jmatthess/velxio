@@ -25,7 +25,8 @@ export interface CompileExtras {
   // Pure ESP-IDF mode (issue #139): 'espidf' compiles the files as a pure
   // ESP-IDF project (user app_main, no arduino-esp32 component). Omitted /
   // undefined = classic Arduino sketch compile. ESP32 boards only.
-  language?: 'espidf';
+  // 'rust' builds an esp-hal Cargo project (ESP32-C3 family) with cargo.
+  language?: 'espidf' | 'rust';
   // Who triggered the compile — 'agent' when the AI assistant's tool did.
   // Threads through to backend metrics; omitted = manual user action.
   initiatedBy?: 'agent';
@@ -36,6 +37,18 @@ export interface CompileExtras {
   // Gallery example the workspace was loaded from — analytics only
   // ("which examples get compiled most"). Null/omitted outside examples.
   exampleId?: string | null;
+}
+
+/** One compiler diagnostic (Rust builds): primary span of a rustc message. */
+export interface CompileDiagnosticInfo {
+  file: string | null;
+  line: number | null;
+  col: number | null;
+  end_line?: number | null;
+  end_col?: number | null;
+  level: string;
+  code?: string | null;
+  message: string;
 }
 
 export interface CompileResult {
@@ -49,6 +62,8 @@ export interface CompileResult {
   stdout: string;
   stderr: string;
   error?: string;
+  /** Structured compiler diagnostics (Rust builds only); rendered text is in stderr. */
+  diagnostics?: CompileDiagnosticInfo[] | null;
   core_install_log?: string;
   /** P2.4 — the manifest is missing libraries the build really used. */
   manifest_incomplete?: boolean;

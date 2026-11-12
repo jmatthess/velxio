@@ -2,6 +2,7 @@ import { useState, useCallback, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { registerEditorCommand } from '../../lib/editorCommands';
 import { publishCompileOutput } from '../../lib/intellisenseRegistry';
+import { publishCompileDiagnostics } from '../../lib/compileDiagnostics';
 import { useEditorStore, chipFileGroupId } from '../../store/useEditorStore';
 import { useSimulatorStore, piRerunScript, keepWireShapes } from '../../store/useSimulatorStore';
 import { decideEngine } from '../../lib/instantEngine';
@@ -13,7 +14,7 @@ import { type VerificationResult } from '../../simulation/verify/circuitVerifier
 import { verifyCircuitFromStore } from '../../simulation/verify/verifyFromStore';
 import { CircuitVerificationModal } from '../simulator/CircuitVerificationModal';
 import type { BoardKind, LanguageMode } from '../../types/board';
-import { BOARD_KIND_FQBN, BOARD_SUPPORTS_ESPIDF, BOARD_SUPPORTS_MICROPYTHON, fqbnForLanguage, isKnownBoardKind, isPiBoardKind, boardDisplayName } from '../../types/board';
+import { BOARD_KIND_FQBN, BOARD_SUPPORTS_ESPIDF, BOARD_SUPPORTS_MICROPYTHON, BOARD_SUPPORTS_RUST, fqbnForLanguage, isKnownBoardKind, isPiBoardKind, boardDisplayName } from '../../types/board';
 import { compileCode } from '../../services/compilation';
 import { compileOptionsForBoard } from '../../utils/boardCompile';
 import {
@@ -663,7 +664,13 @@ export const EditorToolbar = ({
       // colour + the auto-switch-to-errors filter. streamedLive tells it not
       // to reprint the stdout the stream (final 'done' flush included)
       // already showed.
-      const resultLogs = parseCompileResult(result, boardLabel, boardTarget, lastStreamedLen > 0);
+      const resultLogs = parseCompileResult(
+        result,
+        boardLabel,
+        boardTarget,
+        lastStreamedLen > 0,
+        activeBoard?.languageMode,
+      );
       setCompileLogs((prev: CompilationLog[]) => [...prev, ...resultLogs]);
 
       // Intellisense seam: hand the raw compiler text to the overlay so it
@@ -672,6 +679,8 @@ export const EditorToolbar = ({
       publishCompileOutput(
         result.success ? '' : [result.stderr, result.error].filter(Boolean).join('\n'),
       );
+      // Structured diagnostics (Rust) -> editor markers; empty clears them.
+      publishCompileDiagnostics(result.success ? [] : result.diagnostics);
 
       if (result.success) {
         const program = result.hex_content ?? result.binary_content ?? null;
@@ -710,7 +719,10 @@ export const EditorToolbar = ({
         }
         // Detect missing library errors — common patterns:
         // "No such file or directory" for #include, "fatal error: XXX.h"
+        // (C/C++ only: a Rust build has no #include, and its missing-crate
+        // errors are not fixed by the Arduino Library Manager.)
         const looksLikeMissingLib =
+          activeBoard?.languageMode !== 'rust' &&
           /No such file or directory|fatal error:.*\.h|library not found/i.test(errText);
         setMissingLibHint(looksLikeMissingLib);
       }
@@ -1238,10 +1250,16 @@ export const EditorToolbar = ({
               })),
             ]);
           },
-          { boardOptions: board.boardOptions, spiffsFiles: board.spiffsFiles, boardKind: board.boardKind, exampleId: useProjectStore.getState().currentExampleId, libraries: board.libraries, language: board.languageMode === 'espidf' ? 'espidf' : undefined },
+          compileOptionsForBoard(board),
         );
 
-        const resultLogs = parseCompileResult(result, label, boardTarget, lastStreamedLen > 0);
+        const resultLogs = parseCompileResult(
+          result,
+          label,
+          boardTarget,
+          lastStreamedLen > 0,
+          board.languageMode,
+        );
         setCompileLogs((prev: CompilationLog[]) => [...prev, ...resultLogs]);
 
         if (result.success) {
@@ -1755,7 +1773,8 @@ export const EditorToolbar = ({
               the BoardSelector dropdown elsewhere in the toolbar. */}
           {activeBoard &&
             (BOARD_SUPPORTS_MICROPYTHON.has(activeBoard.boardKind) ||
-              BOARD_SUPPORTS_ESPIDF.has(activeBoard.boardKind)) && (
+              BOARD_SUPPORTS_ESPIDF.has(activeBoard.boardKind) ||
+              BOARD_SUPPORTS_RUST.has(activeBoard.boardKind)) && (
             <select
               className="tb-lang-select"
               value={activeBoard.languageMode ?? 'arduino'}
@@ -1763,7 +1782,11 @@ export const EditorToolbar = ({
                 if (activeBoardId)
                   setBoardLanguageMode(activeBoardId, e.target.value as LanguageMode);
               }}
-              title={t('editor.toolbar.languageMode')}
+              title={
+                activeBoard.languageMode === 'rust'
+                  ? `${t('editor.toolbar.languageMode')} — ${t('editor.toolbar.rustNote')}`
+                  : t('editor.toolbar.languageMode')
+              }
               style={{
                 background: 'var(--wb-5)',
                 color: 'var(--wb-12)',
@@ -1790,6 +1813,11 @@ export const EditorToolbar = ({
               )}
               {BOARD_SUPPORTS_ESPIDF.has(activeBoard.boardKind) && (
                 <option value="espidf">ESP-IDF</option>
+              )}
+              {BOARD_SUPPORTS_RUST.has(activeBoard.boardKind) && (
+                <option value="rust" title={t('editor.toolbar.rustNote')}>
+                  Rust
+                </option>
               )}
             </select>
           )}
@@ -2137,7 +2165,12 @@ export const EditorToolbar = ({
                 setLibManagerOpen(true);
               }}
               className="tb-btn-libraries"
-              title={t('editor.toolbar.libraries.title')}
+              disabled={activeBoard?.languageMode === 'rust'}
+              title={
+                activeBoard?.languageMode === 'rust'
+                  ? t('editor.toolbar.libraries.rustDisabled')
+                  : t('editor.toolbar.libraries.title')
+              }
             >
               <svg
                 width="16"

@@ -21,7 +21,8 @@
       "runAll": "Run all boards",
       "libraries": {
         "title": "Search and install Arduino libraries",
-        "label": "Libraries"
+        "label": "Libraries",
+        "rustDisabled": "Rust crates are managed in Cargo.toml"
       },
       "import": "Import project (.vlx Velxio or .zip Wokwi)",
       "export": "Export the current project as a .zip file",
@@ -50,7 +51,8 @@
         "title": "Flash to a real board over USB",
         "pick": "Flash which board?",
         "active": "active"
-      }
+      },
+      "rustNote": "Rust builds use a polling template for now (interrupt support coming)"
     },
     "fileExplorer": {
       "workspace": "WORKSPACE",
@@ -535,7 +537,8 @@
       },
       "revision": "Real board revision",
       "saveToDrive": "Copy to the board's drive",
-      "savedToDrive": "Copied {{file}} onto {{drive}}. The board reboots into your sketch."
+      "savedToDrive": "Copied {{file}} onto {{drive}}. The board reboots into your sketch.",
+      "rustImageNote": "This Rust image is built for the simulated ESP32-C3. A different chip (for example the ESP32-C6) needs its own build before flashing real hardware."
     }
   },
   "about": {

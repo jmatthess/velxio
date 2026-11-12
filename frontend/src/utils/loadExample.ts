@@ -331,7 +331,9 @@ export async function loadExample(
       .boards.find((b) => b.id === liveBoardId);
 
     if (
-      (example.languageMode === 'micropython' || example.languageMode === 'espidf') &&
+      (example.languageMode === 'micropython' ||
+        example.languageMode === 'espidf' ||
+        example.languageMode === 'rust') &&
       liveBoard
     ) {
       setBoardLanguageMode(liveBoard.id, example.languageMode);

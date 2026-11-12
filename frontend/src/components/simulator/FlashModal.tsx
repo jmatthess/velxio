@@ -570,6 +570,25 @@ export const FlashModal = ({ board: boardProp, fqbn, onClose }: Props) => {
           </button>
         </div>
 
+        {board.languageMode === 'rust' && (
+          <div
+            data-testid="flash-rust-warning"
+            style={{
+              padding: 10,
+              background: 'var(--color-feedback-warning-soft)',
+              color: 'var(--color-feedback-warning)',
+              borderRadius: 4,
+              fontSize: 12,
+              lineHeight: 1.45,
+            }}
+          >
+            {t(
+              'editor.flash.rustImageNote',
+              'This Rust image is built for the simulated ESP32-C3. A different chip (for example the ESP32-C6) needs its own build before flashing real hardware.',
+            )}
+          </div>
+        )}
+
         {!flashAllowed && <PaidGateView onClose={handleClose} />}
 
         {flashAllowed &&

@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { RUST_TEMPLATE_FILES } from '../data/rustTemplate.generated';
 import { generateUUID } from '../utils/uuid';
 import { isPiBoardKind } from '../types/board';
 import { getProBoard } from '../lib/proBoardRegistry';
@@ -485,6 +486,17 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         files = initialFiles.map((f, i) => ({
           id: i === 0 ? `${groupId}-main` : generateUUID(),
           name: f.name,
+          content: f.content,
+          modified: false,
+        }));
+      } else if (languageMode === 'rust') {
+        // A Rust mode seeds the whole esp-generate project (Cargo.toml, src/,
+        // .cargo/, ...) with folder paths. src/bin/main.rs is FIRST so it is
+        // the active tab. Generated from the backend template, see
+        // scripts/sync-rust-template.mjs.
+        files = RUST_TEMPLATE_FILES.map((f, i) => ({
+          id: i === 0 ? `${groupId}-main` : generateUUID(),
+          name: f.path,
           content: f.content,
           modified: false,
         }));
