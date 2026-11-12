@@ -7,7 +7,7 @@ from 83a944ce + docs/qemu-patches (0001-0009, in order).
 Origin: Velxio
 Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
 
-From 525d21ffe85c9e745e1115ac1acae5671cd589e0 Mon Sep 17 00:00:00 2001
+From 995b16384b5659b4ee550097e4a4d068372f67ce Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 13:58:24 +0000
 Subject: [PATCH 9/9] hw/riscv: esp32c6-picsimlab machine for PICSimLab / Velxio
@@ -31,18 +31,20 @@ has, for PICSimLab / Velxio's worker:
 The qemu_picsimlab_* exports and picsimlab_* callback pointers stay defined
 once, in hw/riscv/esp32c3_picsimlab.c: a machine registers its handlers with
 esp_picsimlab_set_machine_ops() (include/hw/riscv/esp_picsimlab.h) and the
-exports forward to them while it runs. The C3 path is unchanged.
+exports forward to them while it runs. The C3 path is unchanged, except that
+qemu_picsimlab_uart_receive() now ignores a uart id the C3 does not have
+(0x10 used to index past uart[1]).
 ---
- hw/riscv/esp32c3_picsimlab.c     |  41 +-
+ hw/riscv/esp32c3_picsimlab.c     |  42 +-
  hw/riscv/esp32c6_picsimlab.c     | 792 +++++++++++++++++++++++++++++++
  hw/riscv/meson.build             |   1 +
  include/hw/riscv/esp_picsimlab.h |  46 ++
- 4 files changed, 879 insertions(+), 1 deletion(-)
+ 4 files changed, 880 insertions(+), 1 deletion(-)
  create mode 100644 hw/riscv/esp32c6_picsimlab.c
  create mode 100644 include/hw/riscv/esp_picsimlab.h
 
 diff --git a/hw/riscv/esp32c3_picsimlab.c b/hw/riscv/esp32c3_picsimlab.c
-index 348c5c8..2d162fe 100644
+index 348c5c8..e3ef470 100644
 --- a/hw/riscv/esp32c3_picsimlab.c
 +++ b/hw/riscv/esp32c3_picsimlab.c
 @@ -57,6 +57,7 @@
@@ -72,20 +74,21 @@ index 348c5c8..2d162fe 100644
    switch (cfg) {
    case QEMU_INTERNAL_STRAP:
      return &global_s->gpio.parent.strap_mode;
-@@ -260,7 +272,11 @@ void qemu_picsimlab_uart_receive(const int id, const uint8_t *buf, int size){
+@@ -260,7 +272,12 @@ void qemu_picsimlab_uart_receive(const int id, const uint8_t *buf, int size){
     if (!locked) {
         bql_lock();
     }
 -   uart_receive((void *) &global_s->uart[id], buf, size);
 +   if (machine_ops) {
 +       machine_ops->uart_receive(id, buf, size);
-+   } else {
++   } else if (id >= 0 && id < ESP32C3_UART_COUNT) {
++       /* The C3 has UART0/1 only (a host may send to the C6's USB port 0x10) */
 +       uart_receive((void *) &global_s->uart[id], buf, size);
 +   }
     if (!locked) {
         bql_unlock();
     }
-@@ -268,6 +284,9 @@ void qemu_picsimlab_uart_receive(const int id, const uint8_t *buf, int size){
+@@ -268,6 +285,9 @@ void qemu_picsimlab_uart_receive(const int id, const uint8_t *buf, int size){
  
  uint32_t qemu_picsimlab_get_TIOCM(void)
  {  
@@ -95,7 +98,7 @@ index 348c5c8..2d162fe 100644
     ESP32UARTState *s = ESP32_UART(&(global_s->uart[0].parent));
  
     uint32_t state = 0;
-@@ -333,8 +352,17 @@ void qemu_picsimlab_register_callbacks(void * arg)
+@@ -333,8 +353,17 @@ void qemu_picsimlab_register_callbacks(void * arg)
        picsimlab_gpio_matrix_cb = callbacks->picsimlab_gpio_matrix_cb;
  }
  
@@ -113,7 +116,7 @@ index 348c5c8..2d162fe 100644
     //qemu_mutex_lock_iothread ();
     if (value){
        qemu_irq_raise (pin_irq[pin]);
-@@ -347,6 +375,10 @@ void qemu_picsimlab_set_pin(int pin,int value)
+@@ -347,6 +376,10 @@ void qemu_picsimlab_set_pin(int pin,int value)
  
  void qemu_picsimlab_set_apin(int chn,int value)
  {
@@ -124,7 +127,7 @@ index 348c5c8..2d162fe 100644
     Esp32c3SarAdcState *s = ESP32C3_SARADC(&(global_s->saradc));
     s->ADC_values[chn] = value;
  }
-@@ -356,12 +388,19 @@ void qemu_picsimlab_set_apin(int chn,int value)
+@@ -356,12 +389,19 @@ void qemu_picsimlab_set_apin(int chn,int value)
  void qemu_picsimlab_set_apin_waveform(int chn, const uint16_t *samples,
                                        int n, uint64_t period_ns)
  {

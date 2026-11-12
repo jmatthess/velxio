@@ -7,7 +7,7 @@ from 83a944ce + docs/qemu-patches (0001-0009, in order).
 Origin: Velxio
 Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
 
-From dd3235495a4215e9d916059dc48edb3a11e985ac Mon Sep 17 00:00:00 2001
+From 0b6add02e3d618f7bade7282b194903addab0a81 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 13:58:24 +0000
 Subject: [PATCH 7/9] hw/gpio/esp32c3: pad count and matrix reset values per chip

@@ -13,7 +13,7 @@ The Phase 0 probe sources (velxio-shared/rust-probes/src) built for the C6
     interrupt, busy-wait `Instant::now()` delay).
 
 Both must boot, blink every 250 ms, switch to 50 ms within 1 s of a press,
-not storm, not reset and keep blinking. Images come from VELXIO_C6_PROBES
+not storm (one press message, a toggle ceiling), not reset and keep blinking. Images come from VELXIO_C6_PROBES
 (default ../velxio-shared/c6-probes beside the repo, then /tmp/c6-probes).
 
     docker cp test/backend/integration/test_esp32c6_rust_emulation.py velxio-dev:/tmp/
@@ -66,6 +66,8 @@ def _check_blink_and_button(r) -> None:
     assert not any('panic' in line.lower() or 'exception' in line.lower() for line in text)
     assert r.alive_at_end, r.stderr[-10:]
     assert r.toggles[-1][0] > r.seconds - 2.0, f'LED stopped at {r.toggles[-1][0]}'
+    # Ceiling: one press message, never more toggles than the fast blink allows
+    gate.assert_no_storm(r)
 
 
 def test_embassy_esp_rtos_runs() -> None:

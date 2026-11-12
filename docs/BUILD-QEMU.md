@@ -193,8 +193,15 @@ The QEMU build does not produce the boot ROM dumps Velxio also needs
 `esp32c6-rom.bin`, `esp32s3_rev0_rom.bin`). Those come from Espressif's open-source
 toolchain and are redistributable verbatim. `esp32c6-rom.bin` (327,680 bytes,
 sha256 `91db14c2419391308b108bac0b15fe3442a9c411cdd7f3fb088767c9fbc4b713`)
-is `pc-bios/esp32c6-rom.bin` from Espressif's QEMU (`esp-develop`, 7411393);
-`prebuilt/qemu/` carries a copy. The image already includes
+is `pc-bios/esp32c6-rom.bin` from Espressif's QEMU (`esp-develop`, 7411393).
+`prebuilt/qemu/` is not in git, so fetch it from Espressif and check it:
+
+```bash
+curl -fSLo esp32c6-rom.bin \
+  https://raw.githubusercontent.com/espressif/qemu/7411393a2f61e6f0b05af00276d30780769e0839/pc-bios/esp32c6-rom.bin
+echo "91db14c2419391308b108bac0b15fe3442a9c411cdd7f3fb088767c9fbc4b713  esp32c6-rom.bin" | sha256sum -c -
+cp esp32c6-rom.bin "$VELXIO"/prebuilt/qemu/    # beside libqemu-riscv32.so
+``` The image already includes
 them at `/app/lib/`; you only need to replace them if you're working
 from a custom esp-idf version.
 
@@ -246,8 +253,17 @@ machines behave as before.
 | `0005-esp-efuse-skip-reload-before-realize.patch` | Fixes a startup abort (`esp_efuse.c:141 assert(s->mirror)`) on every C3 run with `-nic` (a sketch that uses WiFi). The unmodified 83a944ce archive has this bug, the distributed 1.2.7 binary does not, so without it a rebuild does not behave like stock. | backport from Velxio `qemu-source-98580369` |
 | `0006-esp32c6-espressif-soc-models.patch` | Espressif's ESP32-C6 SoC models and plain `-M esp32c6` machine (clock, interrupt matrix + PLIC with INTR_STATUS, INTPRI, PCR, LP, modem, cache, SPI0 MMU, eFuse, UART, TIMG, SYSTIMER, SPI1, GDMA, SHA/AES/RSA/ECC, USB-Serial-JTAG). Adapted to this tree: the CPU gets the C6-only `has-pma` (PMA CSRs) and `mie-as-bitmap` (mie as the per-line MXIE enable, WFI wake-up) properties and a per-CPU mstatus WARL mask, all inactive on the C3; the C6 subclasses get additive base-class fields with the C3 behaviour as default (UART `rxd_cnt_reg` for the C6 register layout, GDMA `ram_addr`, SPI1 `addr_phase_has_wb_mode`). The ROM blob is not in the patch (§5). | Espressif esp-develop `7411393`, adapted |
 | `0007-esp32c3-gpio-pad-count-per-chip.patch` | 0002's GPIO model and the C3 IO_MUX take their pad count from the chip (22 on the C3, 31 on the C6) and, on the C6, reset `FUNCn_OUT_SEL` to 128 (`SIG_GPIO_OUT_IDX`) and `FUNCn_IN_SEL` to 60. Also stops the C3 IO_MUX reading/writing `muxgpios[-1]` on an `IO_MUX_PIN_CTRL` access. | Velxio |
-| `0008-esp32c6-usb-serial-jtag-cdc.patch` | The USB-Serial-JTAG CDC port as a connected host sees it: SOF every millisecond (`SOF_INT_RAW`, `FRAM_NUM`), IN packets read on every flush (`SERIAL_IN_EMPTY`), an OUT (host to guest) FIFO (`SERIAL_OUT_RECV_PKT`, `OUT_EP_DATA_AVAIL`), the interrupt registers and line. Arduino's HWCDC (`Serial` on the XIAO ESP32-C6), IDF's console and esp-println's `auto` mode then write to it. | Velxio |
+| `0008-esp32c6-usb-serial-jtag-cdc.patch` | The USB-Serial-JTAG CDC port as a connected host sees it: SOF every millisecond (`SOF_INT_RAW`, `FRAM_NUM`), IN packets read on every flush or full 64-byte packet (`SERIAL_IN_EMPTY`), an OUT (host to guest) FIFO (`SERIAL_OUT_RECV_PKT`, `OUT_EP_DATA_AVAIL`; a drop is reported once), the interrupt registers and line; reset clears the FIFOs and sets `CONF0` to 0x4200. Arduino's HWCDC (`Serial` on the XIAO ESP32-C6), IDF's console and esp-println's `auto` mode then write to it. | Velxio |
 | `0009-esp32c6-picsimlab-machine.patch` | `esp32c6-picsimlab`: GPIO (31 pads, source 30), IO_MUX, matrix sync, pin out/dir/in through the pinmap; UART0/1 on host uart ids 0/1 and the USB-Serial-JTAG port on id `0x10` (TX through `picsimlab_uart_tx_event(0x10, b)`, RX through `qemu_picsimlab_uart_receive(0x10, ...)`); APB_SARADC (the C3 model) on source 60 for `set_apin` and one-shot reads; eFuse `DIS_USB_SERIAL_JTAG_ROM_PRINT` set so ROM and bootloader text is on UART0 only; exports `velxio_cap_c6 = 1`. The `qemu_picsimlab_*` exports stay defined once, in `esp32c3_picsimlab.c`, and forward to the running machine (`esp_picsimlab_set_machine_ops`). | Velxio |
+
+What the ESP32-C6 machine does not model yet: I2C (I2C_EXT0; `Wire` sees no
+device), SPI2 / GPSPI (no SPI peripherals; SPI1 flash is modelled), LEDC
+(`analogWrite` / `ledcWrite` drive nothing; the host reads zero duty), RMT
+(no NeoPixel), MCPWM, PCNT, TWAI, I2S, the WiFi / BLE / 802.15.4 radios
+(`-nic` is never attached), deep / light sleep and the LP core. Those
+registers fall into the unimplemented region (reads 0, writes ignored). The
+UART baud the host is told assumes the default 80 MHz PLL_F80M clock (the C6
+selects UART clocks in PCR, which is not modelled).
 
 Espressif's `40edccac4156` (interrupts lost when MIE=0) is already in the
 83a944ce tree (`esp32c3_intmatrix_update_line`, `EspRISCVCPU.irq_lines`), so
@@ -300,7 +316,7 @@ rebuilding the image: `docker cp build/libqemu-riscv32.so velxio-dev:/app/lib/`
 | distributed `libqemu-riscv32-amd64` 1.2.7 | `f11f7d894b6a6f7f90c62a289b646576ce7763d9baf4c4616dd3acd9f754c7e0` |
 | 83a944ce, unmodified | `d21fe3201fa703421617faca0cf14f33465df4d98f402ae2713e30d4979d09a6` |
 | 83a944ce + docs/qemu-patches 0001-0005 | `5933928178fbc1f60bfffe97d25543bc0caba51945bdf0299a08e9d8ef90a8df` |
-| 83a944ce + docs/qemu-patches 0001-0009 (fresh unpack, the shipped `prebuilt/qemu` library) | `e7fb8467395826c5996304261db8735fd402bb7db556d9f071a7e502fa0017ef` |
+| 83a944ce + docs/qemu-patches 0001-0009 (fresh unpack, the shipped `prebuilt/qemu` library) | `6e37a9732864b88f537bfed1eed0ce06a2de2ef9366d05d17f5105bdbac0a27c` |
 
 These hashes do not reproduce on another machine: the library embeds build
 paths and debug info, and links static glib/slirp from the build host. The
@@ -335,7 +351,9 @@ the same image:
   run boots.
 
 ESP32-C6 (`esp32c6-picsimlab`, images in `VELXIO_C6_PROBES`, the shared
-`c6-probes` directory; the Arduino ones compile through the backend if absent):
+`c6-probes` directory; the Arduino ones compile through the backend if absent).
+These skip when the library, `esp32c6-rom.bin`, the worker or an image is
+missing; set `VELXIO_REQUIRE_C6=1` to make that a failure:
 
 - `test/backend/integration/test_esp32c6_rust_emulation.py` (the C6 Rust
   gate): the seed template built with `--features esp32c6` (espflash's IDF 6.1
@@ -346,7 +364,9 @@ ESP32-C6 (`esp32c6-picsimlab`, images in `VELXIO_C6_PROBES`, the shared
 - `test/backend/integration/test_esp32c6_rust_interrupts.py`: the Phase 0
   embassy + esp-rtos and `#[handler]` + busy-wait probes built for the C6.
 - `test/backend/integration/test_esp32c6_gpio_interrupts.py`: Arduino
-  (XIAO ESP32-C6) `ONLOW` + `INPUT_PULLUP` and `FALLING` as on the C3; HWCDC
+  (XIAO ESP32-C6) `ONLOW` + `INPUT_PULLUP` as on the C3, `FALLING` on GPIO23
+  with an output on GPIO22, every pad 0-30 but the USB pair toggling as an
+  output, host events timed from the sketch's ready line; HWCDC
   `Serial` on uart 16 from `setup()` on, host input echoed back, `Serial0` and
   the boot text on UART0 only; a generic `esp32c6` board on UART0;
   `micropython-esp32c6.bin` (IDF 5.5.1) boots to a REPL on both ports.

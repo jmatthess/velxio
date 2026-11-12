@@ -7,7 +7,7 @@ from 83a944ce + docs/qemu-patches (0001-0009, in order).
 Origin: Velxio
 Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
 
-From 867131a4780f856678cd845912d527b18e417d1e Mon Sep 17 00:00:00 2001
+From aea5f4882817a4d9dedd0d626ecc5d99d7357d9f Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 13:58:24 +0000
 Subject: [PATCH 8/9] hw/misc/esp32c6_jtag: USB-Serial-JTAG CDC port with a
@@ -19,22 +19,31 @@ writes to a chardev. Now:
  - SOF every millisecond of virtual time: SOF_INT_RAW comes back 1 ms after the
    guest clears it, FRAM_NUM counts milliseconds (IDF's connection monitor,
    Arduino's HWCDC::isPlugged() and esp-println's `auto` mode read these);
- - IN: EP1 bytes go to the chardev and to a tx_hook at once; WR_DONE is the host
-   reading the packet, so SERIAL_IN_EMPTY and IN_TOKEN_REC_IN_EP1 rise and the
-   FIFO is free (HWCDC sends from its IN_EMPTY interrupt);
- - OUT: esp32c6_jtag_receive() and the chardev queue host bytes,
-   SERIAL_OUT_RECV_PKT / OUT_EP_DATA_AVAIL announce them, EP1 reads take them;
- - INT_RAW/ST/ENA/CLR and an interrupt line (source 48 on the C6).
+ - IN: EP1 bytes go to the chardev and to a tx_hook at once; WR_DONE, or the
+   64th byte of a packet, is the host reading the packet, so SERIAL_IN_EMPTY
+   and IN_TOKEN_REC_IN_EP1 rise and the FIFO is free (HWCDC sends from its
+   IN_EMPTY interrupt);
+ - OUT: esp32c6_jtag_receive() and the chardev queue host bytes (4 KiB; a
+   drop on the host API path is reported once with warn_report and logged as
+   a guest error), SERIAL_OUT_RECV_PKT / OUT_EP_DATA_AVAIL announce them, EP1
+   reads take them and let the chardev resume;
+ - INT_RAW/ST/ENA/CLR and an interrupt line (source 48 on the C6);
+ - reset: interrupts, FIFOs and the RX queue cleared, CONF0 = 0x4200.
 ---
- hw/misc/esp32c6_jtag.c         | 187 +++++++++++++++++++++++++++++++--
- include/hw/misc/esp32c6_jtag.h |  55 +++++++++-
- 2 files changed, 231 insertions(+), 11 deletions(-)
+ hw/misc/esp32c6_jtag.c         | 204 +++++++++++++++++++++++++++++++--
+ include/hw/misc/esp32c6_jtag.h |  60 +++++++++-
+ 2 files changed, 253 insertions(+), 11 deletions(-)
 
 diff --git a/hw/misc/esp32c6_jtag.c b/hw/misc/esp32c6_jtag.c
-index 4649b5c..af37cf8 100644
+index 4649b5c..409be53 100644
 --- a/hw/misc/esp32c6_jtag.c
 +++ b/hw/misc/esp32c6_jtag.c
-@@ -6,31 +6,148 @@
+@@ -2,35 +2,173 @@
+  * ESP32-C6 USB Serial JTAG emulation
+  *
+  * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ * Copyright (c) 2026 Velxio local patch
+  *
   * This program is free software; you can redistribute it and/or modify
   * it under the terms of the GNU General Public License version 2 or
   * (at your option) any later version.
@@ -47,9 +56,10 @@ index 4649b5c..af37cf8 100644
 + *    milliseconds. IDF's connection monitor (usb_serial_jtag_is_connected,
 + *    Arduino's HWCDC::isPlugged) and esp-println's `auto` mode read these.
 + *  - IN (guest -> host): bytes written to EP1 go to the host at once (the
-+ *    chardev and the tx_hook); a flush (WR_DONE) is the host reading the
-+ *    packet, so the FIFO is free again and SERIAL_IN_EMPTY (and the IN token
-+ *    on EP1) are raised. HWCDC sends from its IN_EMPTY interrupt.
++ *    chardev and the tx_hook); a flush (WR_DONE), or a full 64-byte packet,
++ *    is the host reading the packet, so the FIFO is free again and
++ *    SERIAL_IN_EMPTY (and the IN token on EP1) are raised. HWCDC sends from
++ *    its IN_EMPTY interrupt.
 + *  - OUT (host -> guest): esp32c6_jtag_receive() / the chardev queue bytes,
 + *    SERIAL_OUT_RECV_PKT and OUT_EP_DATA_AVAIL announce them, reads of EP1
 + *    take them one at a time.
@@ -104,11 +114,28 @@ index 4649b5c..af37cf8 100644
 +
 +void esp32c6_jtag_receive(ESP32C6UsbJtagState *s, const uint8_t *buf, int size)
 +{
-+    for (int i = 0; i < size && s->rx_cnt < ESP32C6_JTAG_RX_BUF_SIZE; i++) {
++    int i;
++    for (i = 0; i < size && s->rx_cnt < ESP32C6_JTAG_RX_BUF_SIZE; i++) {
 +        s->rx_buf[(s->rx_rd + s->rx_cnt) % ESP32C6_JTAG_RX_BUF_SIZE] = buf[i];
 +        s->rx_cnt++;
 +    }
++    if (i < size) {
++        /* The chardev path never gets here (can_receive); the host API can */
++        warn_report_once("esp32c6 USB-Serial-JTAG: RX buffer full (%d bytes unread), "
++                         "host data dropped", ESP32C6_JTAG_RX_BUF_SIZE);
++        qemu_log_mask(LOG_GUEST_ERROR, "esp32c6 USB-Serial-JTAG: %d RX bytes dropped\n",
++                      size - i);
++    }
 +    esp32c6_jtag_rx_changed(s);
++}
++
++/* The host reads the IN packet at once: the FIFO is empty again */
++static void esp32c6_jtag_in_flush(ESP32C6UsbJtagState *s)
++{
++    s->in_count = 0;
++    s->int_raw |= USB_SERIAL_JTAG_INT_SERIAL_IN_EMPTY |
++                  USB_SERIAL_JTAG_INT_IN_TOKEN_REC_IN_EP1;
++    esp32c6_jtag_update_irq(s);
 +}
 +
 +static int esp32c6_jtag_can_receive(void *opaque)
@@ -136,6 +163,8 @@ index 4649b5c..af37cf8 100644
 +            r = s->rx_buf[s->rx_rd];
 +            s->rx_rd = (s->rx_rd + 1) % ESP32C6_JTAG_RX_BUF_SIZE;
 +            s->rx_cnt--;
++            /* Room again: let a chardev that was told can_receive == 0 resume */
++            qemu_chr_fe_accept_input(&s->chr);
 +            /* The next packet is announced when this one has been read */
 +            if (s->rx_cnt > 0 && (s->rx_cnt % ESP32C6_JTAG_EP_SIZE) == 0) {
 +                esp32c6_jtag_rx_changed(s);
@@ -186,7 +215,7 @@ index 4649b5c..af37cf8 100644
          break;
      }
      return r;
-@@ -42,17 +159,57 @@ static void esp32c6_jtag_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -42,17 +180,50 @@ static void esp32c6_jtag_write(void *opaque, hwaddr addr, uint64_t value,
      ESP32C6UsbJtagState *s = ESP32C6_JTAG(opaque);
  
      switch (addr) {
@@ -204,16 +233,16 @@ index 4649b5c..af37cf8 100644
 +        if (s->tx_hook) {
 +            s->tx_hook(s->tx_hook_opaque, ch);
 +        }
++        /* A full packet goes out without waiting for WR_DONE */
++        if (s->in_count == ESP32C6_JTAG_EP_SIZE) {
++            esp32c6_jtag_in_flush(s);
++        }
          break;
 +    }
      case USB_SERIAL_JTAG_EP1_CONF_REG:
 -        /* WR_DONE - no-op, we output immediately on byte write */
 +        if (value & USB_SERIAL_JTAG_WR_DONE) {
-+            /* The host reads the packet at once: the FIFO is empty again */
-+            s->in_count = 0;
-+            s->int_raw |= USB_SERIAL_JTAG_INT_SERIAL_IN_EMPTY |
-+                          USB_SERIAL_JTAG_INT_IN_TOKEN_REC_IN_EP1;
-+            esp32c6_jtag_update_irq(s);
++            esp32c6_jtag_in_flush(s);
 +        }
 +        break;
 +    case USB_SERIAL_JTAG_INT_ENA_REG:
@@ -224,16 +253,9 @@ index 4649b5c..af37cf8 100644
 +        if (value & USB_SERIAL_JTAG_INT_SOF) {
 +            s->sof_clear_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 +        }
++        /* IN_EMPTY comes back with the next flush, OUT_RECV_PKT with the next
++         * 64-byte packet of unread host data (see the EP1 read) */
 +        s->int_raw &= ~(uint32_t)value;
-+        /* Bits whose condition still holds come back at once */
-+        if (s->in_count == 0 && (value & USB_SERIAL_JTAG_INT_SERIAL_IN_EMPTY)) {
-+            /* The FIFO stays empty, but the event was taken: it is raised
-+             * again by the next flush. */
-+        }
-+        if (s->rx_cnt > 0 && (value & USB_SERIAL_JTAG_INT_SERIAL_OUT_RECV_PKT)) {
-+            /* Unread data: the guest reads the FIFO, then the next packet
-+             * raises it again (see the EP1 read). */
-+        }
 +        esp32c6_jtag_update_irq(s);
 +        break;
 +    case USB_SERIAL_JTAG_INT_RAW_REG:
@@ -248,7 +270,7 @@ index 4649b5c..af37cf8 100644
          break;
      }
  }
-@@ -66,14 +223,23 @@ static const MemoryRegionOps esp32c6_jtag_ops = {
+@@ -66,14 +237,25 @@ static const MemoryRegionOps esp32c6_jtag_ops = {
  static void esp32c6_jtag_reset_hold(Object *obj, ResetType type)
  {
      ESP32C6UsbJtagState *s = ESP32C6_JTAG(obj);
@@ -256,11 +278,13 @@ index 4649b5c..af37cf8 100644
 +
 +    timer_del(&s->sof_timer);
 +    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[USB_SERIAL_JTAG_CONF0_REG / 4] = USB_SERIAL_JTAG_CONF0_RESET;
 +    s->int_raw = USB_SERIAL_JTAG_INT_SERIAL_IN_EMPTY;
 +    s->int_ena = 0;
 +    s->in_count = 0;
++    s->rx_rd = 0;
++    s->rx_cnt = 0;
 +    s->sof_clear_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-+    /* Host data is the host's: it stays queued across a chip reset */
 +    qemu_irq_lower(s->irq);
  }
  
@@ -274,21 +298,27 @@ index 4649b5c..af37cf8 100644
  }
  
  static void esp32c6_jtag_init(Object *obj)
-@@ -85,6 +251,9 @@ static void esp32c6_jtag_init(Object *obj)
+@@ -85,6 +267,10 @@ static void esp32c6_jtag_init(Object *obj)
                            TYPE_ESP32C6_JTAG, ESP32C6_JTAG_REGS_SIZE);
  
      sysbus_init_mmio(sbd, &s->iomem);
 +    sysbus_init_irq(sbd, &s->irq);
 +    timer_init_ns(&s->sof_timer, QEMU_CLOCK_VIRTUAL, esp32c6_jtag_sof_cb, s);
 +    s->int_raw = USB_SERIAL_JTAG_INT_SERIAL_IN_EMPTY;
++    s->regs[USB_SERIAL_JTAG_CONF0_REG / 4] = USB_SERIAL_JTAG_CONF0_RESET;
  }
  
  static Property esp32c6_jtag_properties[] = {
 diff --git a/include/hw/misc/esp32c6_jtag.h b/include/hw/misc/esp32c6_jtag.h
-index 475895b..481bbf2 100644
+index 475895b..6dae467 100644
 --- a/include/hw/misc/esp32c6_jtag.h
 +++ b/include/hw/misc/esp32c6_jtag.h
-@@ -6,6 +6,11 @@
+@@ -2,10 +2,16 @@
+  * ESP32-C6 USB Serial JTAG emulation
+  *
+  * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ * Copyright (c) 2026 Velxio local patch
+  *
   * This program is free software; you can redistribute it and/or modify
   * it under the terms of the GNU General Public License version 2 or
   * (at your option) any later version.
@@ -300,7 +330,7 @@ index 475895b..481bbf2 100644
   */
  #pragma once
  
-@@ -13,20 +18,66 @@
+@@ -13,20 +19,70 @@
  #include "hw/sysbus.h"
  #include "hw/registerfields.h"
  #include "chardev/char-fe.h"
@@ -319,6 +349,7 @@ index 475895b..481bbf2 100644
 +#define USB_SERIAL_JTAG_INT_ST_REG               0x0C
 +#define USB_SERIAL_JTAG_INT_ENA_REG              0x10
 +#define USB_SERIAL_JTAG_INT_CLR_REG              0x14
++#define USB_SERIAL_JTAG_CONF0_REG                0x18
 +#define USB_SERIAL_JTAG_FRAM_NUM_REG             0x24
 +#define USB_SERIAL_JTAG_IN_EP1_ST_REG            0x2C
 +#define USB_SERIAL_JTAG_OUT_EP1_ST_REG           0x3C
@@ -336,6 +367,9 @@ index 475895b..481bbf2 100644
 +#define USB_SERIAL_JTAG_INT_SERIAL_IN_EMPTY      (1 << 3)
 +#define USB_SERIAL_JTAG_INT_IN_TOKEN_REC_IN_EP1  (1 << 8)
 +#define USB_SERIAL_JTAG_INT_MASK                 0xFFFF
++
++/* CONF0 reset value: USB_PAD_ENABLE (bit 14) and DP_PULLUP (bit 9) set */
++#define USB_SERIAL_JTAG_CONF0_RESET              0x4200
 +
 +/* Endpoint FIFOs of the CDC-ACM data interface (64-byte packets) */
 +#define ESP32C6_JTAG_EP_SIZE      64
