@@ -62,13 +62,13 @@ describe('XIAO ESP32-C6 registration', () => {
     expect(BOARD_ONBOARD_LEDS[KIND]).toEqual([{ id: 'led', kind: 'gpio', pin: 15, activeLow: true }]);
   });
 
-  it('allows ESP-IDF and Rust, not MicroPython (yet)', () => {
+  it('allows ESP-IDF, Rust and MicroPython', () => {
     expect(BOARD_SUPPORTS_ESPIDF.has(KIND)).toBe(true);
     expect(BOARD_SUPPORTS_RUST.has(KIND)).toBe(true);
-    expect(BOARD_SUPPORTS_MICROPYTHON.has(KIND)).toBe(false);
+    expect(BOARD_SUPPORTS_MICROPYTHON.has(KIND)).toBe(true);
     expect(boardSupportsLanguageMode(KIND, 'rust')).toBe(true);
     expect(boardSupportsLanguageMode(KIND, 'espidf')).toBe(true);
-    expect(boardSupportsLanguageMode(KIND, 'micropython')).toBe(false);
+    expect(boardSupportsLanguageMode(KIND, 'micropython')).toBe(true);
   });
 
   it('runs on the esp32-c6 QEMU machine', () => {

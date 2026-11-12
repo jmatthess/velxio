@@ -25,7 +25,7 @@ describe('overlay board with an OSS-owned kind', () => {
     expect(isOssBoardKind('xiao-esp32c6')).toBe(true);
     expect(BOARD_KIND_LABELS['xiao-esp32c6']).toBe('Seeed XIAO ESP32-C6');
     expect(BOARD_KIND_FQBN['xiao-esp32c6']).toBe('esp32:esp32:XIAO_ESP32C6');
-    expect(BOARD_SUPPORTS_MICROPYTHON.has('xiao-esp32c6')).toBe(false);
+    expect(BOARD_SUPPORTS_MICROPYTHON.has('xiao-esp32c6')).toBe(true); // OSS-owned, not the overlay's flag
   });
 
   it('the starter dialog lists the board exactly once', () => {

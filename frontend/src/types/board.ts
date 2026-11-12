@@ -77,6 +77,7 @@ export const BOARD_SUPPORTS_MICROPYTHON = new Set<BoardKind>([
   'esp32-c3',
   'xiao-esp32-c3',
   'aitewinrobot-esp32c3-supermini',
+  'xiao-esp32c6',
 ]);
 
 /** Boards that can run pure ESP-IDF projects (app_main entry point, IDF

@@ -60,6 +60,7 @@ describe('issue #122 — ESP32-C3 flash size mismatch', () => {
     'esp32-c3',
     'xiao-esp32-c3',
     'aitewinrobot-esp32c3-supermini',
+    'xiao-esp32c6',
   ];
 
   for (const kind of ALL_VARIANTS) {

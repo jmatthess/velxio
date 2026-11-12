@@ -102,11 +102,11 @@ describe('Esp32Bridge input to the USB-Serial-JTAG (ESP32-C6)', () => {
     expect(inputs()).not.toContain(0x10);
   });
 
-  it('a MicroPython run keeps monitor input on UART0', () => {
+  it('a MicroPython run sends monitor input to the USJ console only', () => {
     const { b, inputs } = open('xiao-esp32c6');
     b.micropythonMode = true;
     b.sendMonitorBytes([0x31]);
-    expect(inputs()).toEqual([0]);
+    expect(inputs()).toEqual([0x10]);
   });
 
   it('other chips have no USJ copy', () => {

@@ -58,8 +58,6 @@ describe('issue #139 — BOARD_SUPPORTS_ESPIDF', () => {
     // matches — so every espidf-capable board must be in the outer set or
     // the option would be unreachable.
     for (const kind of BOARD_SUPPORTS_ESPIDF) {
-      // XIAO ESP32-C6 is not in the MicroPython set yet; the selector still shows via ESP-IDF/Rust.
-      if (kind === 'xiao-esp32c6') continue;
       expect(BOARD_SUPPORTS_MICROPYTHON.has(kind)).toBe(true);
     }
   });

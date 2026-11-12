@@ -545,6 +545,11 @@ export class Esp32Bridge {
           // also decides what the serial console gets to see: its own hundreds
           // of protocol exchanges stay out, the banner and the program's output
           // go through.
+          // On a C6 the MicroPython REPL is a dupterm: every byte arrives once
+          // on UART0 and once on the USJ. Only the console stream reaches the
+          // session and the monitor; the UART0 copy (and the ROM/bootloader
+          // text that precedes the app, UART0 only) is dropped there.
+          if (this.isMpyDuplicateStream(uart)) break;
           if (this._mpySession) {
             shown = this._mpySession.feed(text);
           }
@@ -834,14 +839,32 @@ export class Esp32Bridge {
    * that must not reach `Serial` over USB, so the backend never copies a
    * uart-0 send to the USJ by itself.
    *
-   * A MicroPython run keeps UART0 only: its REPL listens on both consoles,
-   * and the copy would type every character twice.
+   * A MicroPython run on a USJ board uses the USJ console alone (see
+   * `consoleUart`): its REPL listens on both consoles, so a copy on each
+   * would type every character twice.
    */
   sendMonitorBytes(bytes: number[]): void {
+    if (this.micropythonMode && this.hasUsbSerialJtag()) {
+      this.sendSerialBytes(bytes, Esp32Bridge.USB_SERIAL_JTAG_UART);
+      return;
+    }
     this.sendSerialBytes(bytes, 0);
-    if (this.hasUsbSerialJtag() && !this.micropythonMode) {
+    if (this.hasUsbSerialJtag()) {
       this.sendSerialBytes(bytes, Esp32Bridge.USB_SERIAL_JTAG_UART);
     }
+  }
+
+  /**
+   * The console a MicroPython run talks on: the USJ on a C6 (what a XIAO C6
+   * user sees over USB), UART0 everywhere else.
+   */
+  private get consoleUart(): number {
+    return this.micropythonMode && this.hasUsbSerialJtag() ? Esp32Bridge.USB_SERIAL_JTAG_UART : 0;
+  }
+
+  /** True for the UART0 copy of a MicroPython REPL whose console is the USJ. */
+  private isMpyDuplicateStream(uart: number | undefined): boolean {
+    return this.consoleUart !== 0 && (uart ?? 0) !== this.consoleUart;
   }
 
   /** True when the emulated chip has a USB-Serial-JTAG console (the C6). */
@@ -1195,7 +1218,7 @@ export class Esp32Bridge {
     this._mpySession?.dispose();
     this._mpySession = this._pendingMicroPythonProgram
       ? new MicroPythonSession(
-          (bytes) => this.sendSerialBytes(bytes),
+          (bytes) => this.sendSerialBytes(bytes, this.consoleUart),
           this._pendingMicroPythonProgram,
           {
             tag: `Esp32Bridge:${this.boardId}`,
@@ -1206,7 +1229,7 @@ export class Esp32Bridge {
             pokeDelayMs: 800,
             stageDelayMs: 200,
             onNotice: (line) => {
-              for (const ch of line) this.onSerialData?.(ch, 0);
+              for (const ch of line) this.onSerialData?.(ch, this.consoleUart);
             },
           },
         )
