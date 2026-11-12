@@ -2,6 +2,7 @@ from fastapi.responses import JSONResponse
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from app.api.routes.compile import arduino_cli
+from app.core.request_guard import JSON_WRITE
 from app.core.hooks import uninstall_library as overlay_uninstall_library, get_current_user_id, warm_library
 
 router = APIRouter()
@@ -37,7 +38,7 @@ async def search_libraries(q: str = Query(..., description="Search query for lib
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-@router.post("/install", response_model=InstallResponse)
+@router.post("/install", response_model=InstallResponse, dependencies=JSON_WRITE)
 async def install_library(
     request: InstallLibraryRequest,
     requester_id: str | None = Depends(get_current_user_id),
@@ -99,7 +100,7 @@ class UninstallResponse(BaseModel):
     stdout: str | None = None
     error: str | None = None
 
-@router.delete("/uninstall", response_model=UninstallResponse)
+@router.delete("/uninstall", response_model=UninstallResponse, dependencies=JSON_WRITE)
 async def uninstall_library(
     request: UninstallLibraryRequest,
     requester_id: str | None = Depends(get_current_user_id),

@@ -6,6 +6,7 @@ from app.services.esp_qemu_manager import esp_qemu_manager
 from app.services.board_access import PRO_BOARD_MESSAGE
 from app.services.esp32_lib_manager import esp_lib_manager
 from app.core.hooks import dispatch_ws_sim_message, dispatch_ws_sim_disconnect
+from app.core.request_guard import check_request
 
 
 
@@ -45,6 +46,14 @@ manager = ConnectionManager()
 
 @router.websocket('/ws/{client_id}')
 async def simulation_websocket(websocket: WebSocket, client_id: str):
+    # WebSockets have no CORS at all: any page may open one. Refuse a
+    # cross-site Origin or a rebound Host before the socket is accepted
+    # (closing before accept answers the handshake with HTTP 403).
+    refused = check_request(websocket.headers)
+    if refused:
+        logger.warning('[%s] simulation websocket refused: %s', client_id, refused)
+        await websocket.close(code=1008)
+        return
     await manager.connect(websocket, client_id)
 
     async def qemu_callback(event_type: str, data: dict) -> None:

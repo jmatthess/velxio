@@ -13,6 +13,7 @@ import logging
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from app.core.request_guard import JSON_WRITE
 from app.services.chip_compile import MAX_SOURCE_BYTES, chip_compile_service
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ class ChipCompileResponse(BaseModel):
     byte_size: int = 0
 
 
-@router.post("/", response_model=ChipCompileResponse)
+@router.post("/", response_model=ChipCompileResponse, dependencies=JSON_WRITE)
 async def compile_chip(
     request: ChipCompileRequest,
 ):

@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, field_validator, model_validator
 
+from app.core.request_guard import JSON_WRITE, TRUSTED
 from app.core.hooks import (
     compile_admission,
     scope_fingerprint,
@@ -1294,7 +1295,7 @@ async def _compile_job(
         )
 
 
-@router.post("/", response_model=CompileResponse)
+@router.post("/", response_model=CompileResponse, dependencies=JSON_WRITE)
 async def compile_sketch(
     request: CompileRequest,
     http_request: Request,
@@ -1442,7 +1443,7 @@ class CompileStatusResponse(BaseModel):
     priority: bool = False
 
 
-@router.post("/start", response_model=CompileStartResponse)
+@router.post("/start", response_model=CompileStartResponse, dependencies=JSON_WRITE)
 async def compile_start(
     request: CompileRequest,
     http_request: Request,
@@ -1606,7 +1607,7 @@ async def compile_start(
     return CompileStartResponse(job_id=job_id)
 
 
-@router.get("/status/{job_id}", response_model=CompileStatusResponse)
+@router.get("/status/{job_id}", response_model=CompileStatusResponse, dependencies=TRUSTED)
 async def compile_status(job_id: str):
     """Poll the status of an async compile job submitted via /compile/start.
 
@@ -1685,7 +1686,7 @@ def _elf_slots() -> asyncio.Semaphore:
     return _elf_to_image_slots
 
 
-@router.post("/elf-to-image", response_model=ElfToImageResponse)
+@router.post("/elf-to-image", response_model=ElfToImageResponse, dependencies=JSON_WRITE)
 async def elf_to_image(request: ElfToImageRequest):
     """Turn an uploaded ESP32-C3/C6 ELF into a merged flash image.
 
@@ -1736,7 +1737,7 @@ async def setup_status():
     return await arduino_cli.get_setup_status()
 
 
-@router.post("/ensure-core")
+@router.post("/ensure-core", dependencies=JSON_WRITE)
 async def ensure_core(request: CompileRequest):
     fqbn = request.board_fqbn
     result = await arduino_cli.ensure_core_for_board(fqbn)

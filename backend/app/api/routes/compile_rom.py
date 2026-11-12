@@ -24,6 +24,7 @@ import logging
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from app.core.request_guard import JSON_WRITE
 from app.services.rom_compile import compile_rom
 
 logger = logging.getLogger(__name__)
@@ -44,7 +45,7 @@ class RomCompileResponse(BaseModel):
     error: str | None = None
 
 
-@router.post("/", response_model=RomCompileResponse)
+@router.post("/", response_model=RomCompileResponse, dependencies=JSON_WRITE)
 async def compile_rom_endpoint(request: RomCompileRequest):
     if not request.source.strip() and request.format != "bin":
         raise HTTPException(status_code=422, detail="`source` cannot be empty.")
