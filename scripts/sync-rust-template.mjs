@@ -57,7 +57,8 @@ export function buildSource() {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const src = buildSource();
   if (process.argv.includes('--check')) {
-    const cur = existsSync(OUT_FILE) ? readFileSync(OUT_FILE, 'utf8') : '';
+    // Normalize line endings: a Windows checkout may have CRLF'd the file.
+    const cur = existsSync(OUT_FILE) ? readFileSync(OUT_FILE, 'utf8').split('\r\n').join('\n') : '';
     if (cur !== src) {
       console.error('rustTemplate.generated.ts is stale; run npm run sync:rust-template');
       process.exit(1);
