@@ -18,6 +18,10 @@ export interface CompilationLog {
   timestamp: Date;
   type: 'info' | 'success' | 'error' | 'warning' | 'core-install';
   message: string;
+  /** Part of a multi-line diagnostic block (snippet, `-->`, `= note:`) or a
+   *  summary line: shown with the block's colour but not counted again in the
+   *  console's error/warning badges. Set in Rust mode only. */
+  noCount?: boolean;
   target?: CompileTarget;
 }
 
@@ -163,8 +167,11 @@ export function parseCompileResult(
       if (c.type === 'info' && !block) {
         c = { type: 'error', block: null };
       }
+      const isHead = RUST_ERROR_HEAD.test(line.trim()) || RUST_WARNING_HEAD.test(line.trim());
+      // A block line that is not the head repeats the diagnostic it belongs to.
+      const continuation = !isHead && block !== null && c.type !== 'info';
       block = c.block;
-      logs.push({ timestamp: now, type: c.type, message: line });
+      logs.push({ timestamp: now, type: c.type, message: line, ...(continuation ? { noCount: true } : {}) });
     }
   } else if (result.stderr) {
     for (const line of result.stderr.split('\n')) {
@@ -199,7 +206,13 @@ export function parseCompileResult(
     logs.push({ timestamp: now, type: 'success', message: '✓ Compilation successful' });
   } else {
     const errorMsg = result.error || 'Compilation failed';
-    logs.push({ timestamp: now, type: 'error', message: `✕ ${errorMsg}` });
+    logs.push({
+      timestamp: now,
+      type: 'error',
+      message: `✕ ${errorMsg}`,
+      // In Rust mode the diagnostics above are the errors; the summary is not another one.
+      ...(isRust ? { noCount: true } : {}),
+    });
   }
 
   return target ? logs.map((l) => ({ ...l, target })) : logs;

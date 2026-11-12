@@ -28,7 +28,8 @@ export function compileOptionsForBoard(
     // two boards can use different libraries without clashing.
     // Three-state (see manifestFieldFor): undefined = never declared,
     // [] = declared empty, else the list. Not coerced here.
-    libraries: board?.libraries,
+    // A Rust project has no Arduino library manifest (crates live in Cargo.toml).
+    libraries: board?.languageMode === 'rust' ? undefined : board?.libraries,
     // Pure ESP-IDF mode (issue #139): compile the user's app_main() sources
     // without the arduino-esp32 component.
     // Rust (esp-hal) mode: the backend runs cargo instead of ESP-IDF/arduino-cli.

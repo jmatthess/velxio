@@ -1305,7 +1305,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onSaveClick, onNewCl
                       Clicking switches to the board and opens the Library
                       Manager on its list. QEMU-Linux boards run Python in a
                       guest OS — no arduino-cli manifest, so no row. */}
-                  {!isPiBoardKind(board.boardKind) && (
+                  {!isPiBoardKind(board.boardKind) && board.languageMode !== 'rust' && (
                   <div
                     className={`file-explorer-item fe-file-item${
                       manifestViewBoardId === board.id ? ' file-explorer-item-active' : ''
