@@ -63,14 +63,17 @@ path fails the whole build with a clear `error`.
   lib and bins, so they are harmless, and path dependencies need them.
 
 Files the previous build wrote but this request does not send are deleted
-from the workspace before the build.
+from the workspace before the build. Exception: when the request sends no
+`Cargo.lock` and its `Cargo.toml` is byte-identical to the workspace's, the
+lock cargo generated last time is kept, so versions do not drift between
+builds.
 
 ## How the backend builds
 
 - Environment on **every** cargo / rustup subprocess (including
   `cargo metadata`): `RUSTUP_TOOLCHAIN=1.99.1`, `RUSTUP_AUTO_INSTALL=0`,
   `CARGO_HOME=/var/cache/cargo`, `CARGO_TARGET_DIR=/var/lib/velxio-build/rust-<chip>/target`,
-  `CARGO_TERM_COLOR=never`. `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS` and
+  `CARGO_TERM_COLOR=never`, `ESPFLASH_SKIP_UPDATE_CHECK=1`. `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS` and
   `CARGO_BUILD_RUSTFLAGS` are removed from the inherited environment and never
   set (config `rustflags` in `.cargo/config.toml` are honoured).
 - If the toolchain file names anything other than `stable` or `1.99.1`, one
@@ -78,21 +81,29 @@ from the workspace before the build.
 - Chip check: `cargo metadata --filter-platform <triple>` reads esp-hal's
   enabled chip feature. Matches the chip -> build as is. Otherwise, if the
   root package has a feature named `<chip>`, the build adds
-  `--no-default-features --features <chip>` (this is how the seed's C6 build
-  works). Otherwise the build fails with "project targets X, board is Y".
+  `--no-default-features --features <chip>,<other defaults>` (this is how the
+  seed's C6 build works). The root's other default features are passed back,
+  except chip names, defaults that enable another chip (directly, as
+  `crate/<chip>`, or through the root's own features) and `dep:` entries; the
+  note line names any left out. Otherwise the build fails with "project targets X, board is Y".
   No esp-hal in the graph -> build as is.
 - `cargo build --release --target <triple> [--locked] --message-format=json`.
   `--locked` is passed when `Cargo.lock` is sent. **(clarification)** If cargo
-  reports the lock is out of date for `Cargo.toml` (the user added a crate),
-  the build retries once without `--locked` and prints a note on stdout. The
-  updated lock is not returned.
+  reports the lock is out of date for `Cargo.toml` (the user added a crate;
+  cargo 1.99.1 says "cannot update the lock file ... because --locked was
+  passed"), the step retries once without `--locked` and prints a note on
+  stdout. `cargo metadata` runs first, so that is normally where it happens.
+  The updated lock is not returned.
 - ELF: the `executable` of the bin's `compiler-artifact`. With several bins:
   the package's `default-run`, then the bin named like the package, else the
   error "several binaries; set `default-run` in Cargo.toml".
 - Image: `espflash save-image --chip <chip> --merge <elf> <out>`, then the
   trailing `0xFF` bytes are trimmed (the worker pads back to the flash size).
 - One workspace and one lock per chip; builds for the same chip queue.
-- Timeout 720 s; the whole process group is killed on timeout.
+- Timeout: one 720 s budget for the whole request (the wait for the chip
+  lock, metadata, build, the unlocked retry and espflash together), so the
+  total stays under the frontend's and the MCP's 900 s. The whole process
+  group is killed on timeout (`error_kind: "unknown"`).
 - `target/` over 8 GB is wiped before the build.
 
 ## Response
@@ -105,7 +116,7 @@ Same shape as the ESP-IDF lane (`CompileResponse`), plus `diagnostics`:
 | `binary_content` | base64 merged flash image (bootloader 0x0, partition table 0x8000, app 0x10000), trailing 0xFF trimmed. Null on failure. |
 | `binary_type` | `"bin"` |
 | `has_wifi` | always `false` |
-| `stdout` | cargo's own status lines (`Updating`, `Compiling`, `Finished`...), note lines, espflash's output. Never diagnostics. |
+| `stdout` | cargo's own status lines (`Updating`, `Compiling`, `Finished`...), note lines, espflash's output (on success including its stderr log, e.g. "Image successfully saved!"). Never diagnostics. |
 | `stderr` | each diagnostic's `rendered` text (rustc's human form with `-->` and carets), errors and warnings, in order. If the build failed with **no** compiler error, cargo's error tail goes here instead (e.g. a bad `Cargo.toml`, an unknown crate). |
 | `error` | short summary on failure, e.g. `"cargo build failed (2 errors)"`. |
 | `error_kind` | set by the backend, never left to the regex classifier (closed set below). |
@@ -164,7 +175,15 @@ One entry per rustc `compiler-message` whose level is `error` or `warning`
   both are omitted, `esp32c3`.
 - The ELF must be a 32-bit little-endian RISC-V ELF, at most **16 MB**
   decoded (the base64 string at most 22 MB). Violations -> HTTP 413 / 422.
-- Needs only `espflash` on the server (no user code runs). Absent -> HTTP 503.
+- Needs only `espflash` on the server. Not behind `VELXIO_RUST_ENABLE`:
+  that flag exists because a cargo build runs the project's `build.rs` and
+  proc-macros as root, and this endpoint runs no user code, only espflash
+  parsing the ELF. espflash absent -> HTTP 503.
+- Bounded on its own (it is outside the compile queue): at most 2
+  conversions at once, a request waits at most 30 s for a slot (then HTTP
+  503 "busy"), and espflash is killed after 120 s.
+- espflash's stderr log goes to `stdout` on success; `stderr` carries it only
+  when the conversion failed.
 
 Response:
 

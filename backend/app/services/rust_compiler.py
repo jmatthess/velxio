@@ -57,9 +57,13 @@ _ESP_HAL_CHIP_FEATURES = frozenset({
     "esp32p4", "esp32s2", "esp32s3",
 })
 
-BUILD_TIMEOUT_S = 720            # under the frontend's 900 s MAX_BUILD_DURATION_MS
-METADATA_TIMEOUT_S = 300         # resolving a fresh index can take a while
-ESPFLASH_TIMEOUT_S = 120
+# ONE budget for the whole build: metadata, cargo build, the unlocked retry
+# and espflash all draw from a single monotonic deadline (started when the
+# request arrives, so a wait on the chip lock counts too). Under the
+# frontend's and the MCP's 900 s.
+BUILD_TIMEOUT_S = 720
+METADATA_TIMEOUT_S = 300         # cap for the metadata step within the budget
+ESPFLASH_TIMEOUT_S = 120         # cap for espflash (and the elf-to-image endpoint)
 MAX_FILE_BYTES = 1024 * 1024     # D1: any file over 1 MB is rejected
 TARGET_WIPE_BYTES = 8 * 1024 ** 3
 
@@ -67,7 +71,23 @@ TARGET_WIPE_BYTES = 8 * 1024 ** 3
 # honoured because none of these is present.
 _STRIPPED_ENV = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS")
 
-_STALE_LOCK_MARK = "needs to be updated but --locked was passed"
+# Cargo 1.95+ (our pinned 1.99.1): "cannot update the lock file <path>
+# because --locked was passed to prevent this" (or "cannot create" when the
+# lock is missing). Older cargo: "the lock file <path> needs to be updated
+# but --locked was passed to prevent this". Both trigger the unlocked retry.
+_STALE_LOCK_RE = re.compile(
+    r"(cannot (update|create) the lock file|needs to be updated).*--locked", re.S
+)
+
+
+def is_stale_lock(stderr: str) -> bool:
+    return bool(_STALE_LOCK_RE.search(stderr or ""))
+
+
+def _now() -> float:
+    """The build-budget clock (a seam, so tests can move time)."""
+    return time.monotonic()
+
 
 ProgressCallback = Callable[[str], None]
 
@@ -213,14 +233,29 @@ def sync_workspace(project_dir: Path, written: dict[str, str]) -> None:
     rebuild as one. Files the previous build had but this one does not are
     deleted. Symlinks are removed wherever they are (build.rs runs as root
     and could have planted one to redirect the next write).
+
+    One exception: when the request sends no Cargo.lock and its Cargo.toml
+    is byte-identical to the workspace's, the lock cargo generated last time
+    is kept, so the next build resolves to the same versions instead of
+    re-resolving (and possibly drifting) every time.
     """
     project_dir.mkdir(parents=True, exist_ok=True)
+    keep: set[str] = set()
+    if "Cargo.lock" not in written and "Cargo.toml" in written:
+        manifest = project_dir / "Cargo.toml"
+        lock = project_dir / "Cargo.lock"
+        try:
+            if (not manifest.is_symlink() and not lock.is_symlink() and lock.is_file()
+                    and manifest.read_bytes() == written["Cargo.toml"].encode("utf-8")):
+                keep.add("Cargo.lock")
+        except OSError:
+            pass
     for root, dirs, names in os.walk(project_dir, topdown=False, followlinks=False):
         root_path = Path(root)
         for name in names:
             p = root_path / name
             rel = p.relative_to(project_dir).as_posix()
-            if p.is_symlink() or rel not in written:
+            if p.is_symlink() or (rel not in written and rel not in keep):
                 p.unlink(missing_ok=True)
         for name in dirs:
             p = root_path / name
@@ -518,6 +553,49 @@ def esp_hal_chip(metadata: dict) -> Optional[str]:
     return None
 
 
+def chip_switch_features(pkg: dict, chip: str) -> tuple[list[str], list[str]]:
+    """(features to pass with --no-default-features, defaults left out).
+
+    Switching chips drops the root's default features, which also drops
+    whatever else the project turned on by default. Those are passed back
+    explicitly, except the ones that are, or (transitively through the
+    root's own features) enable, another chip: those are what the switch is
+    removing. `dep:` entries cannot be named on the command line and are
+    left out (reported).
+    """
+    feats: dict[str, list[str]] = pkg.get("features") or {}
+
+    def names_other_chip(entry: str) -> bool:
+        leaf = entry.split("/")[-1]
+        return leaf in _ESP_HAL_CHIP_FEATURES and leaf != chip
+
+    def enables_other_chip(name: str, seen: set[str]) -> bool:
+        if name in seen:
+            return False
+        seen.add(name)
+        for entry in feats.get(name, []):
+            if entry.startswith("dep:"):
+                continue
+            if names_other_chip(entry):
+                return True
+            if entry in feats and enables_other_chip(entry, seen):
+                return True
+        return False
+
+    keep: list[str] = []
+    dropped: list[str] = []
+    for entry in feats.get("default", []):
+        if entry == chip or entry in _ESP_HAL_CHIP_FEATURES:
+            continue  # the chip itself, or the one being switched away from
+        if entry.startswith("dep:") or names_other_chip(entry) or (
+            entry in feats and enables_other_chip(entry, set())
+        ):
+            dropped.append(entry)
+            continue
+        keep.append(entry)
+    return [chip] + keep, dropped
+
+
 def select_elf(artifacts: list[dict], metadata: Optional[dict]) -> tuple[Optional[str], Optional[str]]:
     """(elf path, error). Prefer the only bin, then default-run, then the
     bin named like the package."""
@@ -627,6 +705,9 @@ class RustCompiler:
         env["RUSTUP_AUTO_INSTALL"] = "0"
         env["CARGO_TARGET_DIR"] = str(self.chip_dir(chip) / "target")
         env["CARGO_TERM_COLOR"] = "never"
+        # espflash otherwise checks crates.io for a newer release on every
+        # call; the image pins its version, and the lookup only adds latency.
+        env["ESPFLASH_SKIP_UPDATE_CHECK"] = "1"
         return env
 
     def resolve_chip(self, board_fqbn: str, rust_chip: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -677,14 +758,16 @@ class RustCompiler:
         except RustPathError as exc:
             return _fail(str(exc), kind="compile_error")
 
+        deadline = _now() + BUILD_TIMEOUT_S
         async with self._lock(chip):
             return await self._compile_locked(
-                project, chip, cargo, espflash, progress_callback, cpu_nice,
+                project, chip, cargo, espflash, progress_callback, cpu_nice, deadline,
             )
 
     async def _compile_locked(
         self, project: ProjectFiles, chip: str, cargo: str, espflash: str,
         progress_callback: Optional[ProgressCallback], cpu_nice: Optional[int],
+        deadline: float,
     ) -> dict:
         spec = RUST_CHIPS[chip]
         triple = spec["triple"]
@@ -705,6 +788,12 @@ class RustCompiler:
             notes.append(line)
             emit(line)
 
+        def budget(cap: Optional[float] = None) -> float:
+            left = deadline - _now()
+            return max(0.0, left if cap is None else min(cap, left))
+
+        timeout_msg = f"Rust build timed out after {BUILD_TIMEOUT_S} s"
+
         # Disk guard, then the sources.
         if target_dir.is_dir():
             size = await asyncio.to_thread(dir_size, target_dir)
@@ -724,13 +813,15 @@ class RustCompiler:
             cmd = [cargo, "metadata", "--format-version", "1", "--filter-platform", triple]
             return cmd + (["--locked"] if lock else [])
 
+        if budget() <= 0:
+            return _fail(timeout_msg, kind="unknown", stdout="".join(n + "\n" for n in notes))
         meta = await self._run(meta_cmd(locked), cwd=str(project_dir), env=env,
-                               timeout=METADATA_TIMEOUT_S, nice=cpu_nice)
-        if meta.returncode != 0 and locked and _STALE_LOCK_MARK in meta.stderr:
+                               timeout=budget(METADATA_TIMEOUT_S), nice=cpu_nice)
+        if meta.returncode != 0 and locked and not meta.timed_out and is_stale_lock(meta.stderr):
             locked = False
             note("note: Cargo.lock is out of date for Cargo.toml; resolving without --locked")
             meta = await self._run(meta_cmd(False), cwd=str(project_dir), env=env,
-                                   timeout=METADATA_TIMEOUT_S, nice=cpu_nice)
+                                   timeout=budget(METADATA_TIMEOUT_S), nice=cpu_nice)
         if meta.timed_out:
             return _fail("cargo metadata timed out", kind="unknown", stdout="".join(n + "\n" for n in notes))
         if meta.returncode != 0:
@@ -751,9 +842,11 @@ class RustCompiler:
         pkg = root_package(metadata) or {}
         if detected != chip:
             if chip in (pkg.get("features") or {}):
-                feature_args = ["--no-default-features", "--features", chip]
-                note(f"note: building with --no-default-features --features {chip}"
-                     + (f" (the project defaults to {detected})" if detected else ""))
+                features, dropped = chip_switch_features(pkg, chip)
+                feature_args = ["--no-default-features", "--features", ",".join(features)]
+                note(f"note: building with --no-default-features --features {','.join(features)}"
+                     + (f" (the project defaults to {detected})" if detected else "")
+                     + (f"; default features left out: {', '.join(dropped)}" if dropped else ""))
             elif detected is not None:
                 return _fail(
                     f"project targets {detected}, board is {chip}. Add a `{chip}` "
@@ -806,16 +899,17 @@ class RustCompiler:
 
         started = time.monotonic()
         res = await self._run(build_cmd(locked), cwd=str(project_dir), env=env,
-                              timeout=BUILD_TIMEOUT_S, on_stdout=on_stdout,
+                              timeout=budget(), on_stdout=on_stdout,
                               on_stderr=on_stderr, nice=cpu_nice)
         if (res.returncode != 0 and not res.timed_out and locked
-                and _STALE_LOCK_MARK in "".join(cargo_err_lines) and not error_msgs):
+                and is_stale_lock("".join(cargo_err_lines)) and not error_msgs
+                and budget() > 0):
             locked = False
             note("note: Cargo.lock is out of date for Cargo.toml; building without --locked")
             rendered.clear(); diagnostics.clear(); error_msgs.clear()
             artifacts.clear(); cargo_err_lines.clear()
             res = await self._run(build_cmd(False), cwd=str(project_dir), env=env,
-                                  timeout=BUILD_TIMEOUT_S, on_stdout=on_stdout,
+                                  timeout=budget(), on_stdout=on_stdout,
                                   on_stderr=on_stderr, nice=cpu_nice)
         logger.info("[rust] %s cargo build rc=%s in %.1fs", chip, res.returncode,
                     time.monotonic() - started)
@@ -826,7 +920,7 @@ class RustCompiler:
 
         if res.timed_out:
             return _fail(
-                f"Rust build timed out after {BUILD_TIMEOUT_S} s",
+                timeout_msg,
                 kind="unknown", stdout=notes_text + cargo_err, stderr=diag_text,
                 diagnostics=diagnostics,
             )
@@ -851,19 +945,29 @@ class RustCompiler:
 
         image_path = chip_dir / "image.bin"
         image_path.unlink(missing_ok=True)
+        if budget() <= 0:
+            return _fail(timeout_msg, kind="unknown", stdout=notes_text + cargo_err,
+                         stderr=diag_text, diagnostics=diagnostics)
         flash = await self._run(
             [espflash, "save-image", "--chip", spec["espflash_chip"], "--merge",
              elf, str(image_path)],
-            cwd=str(project_dir), env=env, timeout=ESPFLASH_TIMEOUT_S,
+            cwd=str(project_dir), env=env, timeout=budget(ESPFLASH_TIMEOUT_S),
             on_stdout=emit, on_stderr=emit, nice=cpu_nice,
         )
         stdout = notes_text + cargo_err + flash.stdout
-        if flash.returncode != 0 or flash.timed_out or not image_path.is_file():
+        if flash.timed_out:
+            return _fail(timeout_msg, kind="unknown", stdout=stdout,
+                         stderr=diag_text + flash.stderr, diagnostics=diagnostics)
+        if flash.returncode != 0 or not image_path.is_file():
             return _fail(
                 "espflash save-image failed (is esp_app_desc!() missing?)",
                 kind="compile_error", stdout=stdout,
                 stderr=diag_text + flash.stderr, diagnostics=diagnostics,
             )
+        # espflash logs its progress ("Image successfully saved!") on stderr.
+        # On success that is not a diagnostic, and the editor paints stderr
+        # red, so it goes with the other status output.
+        stdout += flash.stderr
         image = trim_ff(image_path.read_bytes())
         return {
             "success": True,
@@ -872,7 +976,7 @@ class RustCompiler:
             "binary_type": "bin",
             "has_wifi": False,
             "stdout": stdout + (f"Merged image: {len(image)} bytes ({chip})\n"),
-            "stderr": diag_text + flash.stderr,
+            "stderr": diag_text,
             "error": None,
             "error_kind": None,
             "diagnostics": diagnostics,
@@ -914,6 +1018,7 @@ async def elf_to_image(data: bytes, chip: str) -> dict:
         elf_path.write_bytes(data)
         env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV}
         env["PATH"] = _search_path()
+        env["ESPFLASH_SKIP_UPDATE_CHECK"] = "1"
         res = await asyncio.to_thread(
             run_group,
             [espflash, "save-image", "--chip", spec["espflash_chip"], "--merge",
@@ -930,8 +1035,8 @@ async def elf_to_image(data: bytes, chip: str) -> dict:
         "binary_type": "bin",
         "chip": chip,
         "size": len(image),
-        "stdout": res.stdout,
-        "stderr": res.stderr,
+        "stdout": res.stdout + res.stderr,  # espflash's progress log is on stderr
+        "stderr": "",
         "error": None,
     }
 
