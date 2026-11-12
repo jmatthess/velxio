@@ -193,6 +193,34 @@ def ledc_route_signal(machine: str, signal_id: int) -> int | None:
     return None
 
 
+# The FUNC_OUT_SEL field of GPIO_FUNCn_OUT_SEL_CFG_REG, per chip. A raw
+# register value carries more than the signal: on the C6 OUT_SEL is [7:0],
+# OUT_INV_SEL bit 8 and OEN_SEL bit 9, and IDF sets OEN_SEL, so a pad the
+# guest routes to plain GPIO reads 0x280, not 0x80 (SIG_GPIO_OUT_IDX 128).
+# The classic ESP32 and the S3 have a 9-bit field (SIG_GPIO_OUT_IDX 256). The
+# C3's real field is 8 bits too, but the worker has always masked it with
+# 0x1FF; that is kept until the C3 is retested.
+OUT_SEL_MASK_BY_CHIP = {
+    'esp32': 0x1FF,
+    'esp32-s3': 0x1FF,
+    'esp32-c3': 0x1FF,
+    'esp32-c6': 0xFF,
+}
+
+# SIG_GPIO_OUT_IDX: "this pad is a plain GPIO", after the mask above.
+SIG_GPIO_OUT_IDX_BY_CHIP = {
+    'esp32': 256,
+    'esp32-s3': 256,
+    'esp32-c3': 128,
+    'esp32-c6': 128,
+}
+
+
+def out_sel_mask(machine: str) -> int:
+    """The FUNC_OUT_SEL mask for a raw gpio_out_sel value on this chip."""
+    return OUT_SEL_MASK_BY_CHIP[_chip_of(machine or '')]
+
+
 # ── Sentinel for "GPIO not routed to any peripheral" ──────────────────────
 # When `gpio_out_sel[N]` carries this value the pin is driven by
 # normal GPIO output (the value in the GPIO_OUT_REG bit N), not a
@@ -211,6 +239,9 @@ __all__ = [
     "RMT_SIG_OUT0_IDX_BY_CHIP",
     "LEDC_SIG_OUT_IDX_BY_CHIP",
     "ledc_route_signal",
+    "OUT_SEL_MASK_BY_CHIP",
+    "SIG_GPIO_OUT_IDX_BY_CHIP",
+    "out_sel_mask",
     "rmt_signal_base",
     "ledc_signal_for_channel",
     "channel_for_ledc_signal",

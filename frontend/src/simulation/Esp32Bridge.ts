@@ -826,6 +826,34 @@ export class Esp32Bridge {
   }
 
   /**
+   * Input typed into the serial monitor. It goes to UART0 and, on a board
+   * whose console can be the USB-Serial-JTAG (the ESP32-C6, where `Serial`
+   * is HWCDC by default), to the USJ as well: which of the two the sketch
+   * reads depends on CDCOnBoot. Only the monitor does this. A peer board or
+   * a UART part wired to the RX pad calls `sendSerialBytes(bytes, 0)`, and
+   * that must not reach `Serial` over USB, so the backend never copies a
+   * uart-0 send to the USJ by itself.
+   *
+   * A MicroPython run keeps UART0 only: its REPL listens on both consoles,
+   * and the copy would type every character twice.
+   */
+  sendMonitorBytes(bytes: number[]): void {
+    this.sendSerialBytes(bytes, 0);
+    if (this.hasUsbSerialJtag() && !this.micropythonMode) {
+      this.sendSerialBytes(bytes, Esp32Bridge.USB_SERIAL_JTAG_UART);
+    }
+  }
+
+  /** True when the emulated chip has a USB-Serial-JTAG console (the C6). */
+  hasUsbSerialJtag(): boolean {
+    try {
+      return toQemuBoardType(this.boardKind) === 'esp32-c6';
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * True when a backend-emulated single-wire sensor OWNS this pad — its data
    * line, or an HC-SR04's ECHO. The QEMU worker drives those itself, and a
    * host-injected level outranks it, so whoever pushes one silences the sensor.

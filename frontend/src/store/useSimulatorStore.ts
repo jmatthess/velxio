@@ -1495,6 +1495,16 @@ export function readCanvasSdCardImage(): Uint8Array | null {
 }
 
 export const getEsp32Bridge = (id: string) => esp32BridgeMap.get(id);
+
+/**
+ * Serial-monitor input to an ESP32 board: `sendMonitorBytes` (UART0, plus the
+ * USB-Serial-JTAG on a C6). A bridge from an overlay factory that predates it
+ * gets the old UART0-only send.
+ */
+export function sendEsp32MonitorBytes(bridge: Esp32Bridge, bytes: number[]): void {
+  if (typeof bridge.sendMonitorBytes === 'function') bridge.sendMonitorBytes(bytes);
+  else bridge.sendSerialBytes(bytes);
+}
 export const getStm32Bridge = (id: string) => stm32BridgeMap.get(id);
 
 /** Set a board's WiFi status (used by the pro PIO peripheral to surface the
@@ -5206,7 +5216,8 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       } else if (isEsp32Kind(board.boardKind)) {
         const esp32Bridge = getEsp32Bridge(boardId);
         if (esp32Bridge) {
-          esp32Bridge.sendSerialBytes(Array.from(bytes));
+          // The monitor's console input: UART0, plus the USJ on a C6.
+          sendEsp32MonitorBytes(esp32Bridge, Array.from(bytes));
         }
       } else {
         let latin1 = '';
@@ -5270,7 +5281,8 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       } else if (isEsp32Kind(board.boardKind)) {
         const esp32Bridge = getEsp32Bridge(boardId);
         if (esp32Bridge) {
-          esp32Bridge.sendSerialBytes(Array.from(new TextEncoder().encode(text)));
+          // The monitor's console input: UART0, plus the USJ on a C6.
+          sendEsp32MonitorBytes(esp32Bridge, Array.from(new TextEncoder().encode(text)));
         }
       } else {
         getBoardSimulator(boardId)?.serialWrite(text);

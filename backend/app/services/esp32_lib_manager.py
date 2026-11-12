@@ -147,7 +147,8 @@ _RISCV_BOARDS = {'esp32-c3', 'xiao-esp32-c3', 'aitewinrobot-esp32c3-supermini',
 # Its output reaches the tab as `serial_output` with `uart: 16` and
 # `usb: true`: the board's main console when the sketch prints through HWCDC,
 # but no pad, so the tab must not draw it on UART0's TX pin or deliver it to
-# parts on UART0. Monitor input to UART0 on a C6 is copied to it.
+# parts on UART0. Input reaches it only when the tab sends to uart 16 (the
+# serial monitor does, on a C6); a uart-0 send is never copied to it.
 USJ_UART_ID = 0x10
 _USJ_MACHINES = {'esp32c6-picsimlab'}
 
@@ -437,23 +438,19 @@ class EspLibManager:
         """Send bytes to ESP32 UART RX (uart_id 0/1/2, or 16 = the C6's USB
         Serial/JTAG).
 
-        On a board with a USB Serial/JTAG (the C6) the serial monitor's input
-        (UART0) goes to both UART0 and the USJ: the sketch may read either,
-        and which one `Serial` is depends on CDCOnBoot.
+        Exactly the UART asked for. UART0 is a pad (a peer board or a GPS
+        wired to the RX pin sends here too), so nothing is copied to the USJ
+        from this side: the serial monitor names uart 16 itself when it wants
+        the USB console (Esp32Bridge.sendMonitorBytes).
         """
         with self._instances_lock:
             inst = self._instances.get(client_id)
         if inst and inst.running and inst.process.returncode is None:
-            b64 = base64.b64encode(data).decode()
-            targets = [uart_id]
-            if uart_id == 0 and USJ_UART_ID in inst.uart_bufs:
-                targets.append(USJ_UART_ID)
-            for target in targets:
-                self._write_cmd(inst, {
-                    'cmd':  'uart_send',
-                    'uart': target,
-                    'data': b64,
-                })
+            self._write_cmd(inst, {
+                'cmd':  'uart_send',
+                'uart': uart_id,
+                'data': base64.b64encode(data).decode(),
+            })
 
     def set_adc(self, client_id: str, channel: int, millivolts: int) -> None:
         """Set ADC channel voltage in millivolts (0-3300 mV)."""

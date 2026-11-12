@@ -8,8 +8,8 @@ What the C6 changes in the backend, checked without QEMU:
     on libqemu-riscv32;
   - GPIO0-30 (31 pins), no WiFi NIC, the C3's -icount rules;
   - the USB Serial/JTAG (UART id 0x10) reaches the serial monitor as its own
-    stream (`uart: 16, usb: true`), never the UART table, and monitor input
-    to UART0 is copied to it;
+    stream (`uart: 16, usb: true`), never the UART table; input reaches it
+    only when the tab sends to uart 16 (a uart-0 send is never copied);
   - the GPIO-matrix signal tables carry the C6's own numbers (IDF v5.5
     components/soc/esp32c6/include/soc/gpio_sig_map.h), not the C3's.
 """
@@ -307,15 +307,19 @@ class TestUsjInput(unittest.TestCase):
         lines = inst.process.stdin.buf.getvalue().decode().splitlines()
         return [json.loads(x) for x in lines]
 
-    def test_monitor_input_on_a_c6_goes_to_uart0_and_the_usj(self):
+    def test_a_uart0_send_is_never_copied_to_the_usj(self):
+        """UART0 is a pad: a GPS or a peer board on D7 sends here too, and
+        must not reach HWCDC `Serial`. The monitor names uart 16 itself."""
         sent = self._sent(C6, 0)
-        self.assertEqual([c['uart'] for c in sent], [0, 16])
-        self.assertTrue(all(base64.b64decode(c['data']) == b'hi' for c in sent))
-        self.assertTrue(all(c['cmd'] == 'uart_send' for c in sent))
+        self.assertEqual([c['uart'] for c in sent], [0])
+        self.assertEqual(base64.b64decode(sent[0]['data']), b'hi')
+        self.assertEqual(sent[0]['cmd'], 'uart_send')
 
-    def test_other_uarts_and_other_chips_are_not_copied(self):
-        self.assertEqual([c['uart'] for c in self._sent(C6, 1)], [1])
+    def test_an_explicit_usj_send_goes_to_the_usj_only(self):
         self.assertEqual([c['uart'] for c in self._sent(C6, 16)], [16])
+
+    def test_other_uarts_and_other_chips_unchanged(self):
+        self.assertEqual([c['uart'] for c in self._sent(C6, 1)], [1])
         self.assertEqual([c['uart'] for c in self._sent(C3, 0)], [0])
         self.assertEqual([c['uart'] for c in self._sent('esp32-picsimlab', 0)], [0])
 
@@ -367,6 +371,24 @@ class TestC6Signals(unittest.TestCase):
         self.assertIsNone(sig.ledc_route_signal(C6, 71))
         self.assertIsNone(sig.ledc_route_signal(C6, 128))
         self.assertIsNone(sig.ledc_route_signal(C6, 6))
+
+    def test_out_sel_field_masks(self):
+        # C6 GPIO_FUNCn_OUT_SEL_CFG: OUT_SEL [7:0], OUT_INV_SEL 8, OEN_SEL 9.
+        self.assertEqual(sig.out_sel_mask(C6), 0xFF)
+        self.assertEqual(sig.out_sel_mask('xiao-esp32c6'), 0xFF)
+        # IDF sets OEN_SEL: a plain-GPIO pad reads 0x280, U0TXD with OEN 0x206.
+        self.assertEqual(0x280 & sig.out_sel_mask(C6), sig.SIG_GPIO_OUT_IDX_BY_CHIP['esp32-c6'])
+        self.assertEqual(sig.uart_tx_signals(C6).get(0x206 & sig.out_sel_mask(C6)), 0)
+        self.assertEqual(sig.i2c_sda_signals(C6).get(0x22E & sig.out_sel_mask(C6)), 0)
+        # Unchanged elsewhere.
+        for machine in ('esp32-picsimlab', 'esp32s3-picsimlab', C3, ''):
+            self.assertEqual(sig.out_sel_mask(machine), 0x1FF)
+
+    def test_worker_masks_every_out_sel_read(self):
+        src = inspect.getsource(w.main)
+        self.assertNotIn('& 0x1FF', src)
+        self.assertIn("(signal_id & _sel_mask) == 0x80", src)
+        self.assertNotIn("signal_id == 0x80", src)
 
     def test_ledc_routing_elsewhere_keeps_the_classic_window(self):
         for machine in ('esp32-picsimlab', 'esp32s3-picsimlab', C3):

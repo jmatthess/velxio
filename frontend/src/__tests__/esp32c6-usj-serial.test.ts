@@ -67,3 +67,53 @@ describe('Esp32Bridge USB-Serial-JTAG output (ESP32-C6)', () => {
     expect(uartBytes).toEqual([0]);
   });
 });
+
+describe('Esp32Bridge input to the USB-Serial-JTAG (ESP32-C6)', () => {
+  const bridges: Esp32Bridge[] = [];
+  afterEach(() => {
+    while (bridges.length) bridges.pop()!.disconnect();
+  });
+
+  function open(kind: 'xiao-esp32c6' | 'xiao-esp32-c3' | 'esp32') {
+    const b = new Esp32Bridge(`b-${kind}`, kind);
+    bridges.push(b);
+    b.connect();
+    const ws = (b as unknown as { socket: MockWebSocket }).socket;
+    ws.open();
+    ws.sent.length = 0;
+    const inputs = () =>
+      ws.sent
+        .map((m) => JSON.parse(m))
+        .filter((m) => m.type === 'esp32_serial_input')
+        .map((m) => m.data.uart as number);
+    return { b, inputs };
+  }
+
+  it('a monitor send reaches UART0 and the USJ on a C6', () => {
+    const { b, inputs } = open('xiao-esp32c6');
+    b.sendMonitorBytes([0x68, 0x69]);
+    expect(inputs()).toEqual([0, 0x10]);
+  });
+
+  it('a pad-borne send (peer board, UART part on D7) reaches UART0 only', () => {
+    const { b, inputs } = open('xiao-esp32c6');
+    b.sendSerialBytes([0x24, 0x47], 0);
+    expect(inputs()).toEqual([0]);
+    expect(inputs()).not.toContain(0x10);
+  });
+
+  it('a MicroPython run keeps monitor input on UART0', () => {
+    const { b, inputs } = open('xiao-esp32c6');
+    b.micropythonMode = true;
+    b.sendMonitorBytes([0x31]);
+    expect(inputs()).toEqual([0]);
+  });
+
+  it('other chips have no USJ copy', () => {
+    for (const kind of ['xiao-esp32-c3', 'esp32'] as const) {
+      const { b, inputs } = open(kind);
+      b.sendMonitorBytes([0x31]);
+      expect(inputs()).toEqual([0]);
+    }
+  });
+});

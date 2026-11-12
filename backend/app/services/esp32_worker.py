@@ -1236,6 +1236,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             spi_units,
             spi_cs_signals,
             ledc_route_signal,
+            out_sel_mask,
         )
     except ImportError:
         import importlib.util as _ilu, pathlib as _pl
@@ -1256,6 +1257,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         spi_units = sys.modules['esp32_signals'].spi_units
         spi_cs_signals = sys.modules['esp32_signals'].spi_cs_signals
         ledc_route_signal = sys.modules['esp32_signals'].ledc_route_signal
+        out_sel_mask = sys.modules['esp32_signals'].out_sel_mask
     _signal_router = SignalRouter()
     # The routes the frontend has been told about, as `gpio_routing` events.
     # Kept apart from `_signal_router` on purpose: `_on_gpio_matrix` updates
@@ -1267,6 +1269,10 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
     _uart_tx_sig = uart_tx_signals(machine)
     _spi_unit_of = spi_units(machine)
     _spi_cs_sig = spi_cs_signals(machine)
+    # The FUNC_OUT_SEL field of a raw gpio_out_sel value (0x1FF as before on
+    # every chip but the C6, whose OEN_SEL bit 9 and OUT_INV_SEL bit 8 sit
+    # right above an 8-bit field).
+    _sel_mask = out_sel_mask(machine)
     # Pads the LEDC routing scan reads. 40 on every chip but the C6, as it has
     # always been; the C6's gpio_out_sel has 31 entries and a read past it
     # would be another block's memory.
@@ -1291,7 +1297,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             if not out_sel_ptr:
                 return None
             out_sel = (ctypes.c_uint32 * _GPIO_COUNT).from_address(out_sel_ptr)
-            unit = _uart_tx_sig.get(int(out_sel[pad]) & 0x1FF)
+            unit = _uart_tx_sig.get(int(out_sel[pad]) & _sel_mask)
         except Exception:  # noqa: BLE001 - an iothread callback never raises
             return None
         return _UART_NOT_ROUTED if unit is None else unit
@@ -1315,7 +1321,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             if not out_sel_ptr:
                 return None
             out_sel = (ctypes.c_uint32 * _GPIO_COUNT).from_address(out_sel_ptr)
-            unit = _i2c_sda_sig.get(int(out_sel[sda]) & 0x1FF)
+            unit = _i2c_sda_sig.get(int(out_sel[sda]) & _sel_mask)
         except Exception:  # noqa: BLE001 - an iothread callback never raises
             return None
         return _I2C_NOT_ROUTED if unit is None else unit
@@ -2167,8 +2173,9 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             sid_lo = signal_id & 0xFF
             routed = ledc_route_signal(machine, sid_lo)
             # "Plain GPIO" is 0x100 on the classic matrix, SIG_GPIO_OUT_IDX
-            # 128 on the C6.
-            if signal_id == 0x100 or (family == 'esp32c6' and signal_id == 0x80):
+            # 128 on the C6, compared on the masked field: IDF sets OEN_SEL
+            # (bit 9), so the C6 reports a plain pad as 0x280.
+            if signal_id == 0x100 or (family == 'esp32c6' and (signal_id & _sel_mask) == 0x80):
                 _signal_router.clear_routing(gpio)
             elif routed is not None:
                 _signal_router.update_routing(gpio, routed)
@@ -2399,7 +2406,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         out_sel = _read_out_sel()
         if out_sel is None:
             return None
-        return (int(out_sel[gpio]) & 0x1FF) in sigs
+        return (int(out_sel[gpio]) & _sel_mask) in sigs
 
     def _cs_signal_reaches_a_pad(unit: int, index: int) -> bool:
         """Does ANY pad carry this chip select? The peripheral asserts its CS
@@ -2414,7 +2421,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         out_sel = _read_out_sel()
         if out_sel is None:
             return True
-        return any((v & 0x1FF) in sigs for v in out_sel[:])
+        return any((v & _sel_mask) in sigs for v in out_sel[:])
 
     def _hw_cs_asserted(unit, index: int) -> bool:
         if unit is None:
