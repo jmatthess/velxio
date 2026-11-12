@@ -3,8 +3,9 @@ test_esp32c3_rust_emulation.py: the Phase 0 boot gate for Rust (esp-hal) on
 Velxio's ESP32-C3 emulator.
 
 It runs the seed template (backend/app/services/rust-template) through the
-production worker (esp32_worker.py, machine esp32c3-picsimlab, which always
-runs the C3 under `-icount 3`) and checks:
+production worker (esp32_worker.py, machine esp32c3-picsimlab; a Rust esp-hal
+image without line sensors runs with `-icount` off, see icount_shift_for_run)
+and checks:
 
   1. the image boots and prints the template's serial text on UART0;
   2. the LED (D10 = GPIO10) blinks at 2 Hz: >= 2 toggles, ~250 ms apart;
@@ -219,9 +220,9 @@ def run() -> Run:
     return r
 
 
-def test_runs_under_icount_3(run: Run) -> None:
+def test_runs_on_host_time(run: Run) -> None:
     args = next((line for line in run.stderr if 'QEMU args:' in line), '')
-    assert MACHINE in args and "'-icount', '3'" in args, args or run.stderr[:20]
+    assert MACHINE in args and "'-icount'" not in args, args or run.stderr[:20]
 
 
 def test_boots_and_prints(run: Run) -> None:

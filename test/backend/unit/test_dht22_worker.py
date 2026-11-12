@@ -344,6 +344,17 @@ class TestIcountPolicy(unittest.TestCase):
     def test_c3_always(self):
         self.assertEqual(icount_shift_for_run('esp32c3-picsimlab', True, [], False), ICOUNT_SHIFT_C3)
 
+    def test_c3_rust_runs_on_host_time(self):
+        self.assertIsNone(icount_shift_for_run('esp32c3-picsimlab', False, [], False, True))
+        self.assertIsNone(icount_shift_for_run('esp32c3-picsimlab', False,
+                                               [{'sensor_type': 'ssd1306', 'pin': 200}], False, True))
+
+    def test_c3_rust_with_line_sensor_keeps_icount(self):
+        self.assertEqual(icount_shift_for_run('esp32c3-picsimlab', False, self.DHT, False, True), ICOUNT_SHIFT_C3)
+
+    def test_rust_flag_does_not_touch_xtensa(self):
+        self.assertIsNone(icount_shift_for_run('esp32-picsimlab', False, self.DHT, False, True))
+
     def test_micropython_with_line_sensor(self):
         self.assertEqual(icount_shift_for_run('esp32-picsimlab', False, self.DHT, True), ICOUNT_SHIFT_LINE_SENSORS)
         self.assertEqual(icount_shift_for_run('esp32s3-picsimlab', False, [{'sensor_type': 'hc-sr04', 'pin': 5}], True), ICOUNT_SHIFT_LINE_SENSORS)

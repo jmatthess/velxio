@@ -657,16 +657,59 @@ LINE_MODEL_TYPES = ('dht22', 'dht11', 'hc-sr04', 'ir-nec', 'matrix-keypad')
 LINE_SENSOR_TYPES = ('dht22', 'dht11', 'hc-sr04', 'ir-nec')
 
 
+def _has_line_sensor(sensors: list) -> bool:
+    return any(str(s.get('sensor_type', '')) in LINE_SENSOR_TYPES for s in sensors)
+
+
+# A Rust esp-hal image on the C3 runs on host time. Its Delay and
+# Instant::now() busy-wait on SYSTIMER reads, and under -icount every MMIO
+# read in the middle of a translation block exits the block and replays it
+# (cpu_io_recompile), so this host managed ~10 M guest instructions/s in
+# that loop: at shift 3 (8 ns per instruction) a 500 ms busy-wait took
+# 6.3-7.3 s of wall time, shifts 4/5/6 scale it by exactly 1/2, 1/4, 1/8
+# (1.53 / 0.74 / 0.37 s per 250 ms), and shift=auto averages real time but
+# swings 180-370 ms per 250 ms period. With -icount off the busy-wait, the
+# SYSTIMER-alarm sleep and embassy all measure 250 ms +-1% and boot cleanly
+# (docs/BUILD-QEMU.md "Local patches", stage 2). Arduino/ESP-IDF images keep
+# shift 3: their delay() sleeps in the idle task, so they never paid this.
+# A Rust run with a line sensor keeps shift 3 too, so a pulse-timing driver
+# sees each GPIO read cost guest-microseconds, not a host callback.
 def icount_shift_for_run(machine: str, wifi_enabled: bool, sensors: list,
-                         firmware_is_upy: bool) -> int | None:
+                         firmware_is_upy: bool,
+                         firmware_is_rust: bool = False) -> int | None:
     """The `-icount` shift for this run, or None to leave guest time on host time."""
     if 'c3' in machine:
+        if firmware_is_rust and not _has_line_sensor(sensors):
+            return None
         return ICOUNT_SHIFT_C3
     if wifi_enabled or not firmware_is_upy:
         return None
-    if not any(str(s.get('sensor_type', '')) in LINE_SENSOR_TYPES for s in sensors):
+    if not _has_line_sensor(sensors):
         return None
     return ICOUNT_SHIFT_LINE_SENSORS
+
+
+# Exported by a libqemu-riscv32 whose C3 interrupt matrix reports
+# INTR_STATUS_0/1 and whose GPIO block latches GPIO_STATUS (docs/qemu-patches).
+C3_INTR_STATUS_CAP = 'velxio_cap_c3_intr_status'
+
+
+def lib_has_c3_intr_status(lib) -> bool:
+    """True when the loaded libqemu can run esp-hal interrupt handlers on the C3."""
+    try:
+        getattr(lib, C3_INTR_STATUS_CAP)
+    except AttributeError:
+        return False
+    return True
+
+
+def c3_rust_capability_warning(machine: str, firmware_is_rust: bool, lib) -> str | None:
+    """One-line warning for a Rust run on a C3 library without the interrupt fix."""
+    if 'c3' not in machine or not firmware_is_rust or lib_has_c3_intr_status(lib):
+        return None
+    return ('warning: this libqemu-riscv32 lacks ' + C3_INTR_STATUS_CAP + ': esp-hal '
+            'interrupt handlers and embassy will hang or storm; rebuild it with '
+            'docs/qemu-patches (docs/BUILD-QEMU.md, "Local patches")')
 
 
 def main() -> None:  # noqa: C901  (complexity OK for inline worker)
@@ -823,7 +866,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         # at the top of the file.
         try:
             from app.services.esp32_flash_image import (  # type: ignore[import-not-found]
-                firmware_is_micropython, pad_to_flash_size)
+                firmware_is_esp_hal, firmware_is_micropython, pad_to_flash_size)
         except ImportError:
             import importlib.util as _ilu, pathlib as _pl
             _spec = _ilu.spec_from_file_location(
@@ -834,8 +877,13 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             _spec.loader.exec_module(_mod)  # type: ignore[union-attr]
             pad_to_flash_size = _mod.pad_to_flash_size
             firmware_is_micropython = _mod.firmware_is_micropython
+            firmware_is_esp_hal = _mod.firmware_is_esp_hal
         fw_bytes = pad_to_flash_size(base64.b64decode(firmware_b64))
         firmware_is_upy = firmware_is_micropython(fw_bytes)
+        firmware_is_rust = firmware_is_esp_hal(fw_bytes)
+        _cap_warning = c3_rust_capability_warning(machine, firmware_is_rust, lib)
+        if _cap_warning:
+            _log(_cap_warning)
         tmp = tempfile.NamedTemporaryFile(suffix='.bin', delete=False)
         tmp.write(fw_bytes)
         tmp.close()
@@ -872,7 +920,11 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
     # Deterministic instruction counting for stable timers. Always on for the
     # ESP32-C3 (RISC-V needs deterministic timing to boot); on the Xtensa
     # machines only for the runs that need it, see icount_shift_for_run().
-    icount_shift = icount_shift_for_run(machine, wifi_enabled, initial_sensors, firmware_is_upy)
+    icount_shift = icount_shift_for_run(machine, wifi_enabled, initial_sensors, firmware_is_upy,
+                                        firmware_is_rust)
+    if 'c3' in machine and icount_shift is None:
+        _log('-icount off: Rust esp-hal image, guest time is host time '
+             '(busy-wait Delay/Instant run at real speed)')
     if icount_shift is not None:
         args_list.extend([b'-icount', str(icount_shift).encode()])
         if 'c3' not in machine:
