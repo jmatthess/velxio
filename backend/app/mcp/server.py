@@ -18,10 +18,15 @@ Transport:
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import binascii
 import json
+import os
 import sys
 from typing import Annotated, Any
 
+import httpx
 from mcp.server.fastmcp import FastMCP
 
 from app.mcp.wokwi import (
@@ -60,8 +65,19 @@ async def compile_project(
     board: Annotated[
         str,
         "Arduino board FQBN, e.g. 'arduino:avr:uno' or 'rp2040:rp2040:rpipico'. "
-        "Defaults to 'arduino:avr:uno'.",
+        "Defaults to 'arduino:avr:uno' (for language='rust' the default "
+        "becomes 'esp32:esp32:esp32c3').",
     ] = "arduino:avr:uno",
+    language: Annotated[
+        str,
+        "'arduino' (default) or 'rust'. Rust builds an esp-hal (no_std) cargo "
+        "project for ESP32-C3/C6: files use folder paths (Cargo.toml, "
+        "src/bin/main.rs, ...).",
+    ] = "arduino",
+    rust_chip: Annotated[
+        str | None,
+        "Rust only: 'esp32c3' or 'esp32c6' to override the board's chip.",
+    ] = None,
 ) -> dict[str, Any]:
     """
     Compile one or more Arduino sketch files and return the compiled artifact.
@@ -75,6 +91,12 @@ async def compile_project(
       - stdout (str)
       - stderr (str)
       - error (str | null)
+
+    With language='rust' the build runs on the local Velxio backend and the
+    result is compile-only: success, error, error_kind, diagnostics (list of
+    {file, line, col, end_line, end_col, level, code, message}), stderr (the
+    rendered rustc messages), a stdout tail and image_size in bytes. The image
+    itself is not returned; run it from the Velxio editor.
     """
     for f in files:
         if "name" not in f or "content" not in f:
@@ -85,6 +107,19 @@ async def compile_project(
                 "stderr": "",
             }
 
+    lang = (language or "arduino").strip().lower()
+    if lang == "rust":
+        if board == "arduino:avr:uno":
+            board = "esp32:esp32:esp32c3"
+        return await _compile_rust_via_backend(files, board, rust_chip)
+    if lang != "arduino":
+        return {
+            "success": False,
+            "error": f"Unsupported language {language!r}; use 'arduino' or 'rust'.",
+            "stdout": "",
+            "stderr": "",
+        }
+
     try:
         result = await _arduino.compile(files, board)
         return result
@@ -94,6 +129,100 @@ async def compile_project(
             "error": str(exc),
             "stdout": "",
             "stderr": "",
+        }
+
+
+# ---------------------------------------------------------------------------
+# Rust: through the running backend
+# ---------------------------------------------------------------------------
+#
+# The Rust lane (cargo, the per-chip workspaces and their locks) lives in the
+# FastAPI process. Going through its HTTP API, instead of calling the compiler
+# here, keeps one lock per chip workspace even when the MCP server runs as a
+# separate `docker exec` process, and reuses the build queue and the cache.
+
+VELXIO_API_BASE = os.environ.get("VELXIO_API_BASE", "http://127.0.0.1:8001")
+RUST_POLL_INTERVAL_S = 1.0
+RUST_POLL_TIMEOUT_S = 900.0
+_STDOUT_TAIL_CHARS = 4000
+
+
+def _rust_summary(result: dict[str, Any]) -> dict[str, Any]:
+    image_b64 = result.get("binary_content") or ""
+    try:
+        image_size = len(base64.b64decode(image_b64)) if image_b64 else 0
+    except (binascii.Error, ValueError):
+        image_size = 0
+    stdout = result.get("stdout") or ""
+    return {
+        "success": bool(result.get("success")),
+        "error": result.get("error"),
+        "error_kind": result.get("error_kind"),
+        "diagnostics": result.get("diagnostics") or [],
+        "stderr": result.get("stderr") or "",
+        "stdout": stdout[-_STDOUT_TAIL_CHARS:],
+        "image_size": image_size,
+        "binary_type": result.get("binary_type"),
+    }
+
+
+async def _compile_rust_via_backend(
+    files: list[dict[str, str]], board: str, rust_chip: str | None
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "files": [{"name": f["name"], "content": f["content"]} for f in files],
+        "board_fqbn": board,
+        "language": "rust",
+        "initiated_by": "agent",
+    }
+    if rust_chip:
+        body["rust_chip"] = rust_chip
+    base = VELXIO_API_BASE.rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(f"{base}/api/compile/start", json=body)
+            if resp.status_code >= 400:
+                try:
+                    detail = resp.json()
+                except ValueError:
+                    detail = {"error": resp.text[:500]}
+                if isinstance(detail, dict) and "success" in detail:
+                    return _rust_summary(detail)
+                return {
+                    "success": False,
+                    "error": f"compile/start failed (HTTP {resp.status_code}): {detail}",
+                    "stdout": "", "stderr": "", "diagnostics": [], "image_size": 0,
+                }
+            job_id = resp.json()["job_id"]
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + RUST_POLL_TIMEOUT_S
+            while True:
+                status = await client.get(f"{base}/api/compile/status/{job_id}")
+                status.raise_for_status()
+                data = status.json()
+                state = data.get("state")
+                if state == "done":
+                    return _rust_summary(data.get("result") or {})
+                if state == "error":
+                    return {
+                        "success": False,
+                        "error": data.get("error") or "compile job failed",
+                        "stdout": (data.get("stdout") or "")[-_STDOUT_TAIL_CHARS:],
+                        "stderr": "", "diagnostics": [], "image_size": 0,
+                    }
+                if loop.time() > deadline:
+                    return {
+                        "success": False,
+                        "error": f"timed out after {int(RUST_POLL_TIMEOUT_S)} s waiting for the build",
+                        "stdout": (data.get("stdout") or "")[-_STDOUT_TAIL_CHARS:],
+                        "stderr": "", "diagnostics": [], "image_size": 0,
+                    }
+                await asyncio.sleep(RUST_POLL_INTERVAL_S)
+    except httpx.HTTPError as exc:
+        return {
+            "success": False,
+            "error": f"could not reach the Velxio backend at {base}: {exc}",
+            "stdout": "", "stderr": "", "diagnostics": [], "image_size": 0,
         }
 
 
