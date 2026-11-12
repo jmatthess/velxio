@@ -35,11 +35,17 @@ services:
       # to disable without rebuilding the image (fallback to per-compile
       # tempfile.TemporaryDirectory behaviour).
       - VELXIO_PERSISTENT_BUILD_DIR=1
+      # Rust (esp-hal) build lane for ESP32-C3/C6. It runs the project's
+      # build.rs and proc-macros as root, so it is enabled only here, with
+      # the port bound to 127.0.0.1 above. Unset/0 = Rust compiles refused.
+      - VELXIO_RUST_ENABLE=1
     volumes:
       - ./data:/app/data
       - arduino-libs:/root/.arduino15
       - ccache:/var/cache/ccache
       - velxio-build:/var/lib/velxio-build
+      # cargo registry + git cache, so crates download once
+      - cargo-cache:/var/cache/cargo
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost/health"]
       interval: 30s
@@ -51,3 +57,4 @@ volumes:
   arduino-libs:
   ccache:
   velxio-build:
+  cargo-cache:

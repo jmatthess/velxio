@@ -6474,8 +6474,13 @@ class ESPIDFCompiler:
             if flags['cdc_on_boot']:
                 # USB_MODE is FORCED to 1 (HWCDC over USB-Serial-JTAG, the
                 # boards.txt "USBMode=hwcdc" menu choice) even when the board's
-                # default is 0 (USB-OTG/TinyUSB): the engine models the
-                # Serial-JTAG console; the OTG device stack it does not.
+                # default is 0 (USB-OTG/TinyUSB): the OTG device stack does
+                # not run at all in the engine, HWCDC at least initialises.
+                # Do NOT read this as "Serial-JTAG output reaches the serial
+                # monitor": with the OSS esp32_worker + libqemu-riscv32 build
+                # it does not. Rust Phase 0 (2026-11-12) ran an XIAO_ESP32C3
+                # sketch printing through `Serial` (HWCDC) and got no uart_tx
+                # events at all; only UART0 (`Serial0`) output appeared.
                 board_cmake_lines.append(
                     'add_compile_definitions(ARDUINO_USB_CDC_ON_BOOT=1 ARDUINO_USB_MODE=1)'
                 )

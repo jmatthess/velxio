@@ -414,3 +414,146 @@ class TestRunProject:
                 files=[{"name": "sketch.ino", "content": "bad code{{{"}]
             )
         assert result["simulation_ready"] is False
+
+
+# ---------------------------------------------------------------------------
+# compile_project(language="rust"): through the backend's HTTP API
+# ---------------------------------------------------------------------------
+
+import base64  # noqa: E402
+
+import httpx  # noqa: E402
+
+import app.mcp.server as mcp_server  # noqa: E402
+
+RUST_FILES = [
+    {"name": "Cargo.toml", "content": "[package]\nname = \"x\"\n"},
+    {"name": "src/bin/main.rs", "content": "fn main(){}"},
+]
+
+
+def _patch_backend(handler):
+    """Route the MCP server's httpx client to `handler` instead of the network."""
+    real = httpx.AsyncClient
+
+    def factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real(*args, **kwargs)
+
+    return patch.object(mcp_server.httpx, "AsyncClient", side_effect=factory)
+
+
+class TestCompileProjectRust:
+    @pytest.mark.asyncio
+    async def test_posts_start_polls_status_and_drops_the_image(self):
+        seen: list = []
+        polls = {"n": 0}
+        image = b"\x01" * 1234
+        diag = [{"file": "src/bin/main.rs", "line": 1, "col": 1, "end_line": 1, "end_col": 2,
+                 "level": "warning", "code": "unused", "message": "m"}]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content) if request.content else None
+            seen.append((request.method, request.url.path, body))
+            if request.url.path == "/api/compile/start":
+                return httpx.Response(200, json={"job_id": "j1"})
+            polls["n"] += 1
+            if polls["n"] < 2:
+                return httpx.Response(200, json={"state": "running", "started_at": 0, "stdout": "Compiling"})
+            return httpx.Response(200, json={"state": "done", "started_at": 0, "result": {
+                "success": True, "binary_content": base64.b64encode(image).decode(),
+                "binary_type": "bin", "stdout": "   Compiling x\n    Finished\n",
+                "stderr": "warning: m\n", "error": None, "error_kind": None, "diagnostics": diag,
+            }})
+
+        with _patch_backend(handler), patch.object(mcp_server, "RUST_POLL_INTERVAL_S", 0):
+            result = await compile_project(files=RUST_FILES, language="rust", rust_chip="esp32c6")
+
+        assert result["success"] is True
+        assert result["image_size"] == 1234
+        assert result["diagnostics"] == diag
+        assert "binary_content" not in result
+        assert "Finished" in result["stdout"]
+        method, path, body = seen[0]
+        assert (method, path) == ("POST", "/api/compile/start")
+        assert body["language"] == "rust"
+        assert body["rust_chip"] == "esp32c6"
+        # Left at the Arduino default, the board becomes the C3.
+        assert body["board_fqbn"] == "esp32:esp32:esp32c3"
+        assert body["initiated_by"] == "agent"
+        assert len(seen) == 3
+        assert all(p == "/api/compile/status/j1" for _m, p, _b in seen[1:])
+
+    @pytest.mark.asyncio
+    async def test_failure_returns_diagnostics_and_kind(self):
+        diag = [{"file": "src/bin/main.rs", "line": 53, "col": 20, "end_line": 53, "end_col": 26,
+                 "level": "error", "code": "E0308", "message": "mismatched types"}]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/start"):
+                assert json.loads(request.content)["board_fqbn"] == "esp32:esp32:XIAO_ESP32C3"
+                return httpx.Response(200, json={"job_id": "j2"})
+            return httpx.Response(200, json={"state": "done", "started_at": 0, "result": {
+                "success": False, "binary_content": None, "stdout": "", "stderr": "error[E0308]\n",
+                "error": "cargo build failed (1 error)", "error_kind": "compile_error",
+                "diagnostics": diag,
+            }})
+
+        with _patch_backend(handler):
+            result = await compile_project(files=RUST_FILES, board="esp32:esp32:XIAO_ESP32C3",
+                                           language="rust")
+        assert result["success"] is False
+        assert result["error_kind"] == "compile_error"
+        assert result["diagnostics"] == diag
+        assert result["image_size"] == 0
+
+    @pytest.mark.asyncio
+    async def test_refusal_body_is_summarised(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(422, json={"success": False, "stderr": "", "error": "refused"})
+
+        with _patch_backend(handler):
+            result = await compile_project(files=RUST_FILES, language="rust")
+        assert result["success"] is False
+        assert result["error"] == "refused"
+
+    @pytest.mark.asyncio
+    async def test_backend_down(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("refused", request=request)
+
+        with _patch_backend(handler):
+            result = await compile_project(files=RUST_FILES, language="rust")
+        assert result["success"] is False
+        assert "could not reach" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_rust_never_calls_arduino_cli(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/start"):
+                return httpx.Response(200, json={"job_id": "j3"})
+            return httpx.Response(200, json={"state": "error", "started_at": 0, "error": "boom"})
+
+        with _patch_backend(handler), patch(
+            "app.mcp.server._arduino.compile", new=AsyncMock()
+        ) as arduino:
+            result = await compile_project(files=RUST_FILES, language="rust")
+        arduino.assert_not_called()
+        assert result["success"] is False
+        assert result["error"] == "boom"
+
+    @pytest.mark.asyncio
+    async def test_unknown_language(self):
+        result = await compile_project(files=RUST_FILES, language="zig")
+        assert result["success"] is False
+        assert "zig" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_default_language_is_unchanged(self):
+        with patch("app.mcp.server._arduino.compile",
+                   new=AsyncMock(return_value={"success": True, "hex_content": ":00"})) as arduino, \
+                patch.object(mcp_server.httpx, "AsyncClient") as client:
+            result = await compile_project(files=[{"name": "sketch.ino", "content": "x"}])
+        arduino.assert_awaited_once()
+        client.assert_not_called()
+        assert result["hex_content"] == ":00"

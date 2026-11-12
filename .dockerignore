@@ -51,3 +51,8 @@ LICENSE
 
 # Logs
 *.log
+
+# Rust seed template: the Phase 0 notes are documentation, and a local
+# `cargo build` in the template must not ship its target dir.
+backend/app/services/rust-template/PHASE0.md
+backend/app/services/rust-template/target/
