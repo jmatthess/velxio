@@ -154,6 +154,69 @@ RUN mkdir -p /root/.espressif/tools/mkspiffs/0.2.3/mkspiffs \
  && rm -rf /tmp/mkspiffs.tgz /tmp/mkspiffs-0.2.3-arduino-esp32-linux64
 
 
+# ---- Stage 0c: Rust toolchain for the esp-hal build lane ----
+# rustup with the pinned stable (minimal profile: rustc, cargo, rust-std) and
+# the two RISC-V ESP32 targets: riscv32imc (C3) and riscv32imac (C6). No
+# rust-src: esp-generate's `[unstable] build-std` is ignored on stable and the
+# prebuilt core from rust-std is used (rust-template/PHASE0.md, step 0 (a)).
+#
+# espflash is NOT installed with cargo-binstall: binstall has no way to pin a
+# checksum, so it is the same GitHub release asset binstall would fetch,
+# downloaded directly and checked against the sha256 GitHub publishes for it.
+# The musl build is used: it is static (no libudev), and the backend only
+# runs `espflash save-image`, which never opens a serial port.
+#
+# Debian 13, the same base as the runtime stage (python:3.12-slim).
+FROM debian:trixie-slim AS rust-builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl ca-certificates unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG RUSTUP_VERSION=1.29.3
+# rustup-init sha256 from static.rust-lang.org/rustup/archive/<ver>/<triple>/rustup-init.sha256
+ARG RUSTUP_INIT_SHA256_AMD64=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+ARG RUSTUP_INIT_SHA256_ARM64=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
+ARG RUST_TOOLCHAIN=1.99.1
+ARG ESPFLASH_VERSION=4.7.0
+# sha256 of espflash-<triple>.zip as listed on the v4.7.0 GitHub release.
+ARG ESPFLASH_SHA256_AMD64=a9bf20c76ab42d0d4330bbc33707c4424d5541f5129149d889dbfa8dab476910
+ARG ESPFLASH_SHA256_ARM64=a2081c002f6050a287007a93ba01cdd4c9d111181b69d5ddf7bdb71d33841c65
+
+ENV RUSTUP_HOME=/root/.rustup \
+    CARGO_HOME=/root/.cargo
+
+RUN set -eu; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+      amd64) host=x86_64-unknown-linux-gnu; rsha="$RUSTUP_INIT_SHA256_AMD64"; \
+             eftriple=x86_64-unknown-linux-musl; efsha="$ESPFLASH_SHA256_AMD64" ;; \
+      arm64) host=aarch64-unknown-linux-gnu; rsha="$RUSTUP_INIT_SHA256_ARM64"; \
+             eftriple=aarch64-unknown-linux-musl; efsha="$ESPFLASH_SHA256_ARM64" ;; \
+      *) echo "[rust] unsupported arch $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/rustup-init \
+      "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${host}/rustup-init"; \
+    echo "${rsha}  /tmp/rustup-init" | sha256sum -c -; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --no-modify-path --profile minimal \
+      --default-toolchain "${RUST_TOOLCHAIN}"; \
+    rm -f /tmp/rustup-init; \
+    /root/.cargo/bin/rustup target add --toolchain "${RUST_TOOLCHAIN}" \
+      riscv32imc-unknown-none-elf riscv32imac-unknown-none-elf; \
+    curl -fsSL -o /tmp/espflash.zip \
+      "https://github.com/esp-rs/espflash/releases/download/v${ESPFLASH_VERSION}/espflash-${eftriple}.zip"; \
+    echo "${efsha}  /tmp/espflash.zip" | sha256sum -c -; \
+    mkdir -p /tmp/espflash; \
+    unzip -q /tmp/espflash.zip -d /tmp/espflash; \
+    install -m 0755 "$(find /tmp/espflash -type f -name espflash | head -n1)" /root/.cargo/bin/espflash; \
+    rm -rf /tmp/espflash /tmp/espflash.zip; \
+    /root/.cargo/bin/cargo --version; \
+    /root/.cargo/bin/rustup target list --installed --toolchain "${RUST_TOOLCHAIN}"; \
+    /root/.cargo/bin/espflash --version | grep -F "${ESPFLASH_VERSION}"; \
+    rm -rf /root/.rustup/downloads /root/.rustup/tmp /root/.cargo/registry
+
+
 # ---- Stage 1: Build frontend and third-party ----
 FROM node:20 AS frontend-builder
 
@@ -212,6 +275,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     ccache \
     sdcc \
+    # Host linker for Rust build scripts and proc-macros (the Rust lane):
+    # without it every esp-hal build dies at "linker `cc` not found".
+    gcc \
+    libc6-dev \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir packaging
@@ -270,8 +337,14 @@ RUN mkdir -p /app/data
 COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy backend application code
+# Copy backend application code. This includes app/services/rust-template/
+# (the Rust seed project, read by tests and the template regen script);
+# its PHASE0.md notes are left out by .dockerignore.
 COPY backend/app/ ./app/
+
+# MCP stdio entry point: `docker exec -i velxio-dev python /app/mcp_server.py`
+# (docs/MCP.md). It imports app.mcp.server from /app.
+COPY backend/mcp_server.py ./mcp_server.py
 
 # The custom-chip SDK header. chip_compile.py passes this directory to clang
 # as -I, and reports available:false without it, so a chip that includes
@@ -383,6 +456,19 @@ ENV CCACHE_COMPRESS=1
 ENV CCACHE_COMPRESSLEVEL=6
 RUN mkdir -p /var/cache/ccache /var/lib/velxio-build /root/Arduino
 
+# ── Rust (esp-hal) build lane ───────────────────────────────────────────────
+# rustup proxies + espflash in /root/.cargo/bin, toolchains in /root/.rustup.
+# entrypoint.sh appends /root/.cargo/bin to PATH AFTER sourcing IDF's
+# export.sh, so IDF's tools keep priority and `cc` stays /usr/bin/cc. The lane
+# itself stays off unless VELXIO_RUST_ENABLE=1 (rust_compiler.py).
+# CARGO_HOME (crate registry + git checkouts) is a volume, separate from the
+# toolchain, so a crate cache survives image rebuilds.
+COPY --from=rust-builder /root/.cargo/bin /root/.cargo/bin
+COPY --from=rust-builder /root/.rustup /root/.rustup
+ENV RUSTUP_HOME=/root/.rustup
+ENV CARGO_HOME=/var/cache/cargo
+RUN mkdir -p /var/cache/cargo
+
 # ── Persistent paths ────────────────────────────────────────────────────────
 # Declaring these as VOLUMEs means `docker run` (without explicit -v) creates
 # anonymous volumes for them — they survive `docker stop`/`docker start` and
@@ -399,7 +485,9 @@ RUN mkdir -p /var/cache/ccache /var/lib/velxio-build /root/Arduino
 # /root/Arduino        — Library Manager-installed Arduino libraries
 # /var/cache/ccache    — ccache cache (ESP-IDF compiles)
 # /var/lib/velxio-build — persistent ESP-IDF build dir (one subdir per target)
-VOLUME ["/app/data", "/root/.arduino15", "/root/Arduino", "/var/cache/ccache", "/var/lib/velxio-build"]
+#                         and the Rust workspaces (rust-<chip>/project, /target)
+# /var/cache/cargo     — cargo registry + git cache (Rust lane)
+VOLUME ["/app/data", "/root/.arduino15", "/root/Arduino", "/var/cache/ccache", "/var/lib/velxio-build", "/var/cache/cargo"]
 
 # Recreate the IDF v5.5 Python env with THIS stage's python. The
 # espidf-builder created it with its own python (3.10) and a venv's

@@ -98,6 +98,16 @@ else
     fi
 fi
 
+# Rust (esp-hal) toolchain: appended AFTER the IDF export above so IDF's
+# tools keep priority and `cc` still resolves to /usr/bin/cc. The backend's
+# Rust lane is gated separately by VELXIO_RUST_ENABLE=1.
+if [ -d /root/.cargo/bin ]; then
+    export PATH="$PATH:/root/.cargo/bin"
+    export RUSTUP_HOME="${RUSTUP_HOME:-/root/.rustup}"
+    export CARGO_HOME="${CARGO_HOME:-/var/cache/cargo}"
+    mkdir -p "$CARGO_HOME"
+fi
+
 # Start FastAPI backend in the background on port 8001
 echo "🚀 Starting Velxio Backend..."
 uvicorn app.main:app --host 127.0.0.1 --port 8001 &
