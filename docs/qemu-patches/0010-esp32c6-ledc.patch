@@ -7,7 +7,7 @@ from 83a944ce + docs/qemu-patches (0001-0010, in order).
 Origin: Velxio
 Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
 
-From 1f6376bc3dcc6a952c977da33b6fe68f7d3af088 Mon Sep 17 00:00:00 2001
+From f642f210017e6ff3d715a01ffc13fb777b35e05b Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 17:42:46 +0000
 Subject: [PATCH] hw/misc/esp32c6_ledc: LEDC for esp32c6-picsimlab
@@ -17,8 +17,12 @@ interrupt source 45, per ESP-IDF v5.5 soc/esp32c6 ledc_reg.h. It is a new
 device, not the C3 model: the C6 timer has a 5-bit DUTY_RES and CLK_DIV at
 bit 5, the duty is 25 bits, LEDC_CONF moved to 0x1F0, the function clock is
 selected in PCR_LEDC_SCLK_CONF (PCR + 0x38), and each channel has a 16-range
-gamma (fade) RAM. Every register reads back; the gamma RAM is plain storage;
-DUTY_START clears itself and raises DUTY_CHNG_END.
+gamma (fade) RAM. Every register reads back; the gamma RAM is plain storage.
+DUTY_START clears itself, takes DUTY and moves it at once to the end of the
+fade the gamma RAM programs (SCALE x DUTY_NUM up or down per range, for
+GAMMA_ENTRY_NUM ranges); DUTY_R reads that duty back and DUTY_CHNG_END is
+raised, so IDF's fade ISR sees the target reached and stops (ledcFade()
+ends on its target at once).
 
 The PCR model drops writes, and IDF aborts in ledc_ll_get_slow_clk_sel()
 when PCR_LEDC_SCLK_SEL reads 0, so the LEDC device owns that one register
@@ -29,26 +33,26 @@ The host sees the LEDC as it sees the C3 one: the exact duty in percent in
 a float[16] table (qemu_picsimlab_get_internals(6), channels 0-5), then
 picsimlab_dir_pin(-1, 0x5000 | ch << 8 | percent) through the GPIO sync
 line; get_internals(4) and (5) return the channel CONF0 values and the timer
-frequencies. The duty is DUTY / 2^DUTY_RES of the channel timer while
+frequencies. The duty is DUTY_R / 2^DUTY_RES of the channel timer while
 SIG_OUT_EN is set, the idle level (0 or 100 %) otherwise, and the line is
-raised when it changes. Arduino-ESP32 3.x ledcWrite / analogWrite and
+raised when it changes. The duty is the one taken at DUTY_START (DUTY_R). Arduino-ESP32 3.x ledcWrite / analogWrite and
 ESP32Servo report the duty they program (25/50/75/100 %, a 1.5 ms pulse at
 50 Hz as 7.5 %), and ledcReadFreq() reads back 5000 Hz.
 ---
- hw/misc/esp32c6_ledc.c         | 340 +++++++++++++++++++++++++++++++++
+ hw/misc/esp32c6_ledc.c         | 363 +++++++++++++++++++++++++++++++++
  hw/misc/meson.build            |   1 +
  hw/riscv/esp32c6_picsimlab.c   |  30 ++-
- include/hw/misc/esp32c6_ledc.h |  98 ++++++++++
- 4 files changed, 465 insertions(+), 4 deletions(-)
+ include/hw/misc/esp32c6_ledc.h | 108 ++++++++++
+ 4 files changed, 498 insertions(+), 4 deletions(-)
  create mode 100644 hw/misc/esp32c6_ledc.c
  create mode 100644 include/hw/misc/esp32c6_ledc.h
 
 diff --git a/hw/misc/esp32c6_ledc.c b/hw/misc/esp32c6_ledc.c
 new file mode 100644
-index 0000000..60a88eb
+index 0000000..1e236cd
 --- /dev/null
 +++ b/hw/misc/esp32c6_ledc.c
-@@ -0,0 +1,340 @@
+@@ -0,0 +1,363 @@
 +/*
 + * ESP32-C6 LED PWM controller (LEDC)
 + *
@@ -67,12 +71,15 @@ index 0000000..60a88eb
 + * duty[ch] (qemu_picsimlab_get_internals(6), float[16]) and then the
 + * "esp32c6_ledc_sync" line raised with 0x5000 | ch << 8 | integer percent
 + * (picsimlab_dir_pin(-1, ...) on the host). The duty is
-+ * DUTY / 2^DUTY_RES of the channel's timer while SIG_OUT_EN is set, and the
++ * DUTY_R / 2^DUTY_RES of the channel's timer while SIG_OUT_EN is set, and the
 + * idle level (0 or 100 %) while it is not. The line is raised whenever that
-+ * value changes: after a DUTY, CONF0, CONF1, timer or clock write. A fade
-+ * jumps to its programmed start duty, and DUTY_CHNG_END is raised at once
-+ * when DUTY_START is written, so a driver waiting for the fade end does not
-+ * hang.
++ * value changes: after a DUTY_START, CONF0, timer or clock write. DUTY_R is
++ * the duty the channel runs with: DUTY, taken when DUTY_START is written and
++ * moved at once to the end of the fade the gamma RAM programs (start plus or
++ * minus SCALE x DUTY_NUM for each of the GAMMA_ENTRY_NUM ranges), and
++ * DUTY_CHNG_END is raised then. IDF's fade ISR reads DUTY_R back, sees the
++ * target reached and stops, so ledcFade() and ledc_set_fade_*() end at once
++ * on the target instead of stepping.
 + *
 + * Copyright (c) 2026 Velxio local patch
 + *
@@ -150,8 +157,8 @@ index 0000000..60a88eb
 +        return 0.0f;
 +    }
 +
-+    /* DUTY holds the duty << 4 (4 fractional bits); the period is 2^res */
-+    uint32_t duty = FIELD_EX32(ledc_reg(s, base + A_C6LEDC_CH0_DUTY), C6LEDC_CH0_DUTY, DUTY);
++    /* The running duty is << 4 (4 fractional bits); the period is 2^res */
++    uint32_t duty = s->cur_duty[ch];
 +    double pct = 100.0 * (double) duty / (16.0 * (double) (1u << res));
 +    return pct > 100.0 ? 100.0f : (float) pct;
 +}
@@ -166,6 +173,25 @@ index 0000000..60a88eb
 +            qemu_set_irq(s->ledc_sync[0], 0x5000 | (ch << 8) | (pct & 0xFF));
 +        }
 +    }
++}
++
++/* DUTY moved by the fade the gamma RAM holds: GAMMA_ENTRY_NUM ranges of
++ * DUTY_NUM steps of SCALE, up or down (DUTY_INC). A plain duty change is one
++ * range with SCALE 0. */
++static uint32_t esp32c6_ledc_fade_end(Esp32C6LEDCState *s, int ch)
++{
++    int64_t duty = FIELD_EX32(ledc_reg(s, ch * ESP32C6_LEDC_CH_STRIDE + A_C6LEDC_CH0_DUTY),
++                              C6LEDC_CH0_DUTY, DUTY);
++    uint32_t ranges = ledc_reg(s, A_C6LEDC_CH0_GAMMA_CONF + 4 * ch) & 0x1F;
++
++    ranges = MIN(MAX(ranges, 1), ESP32C6_LEDC_GAMMA_RANGES);
++    for (uint32_t i = 0; i < ranges; i++) {
++        uint32_t e = s->gamma_ram[ch][i];
++        int64_t delta = (int64_t) ESP32C6_LEDC_GAMMA_SCALE(e) * ESP32C6_LEDC_GAMMA_NUM(e) * 16;
++        duty += ESP32C6_LEDC_GAMMA_INC(e) ? delta : -delta;
++        duty = MIN(MAX(duty, 0), (int64_t) R_C6LEDC_CH0_DUTY_DUTY_MASK);
++    }
++    return duty;
 +}
 +
 +static uint64_t esp32c6_ledc_read(void *opaque, hwaddr addr, unsigned int size)
@@ -193,12 +219,11 @@ index 0000000..60a88eb
 +        break;
 +    }
 +
-+    /* Channel DUTY_R: the duty the channel runs with now (the fade is not
-+     * stepped, so the programmed one) */
++    /* Channel DUTY_R: the duty the channel runs with now (a fade is at its
++     * end already) */
 +    if (addr < ESP32C6_LEDC_CHANNEL_CNT * ESP32C6_LEDC_CH_STRIDE &&
 +        (addr % ESP32C6_LEDC_CH_STRIDE) == A_C6LEDC_CH0_DUTY_R) {
-+        hwaddr base = addr - A_C6LEDC_CH0_DUTY_R;
-+        return FIELD_EX32(ledc_reg(s, base + A_C6LEDC_CH0_DUTY), C6LEDC_CH0_DUTY, DUTY);
++        return s->cur_duty[addr / ESP32C6_LEDC_CH_STRIDE];
 +    }
 +
 +    return ledc_reg(s, addr);
@@ -230,8 +255,9 @@ index 0000000..60a88eb
 +            break;
 +        case A_C6LEDC_CH0_CONF1:
 +            if (FIELD_EX32(v, C6LEDC_CH0_CONF1, DUTY_START)) {
-+                /* The new duty (and fade) is taken at once: DUTY_START
++                /* The new duty and its fade are taken at once: DUTY_START
 +                 * clears itself and the fade ends */
++                s->cur_duty[ch] = esp32c6_ledc_fade_end(s, ch);
 +                v = FIELD_DP32(v, C6LEDC_CH0_CONF1, DUTY_START, 0);
 +                s->regs[A_C6LEDC_INT_RAW / 4] |=
 +                    1u << (ESP32C6_LEDC_INT_DUTY_CHNG_END_SHIFT + ch);
@@ -346,6 +372,7 @@ index 0000000..60a88eb
 +    memset(s->channel_conf0_reg, 0, sizeof(s->channel_conf0_reg));
 +    memset(s->freq, 0, sizeof(s->freq));
 +    memset(s->duty, 0, sizeof(s->duty));
++    memset(s->cur_duty, 0, sizeof(s->cur_duty));
 +    s->regs[A_C6LEDC_DATE / 4] = ESP32C6_LEDC_DATE_DEFAULT;
 +    s->sclk_conf = ESP32C6_PCR_LEDC_SCLK_RESET;
 +    qemu_irq_lower(s->irq);
@@ -495,10 +522,10 @@ index 7c1d4fe..bc745ee 100644
      if (pinmap) {
 diff --git a/include/hw/misc/esp32c6_ledc.h b/include/hw/misc/esp32c6_ledc.h
 new file mode 100644
-index 0000000..9e99303
+index 0000000..19c33cd
 --- /dev/null
 +++ b/include/hw/misc/esp32c6_ledc.h
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,108 @@
 +/*
 + * ESP32-C6 LED PWM controller (LEDC), low-speed channels only
 + *
@@ -544,6 +571,9 @@ index 0000000..9e99303
 +    uint32_t regs[ESP32C6_LEDC_REGS_SIZE / 4];
 +    uint32_t gamma_ram[ESP32C6_LEDC_CHANNEL_CNT][ESP32C6_LEDC_GAMMA_RANGES];
 +    uint32_t sclk_conf;
++    /* The duty each channel runs with (DUTY_R, << 4): DUTY taken at
++     * DUTY_START, moved to the end of the programmed fade */
++    uint32_t cur_duty[ESP32C6_LEDC_CHANNEL_CNT];
 +
 +    /* Host view (qemu_picsimlab_get_internals 4, 5, 6) */
 +    uint32_t channel_conf0_reg[ESP32C6_LEDC_CHANNEL_CNT];
@@ -582,7 +612,14 @@ index 0000000..9e99303
 +REG32(C6LEDC_INT_ENA, 0xC8)
 +REG32(C6LEDC_INT_CLR, 0xCC)
 +#define ESP32C6_LEDC_INT_DUTY_CHNG_END_SHIFT 4
-+#define ESP32C6_LEDC_INT_MASK 0x3FFFF
++#define ESP32C6_LEDC_INT_MASK 0xFFFF   /* TIMER_OVF 0-3, DUTY_CHNG_END 4-9, OVF_CNT 10-15 */
++
++/* Gamma RAM entry: DUTY_INC 0, DUTY_CYCLE 10:1, SCALE 20:11, DUTY_NUM 30:21 */
++#define ESP32C6_LEDC_GAMMA_INC(e)   ((e) & 1)
++#define ESP32C6_LEDC_GAMMA_SCALE(e) (((e) >> 11) & 0x3FF)
++#define ESP32C6_LEDC_GAMMA_NUM(e)   (((e) >> 21) & 0x3FF)
++/* CHn_GAMMA_CONF 0x180 + 4n: GAMMA_ENTRY_NUM 4:0 (ranges in the fade) */
++REG32(C6LEDC_CH0_GAMMA_CONF, 0x180)
 +
 +/* Gamma RAM access, channel n at 0x100 + 0x10n */
 +REG32(C6LEDC_CH0_GAMMA_WR, 0x100)

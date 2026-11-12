@@ -7,12 +7,12 @@ from 83a944ce + docs/qemu-patches (0001-0012, in order).
 Origin: Velxio
 Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
 
-From d539a6166e23da34df1880c6a59cb9093175ed43 Mon Sep 17 00:00:00 2001
+From 15d6f08dbc27a06dda0c667f47270911e828098b Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 17:54:44 +0000
 Subject: [PATCH] hw/ssi/esp32c6_gpspi: GPSPI2 with the host SPI shim
 
-GPSPI2 (FSPI) at 0x60081000 on interrupt source 76. The C6 GPSPI shares the
+GPSPI2 (FSPI) at 0x60081000 on interrupt source 72 (SPI2). The C6 GPSPI shares the
 ESP32-S3 GPSPI register map (CMD.USR bit 24, USER 0x10, MS_DLEN 0x1C, MISC
 0x20, W0-W15 0x98), so the transfers are hw/ssi/esp32s3_gpspi.c, built
 into the RISC-V library unchanged. A new wrapper device
@@ -38,15 +38,16 @@ nothing it does changes.
 Arduino-ESP32 3.x SPIClass on the XIAO C6 (SCK 19, MOSI 18, MISO 20, SS 21):
 transfer(0x9F), transfer(0x00) and a 32-byte writeBytes reach the host in
 order with MISO from the host (0xFF idle), and setHwCs(true) frames
-transfer(0xA5) with CS0 low/high.
+transfer(0xA5) with CS0 low/high. An IDF spi_master interrupt transaction
+(spi_device_transmit) completes through TRANS_DONE on source 72.
 ---
  hw/riscv/esp32c3_picsimlab.c     |  18 ++++
- hw/riscv/esp32c6_picsimlab.c     |  31 ++++++
+ hw/riscv/esp32c6_picsimlab.c     |  30 ++++++
  hw/ssi/esp32c6_gpspi.c           | 164 +++++++++++++++++++++++++++++++
  hw/ssi/meson.build               |   2 +-
  include/hw/riscv/esp_picsimlab.h |   3 +
  include/hw/ssi/esp32c6_gpspi.h   |  40 ++++++++
- 6 files changed, 257 insertions(+), 1 deletion(-)
+ 6 files changed, 256 insertions(+), 1 deletion(-)
  create mode 100644 hw/ssi/esp32c6_gpspi.c
  create mode 100644 include/hw/ssi/esp32c6_gpspi.h
 
@@ -101,7 +102,7 @@ index e3ef470..8472f40 100644
  
  const short int *esp_picsimlab_pinmap(void)
 diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
-index 547bceb..12eb90d 100644
+index 547bceb..6b571cb 100644
 --- a/hw/riscv/esp32c6_picsimlab.c
 +++ b/hw/riscv/esp32c6_picsimlab.c
 @@ -52,6 +52,7 @@
@@ -112,16 +113,15 @@ index 547bceb..12eb90d 100644
  #include "hw/misc/unimp.h"
  #include "hw/char/esp32c6_uart.h"
  #include "hw/gpio/esp32c6_gpio.h"
-@@ -84,6 +85,8 @@
+@@ -84,6 +85,7 @@
  #define C6_ETS_LEDC_INTR_SOURCE     45
  #define DR_REG_I2C_EXT0_BASE        0x60004000
  #define C6_ETS_I2C_EXT0_INTR_SOURCE 50
 +#define DR_REG_SPI2_BASE            0x60081000
-+#define C6_ETS_GSPI2_INTR_SOURCE    76
  #define ESP32C6_GPIO_COUNT          31
  
  /* Capability marker for the host: this library has the esp32c6-picsimlab
-@@ -107,6 +110,7 @@ struct Esp32C6PicsimlabState {
+@@ -107,6 +109,7 @@ struct Esp32C6PicsimlabState {
      Esp32c3SarAdcState saradc;
      Esp32C6LEDCState ledc;
      Esp32I2CState i2c;
@@ -129,7 +129,7 @@ index 547bceb..12eb90d 100644
      ESP32C6CacheState cache;
      ESP32C6EfuseState efuse;
      ESP32C6ClockState clock;
-@@ -264,6 +268,15 @@ static void c6_psync_irq_handler(void *opaque, int n, int dir)
+@@ -264,6 +267,15 @@ static void c6_psync_irq_handler(void *opaque, int n, int dir)
      picsimlab_dir_pin(-1, dir);
  }
  
@@ -145,7 +145,7 @@ index 547bceb..12eb90d 100644
  static void c6_usj_tx(void *opaque, uint8_t byte)
  {
      picsimlab_uart_tx_event(PICSIMLAB_UART_ID_USB_SERIAL_JTAG, byte);
-@@ -476,6 +489,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+@@ -476,6 +488,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(machine), "i2c0", &ms->i2c, TYPE_ESP32_I2C);
      /* I2C_EXT0 has the C3 register map and command opcodes */
      ms->i2c.model = I2C_MODEL_ESP32C3;
@@ -153,7 +153,7 @@ index 547bceb..12eb90d 100644
      object_initialize_child(OBJECT(machine), "extmem", &ms->cache, TYPE_ESP32C6_CACHE);
      object_initialize_child(OBJECT(machine), "efuse", &ms->efuse, TYPE_ESP32C6_EFUSE);
      object_initialize_child(OBJECT(machine), "clock", &ms->clock, TYPE_ESP32C6_CLOCK);
-@@ -610,6 +624,23 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+@@ -610,6 +623,23 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
          i2c_slave_create_simple(i2c_bus, "picsimlab_i2c", 0x00);
      }
  
@@ -166,7 +166,7 @@ index 547bceb..12eb90d 100644
 +        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi2), 0);
 +        memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI2_BASE, mr, 0);
 +        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->spi2), 0,
-+                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_GSPI2_INTR_SOURCE));
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_SPI2_INTR_SOURCE));
 +        ssi_create_peripheral(esp32c6_gpspi_bus(&ms->spi2), "picsimlab_spi");
 +        qemu_irq *cs_irq = qemu_allocate_irqs(c6_spi_cs_irq_handler, NULL, ESP32C6_GPSPI_CS_COUNT);
 +        for (int i = 0; i < ESP32C6_GPSPI_CS_COUNT; i++) {

@@ -7,7 +7,7 @@ from 83a944ce + docs/qemu-patches (0001-0011, in order).
 Origin: Velxio
 Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
 
-From 3f362171e8bc9c8decd59c4cf4e5b38ef322291e Mon Sep 17 00:00:00 2001
+From 8c9a5a3cbf7acab37bf0f60f16bfc8ebff0e7b38 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 17:48:02 +0000
 Subject: [PATCH] hw/riscv/esp32c6_picsimlab: I2C_EXT0 with the host I2C shim
