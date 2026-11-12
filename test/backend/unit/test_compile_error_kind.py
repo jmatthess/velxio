@@ -98,5 +98,75 @@ class ResponseTests(unittest.TestCase):
         self.assertEqual(failure(stderr="").error_kind, "unknown")
 
 
+class RustLaneTests(unittest.TestCase):
+    """The Rust lane sets error_kind itself (docs/rust-compile-contract.md):
+    rustc's text would fool the C-oriented regex (`error[E0433]` has no
+    "fatal error:", an unknown crate is not "No such file or directory")."""
+
+    def setUp(self):
+        from app.services import rust_compiler
+        self.classify = rust_compiler.classify_failure
+
+    @staticmethod
+    def err(code=None, message="", rendered=""):
+        return {"level": "error", "message": message, "rendered": rendered,
+                "code": {"code": code} if code else None}
+
+    def test_rust_kinds_are_inside_the_closed_set(self):
+        got = {
+            self.classify([self.err("E0463", "can't find crate for `foo`")], ""),
+            self.classify([self.err(None, "linking with `rust-lld` failed: exit status: 1")], ""),
+            self.classify([self.err("E0308", "mismatched types")], ""),
+            self.classify([], "error: no matching package named `foo` found"),
+            self.classify([], ""),
+        }
+        self.assertEqual(got, {"missing_library", "linker_error", "compile_error", "unknown"})
+        self.assertTrue(got <= KINDS)
+
+    def test_unresolved_crate(self):
+        self.assertEqual(
+            self.classify([self.err("E0433", "failed to resolve: use of unresolved module or unlinked crate `heapless`",
+                                    "error[E0433]: failed to resolve: use of unresolved module or unlinked crate `heapless`")], ""),
+            "missing_library",
+        )
+        self.assertEqual(self.classify([], "error: failed to select a version for the requirement `esp-hal = \"^9\"`"),
+                         "missing_library")
+
+    def test_a_crate_error_beats_a_type_error_in_the_same_build(self):
+        msgs = [self.err("E0308", "mismatched types"),
+                self.err("E0463", "can't find crate for `foo`")]
+        self.assertEqual(self.classify(msgs, ""), "missing_library")
+
+    def test_undefined_symbol_is_a_linker_error(self):
+        self.assertEqual(
+            self.classify([self.err(None, "linking with `rust-lld` failed",
+                                    "rust-lld: error: undefined symbol: _start_rust")], ""),
+            "linker_error",
+        )
+
+    def test_cargo_only_failure(self):
+        self.assertEqual(self.classify([], "error: failed to parse manifest at `/p/Cargo.toml`"),
+                         "compile_error")
+
+    def test_the_rust_kind_rides_the_response_unchanged(self):
+        # The regex would call this "compile_error" (it sees "error:"); the
+        # lane knows it is a missing crate, and the explicit value must win.
+        r = failure(stderr="error[E0433]: failed to resolve: use of unresolved module or unlinked crate `x`",
+                    error_kind="missing_library", diagnostics=[])
+        self.assertEqual(r.error_kind, "missing_library")
+        self.assertEqual(CompileResponse(**r.model_dump()).error_kind, "missing_library")
+
+    def test_disabled_lane_is_the_servers_problem(self):
+        r = failure(error="Rust builds are disabled on this server", error_kind="core_install_failed")
+        self.assertEqual(r.error_kind, "core_install_failed")
+
+    def test_diagnostics_field(self):
+        d = [{"file": "src/bin/main.rs", "line": 1, "col": 1, "end_line": 1, "end_col": 2,
+              "level": "error", "code": "E0308", "message": "mismatched types"}]
+        r = failure(stderr="error[E0308]: mismatched types", error_kind="compile_error", diagnostics=d)
+        self.assertEqual(r.model_dump()["diagnostics"], d)
+        self.assertIsNone(failure(stderr="x").diagnostics)
+
+
 if __name__ == "__main__":
     unittest.main()
