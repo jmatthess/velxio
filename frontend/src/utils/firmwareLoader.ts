@@ -8,6 +8,8 @@
  */
 
 import type { BoardKind } from '../types/board';
+import { BOARD_KIND_FQBN, BOARD_SUPPORTS_RUST } from '../types/board';
+import { getApiBase } from '../lib/apiBase';
 
 // ── Format detection ─────────────────────────────────────────────────────────
 
@@ -220,6 +222,38 @@ function isRp2040Board(kind: BoardKind): boolean {
   return RP2040_BOARDS.has(kind);
 }
 
+/** Ask the backend to turn an ESP32-C3 ELF into a merged flash image (base64). */
+export async function elfToFlashImage(bytes: Uint8Array, boardKind: BoardKind): Promise<string> {
+  let resp: Response;
+  try {
+    resp = await fetch(`${getApiBase()}/compile/elf-to-image`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        elf_base64: arrayBufferToBase64(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer),
+        chip: 'esp32c3',
+        board_fqbn: BOARD_KIND_FQBN[boardKind] ?? null,
+      }),
+    });
+  } catch (err) {
+    throw new Error(
+      `Could not reach the build server to convert the ELF to a flash image: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  let data: { success?: boolean; binary_content?: string; error?: string; detail?: unknown } | null = null;
+  try {
+    data = await resp.json();
+  } catch {
+    /* non-JSON error body */
+  }
+  if (!resp.ok || !data?.success || !data.binary_content) {
+    const detail =
+      data?.error || (typeof data?.detail === 'string' ? data.detail : '') || `HTTP ${resp.status}`;
+    throw new Error(`ELF to flash image conversion failed: ${detail}`);
+  }
+  return data.binary_content;
+}
+
 // ── Main entry point ─────────────────────────────────────────────────────────
 
 export interface FirmwareLoadResult {
@@ -286,6 +320,16 @@ export async function readFirmwareFile(
     case 'elf': {
       elfInfo = detectArchitectureFromElf(bytes);
       const archName = elfInfo?.architectureName ?? 'unknown';
+
+      // A RISC-V ELF on an ESP32-C3-family board cannot boot as flattened
+      // PT_LOAD segments: the ROM bootloader needs a real flash image. Have the
+      // backend build one (espflash save-image --merge), as Wokwi's local
+      // workflow does with a cargo-built ELF.
+      if (BOARD_SUPPORTS_RUST.has(boardKind) && elfInfo?.machine === EM_RISCV) {
+        program = await elfToFlashImage(bytes, boardKind);
+        message = `Loaded ELF firmware (${archName}, ${(file.size / 1024).toFixed(1)} KB) → flash image`;
+        break;
+      }
 
       // Extract loadable segments
       const loadData = extractLoadSegmentsFromElf(bytes);

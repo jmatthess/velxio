@@ -134,7 +134,7 @@ export async function compileBoardForFlash(
       result.success ? '' : [result.stderr, result.error].filter(Boolean).join('\n'),
     );
     // Structured diagnostics (Rust) -> editor markers; empty clears them.
-    publishCompileDiagnostics(result.success ? [] : result.diagnostics);
+    publishCompileDiagnostics(board.activeFileGroupId, result.diagnostics);
     const elapsedMs = performance.now() - t0;
     if (!result.success) {
       const text = [result.stderr, result.error].filter(Boolean).join('\n').trim();

@@ -50,16 +50,17 @@ export const CodeEditor = () => {
     getCompileDiagnosticsVersion,
   );
   const activeFileName = activeFile?.name;
+  const activeGroupId = useEditorStore((s) => s.activeGroupId);
   useEffect(() => {
     const model = instance?.getModel();
     if (!instance || !monacoApi || !model || !activeFileName) return;
-    const markers = diagnosticsToMarkers(getCompileDiagnostics(), activeFileName);
+    const markers = diagnosticsToMarkers(getCompileDiagnostics(activeGroupId), activeFileName);
     monacoApi.editor.setModelMarkers(model, DIAGNOSTIC_MARKER_OWNER, markers);
     return () => {
       // The editor is keyed by file, so this model is about to be disposed.
       if (!model.isDisposed()) monacoApi.editor.setModelMarkers(model, DIAGNOSTIC_MARKER_OWNER, []);
     };
-  }, [instance, monacoApi, activeFileName, diagVersion]);
+  }, [instance, monacoApi, activeFileName, activeGroupId, diagVersion]);
   useEffect(() => {
     // The read-only libraries.json view swaps the editor out without going
     // through onMount, so the last file's instance would otherwise linger.

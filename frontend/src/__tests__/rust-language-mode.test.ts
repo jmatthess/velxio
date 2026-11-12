@@ -11,7 +11,7 @@
  *
  * Pure Vitest — no backend, no QEMU.
  */
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -22,6 +22,7 @@ import {
   BOARD_SUPPORTS_RUST,
   boardSupportsLanguageMode,
   fqbnForLanguage,
+  languageModeForLoad,
 } from '../types/board';
 import type { BoardKind } from '../types/board';
 import { useEditorStore } from '../store/useEditorStore';
@@ -38,6 +39,8 @@ import {
 } from '../lib/compileDiagnostics';
 import { getLanguage } from '../components/editor/editorLanguage';
 import { exampleProjects } from '../data/examples';
+import { registerProBoards } from '../lib/proBoardRegistry';
+import { readFirmwareFile } from '../utils/firmwareLoader';
 import { loadExample } from '../utils/loadExample';
 import { buildVlxPayload } from '../utils/vlxFile';
 
@@ -233,6 +236,17 @@ describe('compilation logger in Rust mode', () => {
     expect(logs.find((l) => l.message.startsWith('could not compile'))!.type).toBe('error');
   });
 
+  it('a stdout warning head does not colour the following cargo status lines', () => {
+    const logs = run({
+      stdout: 'warning: `app` (bin) generated 1 warning\n   Compiling foo v0.1.0\n    Finished release',
+      success: true,
+    });
+    const by = (m: string) => logs.find((l) => l.message.includes(m))!;
+    expect(by('generated 1 warning').type).toBe('warning');
+    expect(by('Compiling foo').type).toBe('info');
+    expect(by('Finished').type).toBe('info');
+  });
+
   it('non-Rust stderr keeps the old behaviour (error by default)', () => {
     const logs = parseCompileResult({ ...base, stderr: 'something odd' }, 'Uno');
     expect(logs.find((l) => l.message === 'something odd')!.type).toBe('error');
@@ -264,11 +278,32 @@ describe('editor markers from diagnostics', () => {
     expect(diagnosticsToMarkers(diags, 'Cargo.toml')).toEqual([]);
   });
 
-  it('publishing replaces and clears the list', () => {
-    publishCompileDiagnostics(diags);
-    expect(getCompileDiagnostics()).toHaveLength(3);
-    publishCompileDiagnostics(undefined);
-    expect(getCompileDiagnostics()).toHaveLength(0);
+  it('matches paths exactly: a workspace crate file is not the root crate file', () => {
+    const d = [{ file: 'crates/x/src/bin/main.rs', line: 1, col: 1, level: 'error', message: 'm' }];
+    expect(diagnosticsToMarkers(d, 'src/bin/main.rs')).toEqual([]);
+    expect(diagnosticsToMarkers(d, 'crates/x/src/bin/main.rs')).toHaveLength(1);
+  });
+
+  it('publishing replaces and clears the list, per file group', () => {
+    publishCompileDiagnostics('g1', diags);
+    expect(getCompileDiagnostics('g1')).toHaveLength(3);
+    // A second board's group never sees the first board's diagnostics.
+    expect(getCompileDiagnostics('g2')).toHaveLength(0);
+    publishCompileDiagnostics('g2', [diags[0]]);
+    publishCompileDiagnostics('g1', undefined);
+    expect(getCompileDiagnostics('g1')).toHaveLength(0);
+    expect(getCompileDiagnostics('g2')).toHaveLength(1);
+    publishCompileDiagnostics('g2', []);
+  });
+
+  it('warnings of a successful build are published too (both compile paths)', () => {
+    const tb = readFileSync(join(__dirname, '../components/editor/EditorToolbar.tsx'), 'utf8');
+    const bc = readFileSync(join(__dirname, '../utils/boardCompile.ts'), 'utf8');
+    expect(tb).not.toMatch(/publishCompileDiagnostics\([^)]*result\.success \?/);
+    expect(bc).not.toMatch(/publishCompileDiagnostics\([^)]*result\.success \?/);
+    // single compile and Compile All here; the Flash-dialog compile below
+    expect((tb.match(/publishCompileDiagnostics\(/g) ?? []).length).toBeGreaterThanOrEqual(2);
+    expect(bc).toContain('publishCompileDiagnostics(');
   });
 });
 
@@ -335,5 +370,101 @@ describe('.vlx round trip', () => {
     const names = useEditorStore.getState().getGroupFiles(board.activeFileGroupId).map((f) => f.name);
     expect(names).toContain('src/bin/main.rs');
     expect(names).toContain('.cargo/config.toml');
+  });
+});
+
+describe('overlay boards loaded before registration keep their saved mode', () => {
+  beforeEach(resetBoards);
+
+  const load = (...kinds: string[]) =>
+    useSimulatorStore.getState().loadProjectState({
+      boards: kinds.map((kind) => ({ id: kind, boardKind: kind, x: 0, y: 0, languageMode: 'espidf', activeFileGroupId: `group-${kind}` })) as never,
+      fileGroups: Object.fromEntries(kinds.map((k) => [`group-${k}`, [{ name: 'main.c', content: '' }]])),
+      components: [],
+      wires: [],
+      activeBoardId: kinds[0],
+    } as never);
+  const modeOf = (id: string) => useSimulatorStore.getState().boards.find((b) => b.id === id)?.languageMode;
+
+  it('languageModeForLoad: unknown kind keeps the mode, known unsupported kind falls back', () => {
+    expect(languageModeForLoad('not-registered-yet' as BoardKind, 'espidf')).toBe('espidf');
+    expect(languageModeForLoad('arduino-uno', 'rust')).toBe('arduino');
+    expect(languageModeForLoad('xiao-esp32-c3', 'rust')).toBe('rust');
+  });
+
+  it('keeps espidf for a not-yet-registered kind, then re-validates when it registers', () => {
+    const KEEP = 'late-overlay-idf' as BoardKind;
+    const DROP = 'late-overlay-plain' as BoardKind;
+    load(KEEP, DROP);
+    expect(modeOf(KEEP)).toBe('espidf');
+    expect(modeOf(DROP)).toBe('espidf');
+
+    const def = (kind: string, idf: boolean) => ({
+      kind,
+      label: kind,
+      fqbn: 'esp32:esp32:esp32',
+      description: kind,
+      tag: `velxio-${kind}`,
+      size: { w: 100, h: 100 },
+      supportsMicroPython: true,
+      supportsEspIdf: idf,
+      esp32Family: 'esp32',
+    });
+    registerProBoards([def(KEEP, true), def(DROP, false)] as never);
+    expect(modeOf(KEEP)).toBe('espidf');
+    expect(modeOf(DROP)).toBe('arduino');
+  });
+});
+
+describe('ELF to flash image for the C3 family', () => {
+  const elfBytes = () => {
+    const b = new Uint8Array(64);
+    b.set([0x7f, 0x45, 0x4c, 0x46, 1, 1, 1], 0);
+    b[18] = 0xf3; // EM_RISCV
+    return b;
+  };
+  const fileOf = (bytes: Uint8Array) => ({
+    name: 'app.elf',
+    size: bytes.length,
+    arrayBuffer: async () => bytes.buffer.slice(0),
+  }) as unknown as File;
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('POSTs a RISC-V ELF to /compile/elf-to-image and loads the returned image', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: true, binary_content: 'SU1BR0U=' }),
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    const r = await readFirmwareFile(fileOf(elfBytes()), 'xiao-esp32-c3');
+    expect(r.program).toBe('SU1BR0U=');
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toMatch(/\/compile\/elf-to-image$/);
+    const body = JSON.parse(init.body as string);
+    expect(body.chip).toBe('esp32c3');
+    expect(body.board_fqbn).toBe(BOARD_KIND_FQBN['xiao-esp32-c3']);
+    expect(typeof body.elf_base64).toBe('string');
+  });
+
+  it('reports a clear error when the backend refuses', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false,
+      status: 503,
+      json: async () => ({ detail: 'espflash is not installed' }),
+    })));
+    await expect(readFirmwareFile(fileOf(elfBytes()), 'xiao-esp32-c3')).rejects.toThrow(
+      /flash image conversion failed: espflash is not installed/,
+    );
+  });
+
+  it('does not call the backend for other boards or architectures', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    // Xtensa ELF on an S3 board: unchanged path (flattened segments, which
+    // throws on this header-only stub just as before), no network.
+    await readFirmwareFile(fileOf(elfBytes()), 'raspberry-pi-pico').catch(() => undefined);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

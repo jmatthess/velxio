@@ -104,14 +104,11 @@ export function parseCompileResult(
   // When the live stream already showed it, a successful build has nothing
   // left to say here (re-printing would duplicate the whole log).
   if (isRust && result.stdout && !(streamedLive && result.success)) {
-    let block: CompilationLog['type'] | null = null;
     for (const line of result.stdout.split('\n')) {
-      if (!line.trim()) {
-        block = null;
-        continue;
-      }
-      const c = classifyRustLine(line, block);
-      block = c.block;
+      if (!line.trim()) continue;
+      // stdout carries cargo status lines and notes, never rendered
+      // diagnostic blocks, so no colour block is carried between lines.
+      const c = classifyRustLine(line, null);
       // Status lines were already shown by the live stream.
       if (c.type === 'info' && streamedLive) continue;
       logs.push({ timestamp: now, type: c.type, message: line });
