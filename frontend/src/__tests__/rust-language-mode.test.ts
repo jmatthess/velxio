@@ -468,3 +468,47 @@ describe('ELF to flash image for the C3 family', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
+
+describe('output badge counts and libraries.json in Rust mode', () => {
+  const base: CompileResult = { success: false, stdout: '', stderr: '' };
+  // The console counts logs that are not marked noCount (CompilationConsole).
+  const counted = (logs: ReturnType<typeof parseCompileResult>, type: 'error' | 'warning') =>
+    logs.filter((l) => l.type === type && !l.noCount).length;
+
+  it('a single rustc error is one error, not one per rendered line', () => {
+    const stderr = [
+      'error[E0425]: cannot find value `x` in this scope',
+      ' --> src/bin/main.rs:12:5',
+      '   |',
+      '12 |     x',
+      '   |     ^ not found in this scope',
+      '   = note: something',
+    ].join('\n');
+    const logs = parseCompileResult({ ...base, stderr, error: 'cargo build failed (1 error)' }, 'XIAO', undefined, false, 'rust');
+    expect(counted(logs, 'error')).toBe(1);
+    // every line is still shown in the error colour
+    expect(logs.filter((l) => l.type === 'error').length).toBeGreaterThan(3);
+  });
+
+  it('counts each diagnostic head, errors and warnings separately', () => {
+    const stderr = 'error[E1]: a\n --> f:1:1\n\nerror: b\n --> f:2:1\n\nwarning: c\n --> f:3:1';
+    const logs = parseCompileResult({ ...base, stderr }, 'XIAO', undefined, false, 'rust');
+    expect(counted(logs, 'error')).toBe(2);
+    expect(counted(logs, 'warning')).toBe(1);
+  });
+
+  it('other languages keep counting every error line', () => {
+    const logs = parseCompileResult({ ...base, stderr: 'a.ino:1:1: error: x\nb.ino:2:2: error: y' }, 'Uno');
+    expect(counted(logs, 'error')).toBeGreaterThanOrEqual(2);
+    expect(logs.every((l) => !l.noCount)).toBe(true);
+  });
+
+  it('the file tree hides libraries.json for Rust boards and the request omits the manifest', () => {
+    const fe = readFileSync(join(__dirname, '../components/editor/FileExplorer.tsx'), 'utf8');
+    expect(fe).toMatch(/board\.languageMode !== 'rust'/);
+    const board = { boardKind: 'xiao-esp32-c3', languageMode: 'rust', libraries: ['Adafruit GFX'] } as never;
+    expect(compileOptionsForBoard(board).libraries).toBeUndefined();
+    const ard = { boardKind: 'xiao-esp32-c3', languageMode: 'arduino', libraries: ['Adafruit GFX'] } as never;
+    expect(compileOptionsForBoard(ard).libraries).toEqual(['Adafruit GFX']);
+  });
+});

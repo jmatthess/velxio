@@ -93,8 +93,8 @@ export const CompilationConsole: React.FC<CompilationConsoleProps> = React.memo(
     return true;
   });
 
-  const errorCount = logs.filter((l) => l.type === 'error').length;
-  const warningCount = logs.filter((l) => l.type === 'warning').length;
+  const errorCount = logs.filter((l) => l.type === 'error' && !l.noCount).length;
+  const warningCount = logs.filter((l) => l.type === 'warning' && !l.noCount).length;
 
   if (!isOpen) return null;
 
