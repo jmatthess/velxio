@@ -1,0 +1,48 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio qemu-source-83a944ce (the source of libqemu-riscv32-amd64 1.2.7).
+Origin: Velxio qemu-source-98580369 (backport of its esp_efuse.c change)
+Apply with: git apply <this file>   (or: patch -p1 < <this file>)
+
+From 3cd5bc41317df5206a02ff05bfe1af401928383d Mon Sep 17 00:00:00 2001
+From: Velxio local patches <local@localhost>
+Date: Thu, 12 Nov 2026 11:27:11 +0000
+Subject: [PATCH 5/5] hw/nvram/esp_efuse: do not reload an eFuse block that is
+ not realized yet
+
+Backport of the same change in Velxio qemu-source-98580369. The C3
+picsimlab machine cold-resets the eFuses from esp32c3_init_openeth() to
+read the WiFi MAC, before the eFuse device is realized, so the reload hit
+assert(s->mirror) and every C3 run with -nic aborted at startup. A build
+of the unmodified 83a944ce archive shows this; the distributed
+libqemu-riscv32 1.2.7 does not, so this keeps the rebuild at stock
+behaviour.
+---
+ hw/nvram/esp_efuse.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/hw/nvram/esp_efuse.c b/hw/nvram/esp_efuse.c
+index 7ee3fd6..7648bee 100644
+--- a/hw/nvram/esp_efuse.c
++++ b/hw/nvram/esp_efuse.c
+@@ -574,6 +574,18 @@ static void esp_efuse_reset_hold(Object *obj, ResetType type)
+     ESPEfuseState *s = ESP_EFUSE(obj);
+     timer_del(&s->op_timer);
+     qemu_irq_lower(s->irq);
++    /* Reset can reach an UNREALIZED device: the C3 picsimlab machine cold-resets
++     * the efuses from esp32c3_init_openeth() to read the WiFi MAC out of them,
++     * and that runs before the eFuses-realization block further down machine
++     * init. Realize is what allocates the RAM mirror (no -drive efuse file),
++     * so reloading here aborted the whole process on
++     * `assert(s->mirror)` — every C3 QEMU run with a NIC attached died at
++     * startup with SIGABRT, which is every run, since the worker always passes
++     * -nic. There is nothing to reload before realize: the storage does not
++     * exist yet and realize loads it itself. */
++    if (s->blk == NULL && s->mirror == NULL) {
++        return;
++    }
+     esp_efuse_reload_from_blk(s);
+     esp_hide_protected_block(s);
+ }

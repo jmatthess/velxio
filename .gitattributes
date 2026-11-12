@@ -1,3 +1,5 @@
 # Byte-for-byte esp-generate scaffolding: keep LF on every platform.
 backend/app/services/rust-template/** text eol=lf
 scripts/regen-rust-template.sh text eol=lf
+# QEMU patches are applied with git apply / patch in Linux: keep LF.
+docs/qemu-patches/*.patch text eol=lf

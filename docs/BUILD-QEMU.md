@@ -219,6 +219,106 @@ Read `build/ninja-link-*.log`, which the script keeps.
 built from an upstream clone rather than the source archive. See the
 warning at the top of this document.
 
+## 7. Local patches (libqemu-riscv32, ESP32-C3)
+
+The Rust (esp-hal) lane needs ESP32-C3 interrupts that the distributed
+`libqemu-riscv32` 1.2.7 does not model. `docs/qemu-patches/` holds the
+patches, on top of the 1.2.7 source archive `qemu-source-83a944ce`. They
+change only the RISC-V library; `libqemu-xtensa` stays the distributed one.
+
+| Patch | What it does | Origin |
+|---|---|---|
+| `0001-esp32c3-intmatrix-intr-status.patch` | `INTERRUPT_CORE0_INTR_STATUS_0/1` (0x600C20F8/FC) return the raw source levels instead of 0. esp-hal's trap dispatcher reads them to find the firing source; without them embassy / esp-rtos hang in `esp_rtos::start` and a `#[handler]` storms. | Espressif `cbf704f7e9ec` (esp-develop), unchanged |
+| `0002-esp32c3-gpio-status-latch.patch` | C3 GPIO per the TRM: the `INT_TYPE` event latches `GPIO_STATUS` whether or not `INT_ENA` is set; `STATUS_W1TC` clears it (a level that still holds sets it again); `GPIO_PCPU_INT` = `STATUS` & `INT_ENA` bit 0, so clearing `INT_ENA` (esp-hal's handler does) drops the source. The ESP32 (Xtensa) GPIO path is unchanged. | Velxio |
+| `0003-esp32c3-picsimlab-capability-marker.patch` | Exports `const int velxio_cap_c3_intr_status = 1`. The worker looks for it and logs one warning line for a Rust run on a library without it. | Velxio |
+| `0004-esp-systimer-carry-subtick-remainder.patch` | The SYSTIMER counter carries its sub-tick (62.5 ns) remainder between reads instead of dropping it on every read. | backport from Velxio `qemu-source-98580369` |
+| `0005-esp-efuse-skip-reload-before-realize.patch` | Fixes a startup abort (`esp_efuse.c:141 assert(s->mirror)`) on every C3 run with `-nic` (a sketch that uses WiFi). The unmodified 83a944ce archive has this bug, but the distributed 1.2.7 binary does not, so this patch is what makes a rebuild match stock behaviour. | backport from Velxio `qemu-source-98580369` |
+
+Espressif's `40edccac4156` (interrupts lost when MIE=0) is already in the
+83a944ce tree (`esp32c3_intmatrix_update_line`, `EspRISCVCPU.irq_lines`), so
+it is not repeated here.
+
+### Rebuild
+
+On Ubuntu 22.04 (WSL works), with the dependencies from §2:
+
+```bash
+# 1. the source of libqemu-riscv32 1.2.7; check its sha256 against the listing
+curl -o qemu-source-83a944ce.tar.gz \
+  "https://velxio.dev/api/pro/license/downloads/qemu-source-83a944ce?key=$VELXIO_LICENSE_KEY"
+sha256sum qemu-source-83a944ce.tar.gz
+# 65169f892030e5487ee5358280ce53dc89f89725d24ce795195df2fa771368a7
+
+# 2. unpack outside the Velxio checkout and apply the patches in order
+mkdir -p ~/velxio-qemu && tar xzf qemu-source-83a944ce.tar.gz -C ~/velxio-qemu
+cd ~/velxio-qemu/velxio-qemu-83a944ce
+for p in /path/to/velxio/docs/qemu-patches/*.patch; do git apply "$p"; done
+
+# 3. the stock build script (about 1 min on 32 cores)
+PATH=$HOME/.local/bin:$PATH bash build_libqemu-esp32.sh
+
+# 4. check and install
+nm -D --defined-only build/libqemu-riscv32.so | grep velxio_cap_c3_intr_status
+cp build/libqemu-riscv32.so /path/to/velxio/prebuilt/qemu/libqemu-riscv32.so
+```
+
+`git apply` works in the unpacked archive although it is not a git
+repository; `patch -p1 < file` does the same. Keep `libqemu-xtensa.so` and the
+ROM blobs from the distributed set. To try the library without rebuilding the
+image: `docker cp build/libqemu-riscv32.so velxio-dev:/app/lib/`.
+
+Reference build (2026-11-12, Ubuntu 22.04, GCC 11.4, glib 2.72):
+
+| File | sha256 |
+|---|---|
+| distributed `libqemu-riscv32-amd64` 1.2.7 | `f11f7d894b6a6f7f90c62a289b646576ce7763d9baf4c4616dd3acd9f754c7e0` |
+| unmodified 83a944ce rebuilt | `d21fe3201fa703421617faca0cf14f33465df4d98f402ae2713e30d4979d09a6` |
+| 83a944ce + patches 0001-0005 | `f4ad747a211d1e1814e8f8367e91dc82de2c20f3ce4909ea702165c31e0afe0e` |
+
+The builds are not byte-identical to the distributed one: that was built on
+Ubuntu 24.04 (GCC 13.3, newer static glib and slirp, glibc floor 2.38). Ours
+needs glibc 2.34. The `NEEDED` list (libgcrypt, libfdt, libz, libm, libc), the
+exported `qemu_picsimlab_*` / `picsimlab_*` API and the machines
+(`esp32c3`, `esp32c3-picsimlab`) are the same.
+
+### Tests
+
+In the dev container, with the library under test as
+`VELXIO_LIBQEMU_RISCV32` (`esp32c3-rom.bin` beside it):
+
+- `test/backend/integration/test_esp32c3_rust_interrupts.py`: the Phase 0
+  embassy and `#[handler]` + busy-wait probe images (`VELXIO_RUST_PROBES`),
+  plus esp-generate 2.0.0 `blocking` / `embassy` images
+  (`VELXIO_ESP_GENERATE_DIR`, generated with `-o esp32c3 [-o embassy
+  -o unstable-hal] -o log -o esp-backtrace`). 5/5 with the patched library;
+  4 of 5 fail on the distributed one.
+- `test/backend/integration/test_esp32c3_rust_emulation.py` (the Rust gate): 5/5
+  on both.
+- Arduino-ESP32 C3 sketches (blink, DHT22, HC-SR04, `attachInterrupt` FALLING
+  and ONLOW) give the same results on the distributed, unmodified-rebuilt and
+  patched libraries.
+
+### Busy-wait timing (stage 2)
+
+esp-hal's `Delay` and `Instant::now()` poll SYSTIMER. Under `-icount`, every
+MMIO read in the middle of a translation block exits and replays the block,
+so that loop ran at about 10 M guest instructions/s on the reference host.
+Measured on the probe that busy-waits 250 ms:
+
+| `-icount` | half-period |
+|---|---|
+| 3 (the C3 default) | 2.99 s (3.35 s without patch 0004) |
+| 4 / 5 / 6 | 1.53 / 0.74 / 0.37 s |
+| `shift=auto` | 250 ms on average, but each period swings between 180 and 370 ms |
+| off | 251 ms (253 ms without patch 0004) |
+
+The esp-generate blocking template (`500 ms` busy-wait) took 6.3-7.3 s under
+shift 3, and 502 ms with icount off. So the worker runs a Rust esp-hal image on
+the C3 with `-icount` off (`icount_shift_for_run`), unless a line sensor
+(DHT22, HC-SR04, IR) is attached, which keeps shift 3 for pulse timing.
+Arduino / ESP-IDF images keep shift 3: their `delay()` sleeps in the idle task,
+so they never paid this cost.
+
 ## License notes
 
 QEMU — including our modifications — is **GPL-2.0**. Velxio itself is
