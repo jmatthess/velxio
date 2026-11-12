@@ -1193,7 +1193,7 @@ class EspflashOutputTests(CompilerCase):
         runner = FakeRunner()
         self.build(runner)
         for call in runner.calls:
-            self.assertEqual(call["env"]["ESPFLASH_SKIP_UPDATE_CHECK"], "1")
+            self.assertEqual(call["env"]["ESPFLASH_SKIP_UPDATE_CHECK"], "true")
 
 
 class DeadlineTests(CompilerCase):

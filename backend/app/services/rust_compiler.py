@@ -707,7 +707,7 @@ class RustCompiler:
         env["CARGO_TERM_COLOR"] = "never"
         # espflash otherwise checks crates.io for a newer release on every
         # call; the image pins its version, and the lookup only adds latency.
-        env["ESPFLASH_SKIP_UPDATE_CHECK"] = "1"
+        env["ESPFLASH_SKIP_UPDATE_CHECK"] = "true"  # clap bool: only true/false
         return env
 
     def resolve_chip(self, board_fqbn: str, rust_chip: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -1018,7 +1018,7 @@ async def elf_to_image(data: bytes, chip: str) -> dict:
         elf_path.write_bytes(data)
         env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV}
         env["PATH"] = _search_path()
-        env["ESPFLASH_SKIP_UPDATE_CHECK"] = "1"
+        env["ESPFLASH_SKIP_UPDATE_CHECK"] = "true"  # clap bool: only true/false
         res = await asyncio.to_thread(
             run_group,
             [espflash, "save-image", "--chip", spec["espflash_chip"], "--merge",
