@@ -15,6 +15,8 @@ the worker's registered callbacks the way the C side does:
   GPIO output    picsimlab_write_pin(slot, level), slot = gpio + 1 on ESP32
   I2C            picsimlab_i2c_event(bus, addr, op | data << 8) -> ack / data
   GPIO matrix    qemu_picsimlab_get_internals(2) -> the pads' OUT_SEL words
+  RMT TX item    picsimlab_rmt_event(channel, conf0, item)      (hw/misc/esp32_rmt.c)
+  LEDC duty      picsimlab_dir_pin(-1, 0x5000 | ch << 8 | pct)  (the `dir` op, slot -1)
 
 The test sends one JSON op per line on a control pipe (BB_CTL_IN) and reads
 one JSON reply per op (BB_CTL_OUT). Symbols the real library may lack
@@ -174,8 +176,21 @@ class FakeLibQemu:
             # GPIO output (signal 256), as after reset.
             if self._out_sel is None:
                 self._out_sel = (ctypes.c_uint32 * 64)(*([256] * 64))
+            # `fill` resets every pad first, in place (the worker keeps a view
+            # of the array): the reset value differs per chip, 256 on the
+            # classic ESP32 and SIG_GPIO_OUT_IDX 128 on the C6.
+            if 'fill' in op:
+                for i in range(64):
+                    self._out_sel[i] = int(op['fill'])
             for gpio, sig in op['out_sel'].items():
                 self._out_sel[int(gpio)] = int(sig)
+            return {}
+        if kind == 'rmt':
+            # RMT items one TX channel shifted out, as picsimlab_rmt_event
+            # reports them (hw/misc/esp32_rmt.c): (channel, conf0, item).
+            for item in op['items']:
+                cbs.picsimlab_rmt_event(int(op.get('channel', 0)), int(op.get('conf0', 0)),
+                                        int(item) & 0xFFFFFFFF)
             return {}
         if kind == 'clock':
             # QEMU_CLOCK_VIRTUAL reaches `ns`, as -icount or the host's time

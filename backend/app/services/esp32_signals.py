@@ -193,6 +193,26 @@ def ledc_route_signal(machine: str, signal_id: int) -> int | None:
     return None
 
 
+# Length of the float duty table libqemu exposes as get_internals(6)
+# (LEDC_CHANNEL_DUTY), per chip. The classic model (hw/misc/esp32_ledc.c) has
+# float duty[16]; the C3 model, which the S3 machine also instantiates
+# (esp32c3_ledc.h), has float duty[6], and what follows it in the device state
+# is NOT duty: reading 16 floats there produced ledc_duty events like
+# {"channel": 7, "duty_pct": 1.7e+17} on a C3 sketch with no PWM at all. The C6
+# model (esp32c6_ledc.h) pads its table to 16 slots, zeros past channel 5.
+LEDC_DUTY_SLOTS_BY_CHIP = {
+    'esp32': 16,
+    'esp32-s3': 6,
+    'esp32-c3': 6,
+    'esp32-c6': 16,
+}
+
+
+def ledc_duty_slots(machine: str) -> int:
+    """How many floats of the LEDC duty table may be read on this chip."""
+    return LEDC_DUTY_SLOTS_BY_CHIP[_chip_of(machine or '')]
+
+
 # The FUNC_OUT_SEL field of GPIO_FUNCn_OUT_SEL_CFG_REG, per chip. A raw
 # register value carries more than the signal: on the C6 OUT_SEL is [7:0],
 # OUT_INV_SEL bit 8 and OEN_SEL bit 9, and IDF sets OEN_SEL, so a pad the
@@ -239,6 +259,8 @@ __all__ = [
     "RMT_SIG_OUT0_IDX_BY_CHIP",
     "LEDC_SIG_OUT_IDX_BY_CHIP",
     "ledc_route_signal",
+    "LEDC_DUTY_SLOTS_BY_CHIP",
+    "ledc_duty_slots",
     "OUT_SEL_MASK_BY_CHIP",
     "SIG_GPIO_OUT_IDX_BY_CHIP",
     "out_sel_mask",

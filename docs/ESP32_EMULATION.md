@@ -1076,6 +1076,10 @@ python -m pytest test/esp32/test_arduino_esp32_integration.py -v
 **Test firmware:** `test/esp32-emulator/binaries_lcgamboa/serial_led.ino.merged.bin`
 Source sketch: `test/esp32-emulator/sketches/serial_led/serial_led.ino`
 
+### 11.2a Component compatibility matrix (all ESP32 families)
+
+`test/backend/integration/test_esp32_component_matrix.py` runs one representative component per bus (LED + button, servo/LEDC, SSD1306 and BMP280 over I2C, ILI9341 over SPI, WS2812 over RMT, potentiometer/ADC, DHT22) on esp32, esp32-s3, esp32-c3 and esp32-c6 through the real worker, with strict xfails for unsupported cells. The support table, how to run it, and how to add a component are in [docs/wiki/esp32-component-matrix.md](wiki/esp32-component-matrix.md).
+
 ### 11.3 Skip Integration Tests (Unit Tests Only)
 
 ```bash

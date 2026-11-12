@@ -1236,6 +1236,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             spi_units,
             spi_cs_signals,
             ledc_route_signal,
+            ledc_duty_slots,
             out_sel_mask,
         )
     except ImportError:
@@ -1257,8 +1258,12 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         spi_units = sys.modules['esp32_signals'].spi_units
         spi_cs_signals = sys.modules['esp32_signals'].spi_cs_signals
         ledc_route_signal = sys.modules['esp32_signals'].ledc_route_signal
+        ledc_duty_slots = sys.modules['esp32_signals'].ledc_duty_slots
         out_sel_mask = sys.modules['esp32_signals'].out_sel_mask
     _signal_router = SignalRouter()
+    # Floats of the LEDC duty table (get_internals(6)) that belong to it: 16 on
+    # the classic ESP32 and the C6, 6 on the C3/S3 model (see esp32_signals).
+    _ledc_slots = ledc_duty_slots(machine)
     # The routes the frontend has been told about, as `gpio_routing` events.
     # Kept apart from `_signal_router` on purpose: `_on_gpio_matrix` updates
     # the router synchronously, so the router cannot tell the poll what is
@@ -2025,8 +2030,8 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                 # this IRQ, so read that instead when the library exposes it.
                 try:
                     duty_ptr = lib.qemu_picsimlab_get_internals(6)  # LEDC_CHANNEL_DUTY
-                    if duty_ptr:
-                        exact = float((ctypes.c_float * 16).from_address(duty_ptr)[ledc_ch])
+                    if duty_ptr and ledc_ch < _ledc_slots:
+                        exact = float((ctypes.c_float * _ledc_slots).from_address(duty_ptr)[ledc_ch])
                         if 0.0 <= exact <= 100.0:
                             intensity = round(exact, 2)
                 except Exception:
@@ -3509,13 +3514,13 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
 
     def _ledc_poll_thread() -> None:
         # Track last-emitted duty to avoid flooding identical updates
-        _last_duty = [0.0] * 16
+        _last_duty = [0.0] * _ledc_slots
         while not _stopped.wait(0.1):
             try:
                 ptr = lib.qemu_picsimlab_get_internals(6)  # LEDC_CHANNEL_DUTY
                 if ptr is None or ptr == 0:
                     continue
-                arr = (ctypes.c_float * 16).from_address(ptr)
+                arr = (ctypes.c_float * _ledc_slots).from_address(ptr)
                 # Reconcile the GPIO Matrix mirror first; any routing
                 # changes since the last poll are emitted as
                 # `gpio_routing` events so frontend's SignalRouter is
@@ -3524,7 +3529,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                 # Reconcile internal pull-up/down config (INPUT_PULLUP etc.)
                 # so the frontend's netlist can add the matching resistor.
                 _refresh_pin_pulls()
-                for ch in range(16):
+                for ch in range(_ledc_slots):
                     duty_pct = float(arr[ch])
                     if abs(duty_pct - _last_duty[ch]) < 0.01:
                         continue

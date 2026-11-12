@@ -397,6 +397,22 @@ class TestC6Signals(unittest.TestCase):
             self.assertIsNone(sig.ledc_route_signal(machine, 70))
             self.assertIsNone(sig.ledc_route_signal(machine, 87))
 
+    def test_ledc_duty_table_length_per_chip(self):
+        """get_internals(6) is float[16] on the classic and C6 models but
+        float[6] on the C3 model the S3 machine also uses; reading 16 there
+        turned the next device fields into ledc_duty events."""
+        self.assertEqual(sig.ledc_duty_slots('esp32-picsimlab'), 16)
+        self.assertEqual(sig.ledc_duty_slots(C6), 16)
+        self.assertEqual(sig.ledc_duty_slots('esp32s3-picsimlab'), 6)
+        self.assertEqual(sig.ledc_duty_slots(C3), 6)
+        self.assertEqual(sig.ledc_duty_slots('xiao-esp32c6'), 16)
+
+    def test_worker_reads_only_the_chips_duty_slots(self):
+        src = inspect.getsource(w.main)
+        self.assertNotIn('c_float * 16', src)
+        self.assertIn('ctypes.c_float * _ledc_slots', src)
+        self.assertIn('ledc_ch < _ledc_slots', src)
+
 
 # ── Compile lanes ────────────────────────────────────────────────────────────
 

@@ -95,6 +95,18 @@ describe('Esp32BridgeShim ADC channel map', () => {
     }
   });
 
+  it('maps the XIAO ESP32-C6 (ADC1 CH0-6 = GPIO0-6, XIAO A0-A2 = GPIO0-2)', () => {
+    // The C6's SARADC is the C3 model in QEMU: set_apin(ch) is what
+    // analogRead() of GPIO ch returns (component matrix adc_pot on the C6).
+    expect(channelFor('xiao-esp32c6', 0)).toBe(0);
+    expect(channelFor('xiao-esp32c6', 1)).toBe(1);
+    expect(channelFor('xiao-esp32c6', 6)).toBe(6);
+    // No ADC2 on the C6, and GPIO7+ are digital only.
+    expect(channelFor('xiao-esp32c6', 7)).toBe(-1);
+    expect(channelFor('xiao-esp32c6', 21)).toBe(-1);
+    expect(channelFor('xiao-esp32c6', 34)).toBe(-1);
+  });
+
   it('lets a bridge that knows its chip answer instead', () => {
     // A private overlay installs a bridge that resolves the map itself,
     // because the answer can differ per BACKEND and not only per chip. That
