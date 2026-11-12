@@ -1,0 +1,48 @@
+[package]
+edition      = "2024"
+name         = "velxio_rust"
+rust-version = "1.95"
+version      = "0.1.0"
+
+# One source, two chips. Velxio simulates the ESP32-C3 (the default feature,
+# target riscv32imc-unknown-none-elf); the same code builds for a real
+# XIAO ESP32-C6 with:
+#   cargo build --release --no-default-features --features esp32c6 \
+#       --target riscv32imac-unknown-none-elf
+[features]
+default = ["esp32c3"]
+esp32c3 = [
+  "esp-hal/esp32c3",
+  "esp-bootloader-esp-idf/esp32c3",
+  "esp-backtrace/esp32c3",
+  "esp-println/esp32c3",
+]
+esp32c6 = [
+  "esp-hal/esp32c6",
+  "esp-bootloader-esp-idf/esp32c6",
+  "esp-backtrace/esp32c6",
+  "esp-println/esp32c6",
+]
+
+[dependencies]
+esp-hal = { version = "~1.2.2", features = ["unstable"] }
+# Provides the app descriptor the ESP-IDF second-stage bootloader requires.
+esp-bootloader-esp-idf = { version = "0.6.0" }
+esp-backtrace = { version = "0.20.0", features = ["panic-handler", "println"] }
+# `auto`: prints over USB (USB-Serial-JTAG) when a USB host is attached, else
+# on UART0 (TX = GPIO21 on the C3, GPIO16 on the C6). Velxio's simulator shows
+# UART0, a real XIAO plugged into a PC shows USB. See PHASE0.md.
+esp-println = { version = "0.18.0", default-features = false, features = [
+  "critical-section",
+  "auto",
+] }
+
+[profile.dev]
+# The default debug profile is too slow and too big for these chips.
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1
+debug         = 2
+lto           = "fat"
+opt-level     = "s"

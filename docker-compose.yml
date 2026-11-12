@@ -13,7 +13,8 @@ services:
     container_name: velxio-dev
     restart: unless-stopped
     ports:
-      - "3080:80"
+      # Localhost only: the Rust build lane runs project build scripts as root.
+      - "127.0.0.1:3080:80"
     env_file:
       - path: ./backend/.env
         required: false
