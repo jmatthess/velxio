@@ -222,17 +222,20 @@ warning at the top of this document.
 ## 7. Local patches (libqemu-riscv32, ESP32-C3)
 
 The Rust (esp-hal) lane needs ESP32-C3 interrupts that the distributed
-`libqemu-riscv32` 1.2.7 does not model. `docs/qemu-patches/` holds the
-patches, on top of the 1.2.7 source archive `qemu-source-83a944ce`. They
-change only the RISC-V library; `libqemu-xtensa` stays the distributed one.
+`libqemu-riscv32` does not model. `docs/qemu-patches/` holds the patches. They
+apply to Velxio's `qemu-source-83a944ce` archive (the one its listing names
+for `libqemu-riscv32-amd64` 1.2.7), and the library Velxio uses is built from
+**83a944ce + docs/qemu-patches**. It is not a rebuild of the distributed 1.2.7
+binary (see "Reference build" below). The patches change only the RISC-V
+library; `libqemu-xtensa` stays the distributed one.
 
 | Patch | What it does | Origin |
 |---|---|---|
 | `0001-esp32c3-intmatrix-intr-status.patch` | `INTERRUPT_CORE0_INTR_STATUS_0/1` (0x600C20F8/FC) return the raw source levels instead of 0. esp-hal's trap dispatcher reads them to find the firing source; without them embassy / esp-rtos hang in `esp_rtos::start` and a `#[handler]` storms. | Espressif `cbf704f7e9ec` (esp-develop), unchanged |
-| `0002-esp32c3-gpio-status-latch.patch` | C3 GPIO per the TRM: the `INT_TYPE` event latches `GPIO_STATUS` whether or not `INT_ENA` is set; `STATUS_W1TC` clears it (a level that still holds sets it again); `GPIO_PCPU_INT` = `STATUS` & `INT_ENA` bit 0, so clearing `INT_ENA` (esp-hal's handler does) drops the source. The ESP32 (Xtensa) GPIO path is unchanged. | Velxio |
+| `0002-esp32c3-gpio-interrupts-and-pad-pulls.patch` | C3 GPIO per the TRM. The `INT_TYPE` event latches `GPIO_STATUS` whether or not `INT_ENA` is set; `STATUS_W1TC` clears it (a level that still holds sets it again). `GPIO_PCPU_INT` = `STATUS` & `INT_ENA` bit 0 and only that raises the GPIO source, so clearing `INT_ENA` (esp-hal's handler does) drops it; the NMI bit shows in `GPIO_PCPU_NMI_INT` only. The input sees the pad: a guest output's own edges go through the same latch, and an input pad that nothing drives reads its IO_MUX pull (`FUN_WPU`/`FUN_WPD`) as soon as IO_MUX is written, so `INPUT_PULLUP` + a low-level interrupt does not fire on the reset 0. Reset clears the pin configuration, status and PCPU registers. The ESP32 (Xtensa) GPIO path is unchanged. | Velxio |
 | `0003-esp32c3-picsimlab-capability-marker.patch` | Exports `const int velxio_cap_c3_intr_status = 1`. The worker looks for it and logs one warning line for a Rust run on a library without it. | Velxio |
-| `0004-esp-systimer-carry-subtick-remainder.patch` | The SYSTIMER counter carries its sub-tick (62.5 ns) remainder between reads instead of dropping it on every read. | backport from Velxio `qemu-source-98580369` |
-| `0005-esp-efuse-skip-reload-before-realize.patch` | Fixes a startup abort (`esp_efuse.c:141 assert(s->mirror)`) on every C3 run with `-nic` (a sketch that uses WiFi). The unmodified 83a944ce archive has this bug, but the distributed 1.2.7 binary does not, so this patch is what makes a rebuild match stock behaviour. | backport from Velxio `qemu-source-98580369` |
+| `0004-esp-systimer-carry-subtick-remainder.patch` | The SYSTIMER counter carries its sub-tick (62.5 ns) remainder between reads instead of dropping it on every read; the carry is zeroed on reset. | backport from Velxio `qemu-source-98580369` |
+| `0005-esp-efuse-skip-reload-before-realize.patch` | Fixes a startup abort (`esp_efuse.c:141 assert(s->mirror)`) on every C3 run with `-nic` (a sketch that uses WiFi). The unmodified 83a944ce archive has this bug, the distributed 1.2.7 binary does not, so without it a rebuild does not behave like stock. | backport from Velxio `qemu-source-98580369` |
 
 Espressif's `40edccac4156` (interrupts lost when MIE=0) is already in the
 83a944ce tree (`esp32c3_intmatrix_update_line`, `EspRISCVCPU.irq_lines`), so
@@ -243,62 +246,78 @@ it is not repeated here.
 On Ubuntu 22.04 (WSL works), with the dependencies from §2:
 
 ```bash
-# 1. the source of libqemu-riscv32 1.2.7; check its sha256 against the listing
-curl -o qemu-source-83a944ce.tar.gz \
-  "https://velxio.dev/api/pro/license/downloads/qemu-source-83a944ce?key=$VELXIO_LICENSE_KEY"
-sha256sum qemu-source-83a944ce.tar.gz
-# 65169f892030e5487ee5358280ce53dc89f89725d24ce795195df2fa771368a7
+set -euo pipefail
+VELXIO=/path/to/velxio            # this checkout
 
-# 2. unpack outside the Velxio checkout and apply the patches in order
+# 1. the source archive; check its sha256 against the listing
+curl -fo qemu-source-83a944ce.tar.gz \
+  "https://velxio.dev/api/pro/license/downloads/qemu-source-83a944ce?key=$VELXIO_LICENSE_KEY"
+echo "65169f892030e5487ee5358280ce53dc89f89725d24ce795195df2fa771368a7  qemu-source-83a944ce.tar.gz" \
+  | sha256sum -c -
+
+# 2. unpack OUTSIDE any git checkout, dry-run every patch, then apply in order
 mkdir -p ~/velxio-qemu && tar xzf qemu-source-83a944ce.tar.gz -C ~/velxio-qemu
 cd ~/velxio-qemu/velxio-qemu-83a944ce
-for p in /path/to/velxio/docs/qemu-patches/*.patch; do git apply "$p"; done
+for p in "$VELXIO"/docs/qemu-patches/0*.patch; do patch -p1 --forward --batch --dry-run < "$p"; done
+for p in "$VELXIO"/docs/qemu-patches/0*.patch; do patch -p1 --forward --batch < "$p"; done
 
 # 3. the stock build script (about 1 min on 32 cores)
 PATH=$HOME/.local/bin:$PATH bash build_libqemu-esp32.sh
 
 # 4. check and install
-nm -D --defined-only build/libqemu-riscv32.so | grep velxio_cap_c3_intr_status
-cp build/libqemu-riscv32.so /path/to/velxio/prebuilt/qemu/libqemu-riscv32.so
+nm -D --defined-only build/libqemu-riscv32.so | grep -E 'velxio_cap_c3_intr_status|qemu_picsimlab_'
+cp build/libqemu-riscv32.so "$VELXIO"/prebuilt/qemu/libqemu-riscv32.so
 ```
 
-`git apply` works in the unpacked archive although it is not a git
-repository; `patch -p1 < file` does the same. Keep `libqemu-xtensa.so` and the
-ROM blobs from the distributed set. To try the library without rebuilding the
-image: `docker cp build/libqemu-riscv32.so velxio-dev:/app/lib/`.
+Use `patch`, not `git apply`, unless the tree is its own repository: inside
+another git checkout (say, the archive unpacked under the Velxio repo),
+`git apply` resolves paths against that repository's root and silently skips
+every file outside the current directory, so it can report success having
+applied nothing. `--forward` refuses a patch that is already in, and the dry
+run stops the loop before anything is half-applied. Keep `libqemu-xtensa.so`
+and the ROM blobs from the distributed set. To try the library without
+rebuilding the image: `docker cp build/libqemu-riscv32.so velxio-dev:/app/lib/`.
 
-Reference build (2026-11-12, Ubuntu 22.04, GCC 11.4, glib 2.72):
+### Reference build
+
+2026-11-12, Ubuntu 22.04 (WSL), GCC 11.4, glib 2.72:
 
 | File | sha256 |
 |---|---|
 | distributed `libqemu-riscv32-amd64` 1.2.7 | `f11f7d894b6a6f7f90c62a289b646576ce7763d9baf4c4616dd3acd9f754c7e0` |
-| unmodified 83a944ce rebuilt | `d21fe3201fa703421617faca0cf14f33465df4d98f402ae2713e30d4979d09a6` |
-| 83a944ce + patches 0001-0005 | `f4ad747a211d1e1814e8f8367e91dc82de2c20f3ce4909ea702165c31e0afe0e` |
+| 83a944ce, unmodified | `d21fe3201fa703421617faca0cf14f33465df4d98f402ae2713e30d4979d09a6` |
+| 83a944ce + docs/qemu-patches 0001-0005 | `5933928178fbc1f60bfffe97d25543bc0caba51945bdf0299a08e9d8ef90a8df` |
 
-The builds are not byte-identical to the distributed one: that was built on
-Ubuntu 24.04 (GCC 13.3, newer static glib and slirp, glibc floor 2.38). Ours
-needs glibc 2.34. The `NEEDED` list (libgcrypt, libfdt, libz, libm, libc), the
-exported `qemu_picsimlab_*` / `picsimlab_*` API and the machines
-(`esp32c3`, `esp32c3-picsimlab`) are the same.
+These hashes do not reproduce on another machine: the library embeds build
+paths and debug info, and links static glib/slirp from the build host. The
+distributed 1.2.7 was built on Ubuntu 24.04 (GCC 13.3, glibc floor 2.38);
+these builds need glibc 2.34. Compare the interface instead: the `NEEDED`
+list (libgcrypt, libfdt, libz, libm, libc), the exported `qemu_picsimlab_*` /
+`picsimlab_*` symbols (`nm -D --defined-only`; the patched build adds only
+`velxio_cap_c3_intr_status`) and the machines (`esp32c3`, `esp32c3-picsimlab`).
 
 ### Tests
 
-In the dev container, with the library under test as
-`VELXIO_LIBQEMU_RISCV32` (`esp32c3-rom.bin` beside it):
+With the library under test as `VELXIO_LIBQEMU_RISCV32` (`esp32c3-rom.bin`
+beside it), in the dev container or a throwaway one from the same image:
 
-- `test/backend/integration/test_esp32c3_rust_interrupts.py`: the Phase 0
-  embassy and `#[handler]` + busy-wait probe images (`VELXIO_RUST_PROBES`),
-  plus esp-generate 2.0.0 `blocking` / `embassy` images
-  (`VELXIO_ESP_GENERATE_DIR`, generated with `-o esp32c3 [-o embassy
-  -o unstable-hal] -o log -o esp-backtrace`). 5/5 with the patched library;
-  4 of 5 fail on the distributed one.
-- `test/backend/integration/test_esp32c3_rust_emulation.py` (the Rust gate): 5/5
-  on both.
+- `test/backend/integration/test_esp32c3_rust_interrupts.py`: the seed, the
+  Phase 0 embassy and `#[handler]` + busy-wait probes and esp-generate 2.0.0
+  `blocking` / `embassy` images (`VELXIO_RUST_PROBES`, the shared probe
+  directory). 6/6 with the patched library; the embassy, `#[handler]` and
+  esp-generate embassy cases fail on the distributed one.
+- `test/backend/integration/test_esp32c3_gpio_interrupts.py`: Arduino
+  `INPUT_PULLUP` + `ONLOW` does not fire at attach and fires once on a press;
+  `FALLING` counts presses only; a Rust DHT22 driver decodes under the Rust
+  line-sensor shift. The ONLOW-at-attach case fails on a library without the
+  pad pulls of 0002.
+- `test/backend/integration/test_esp32c3_rust_emulation.py` (the Rust gate).
 - Arduino-ESP32 C3 sketches (blink, DHT22, HC-SR04, `attachInterrupt` FALLING
-  and ONLOW) give the same results on the distributed, unmodified-rebuilt and
-  patched libraries.
+  and ONLOW with the pin host-driven) give the same results on the
+  distributed, unmodified-rebuilt and patched libraries, and a WiFi (`-nic`)
+  run boots.
 
-### Busy-wait timing (stage 2)
+### Busy-wait timing
 
 esp-hal's `Delay` and `Instant::now()` poll SYSTIMER. Under `-icount`, every
 MMIO read in the middle of a translation block exits and replays the block,
@@ -312,12 +331,17 @@ Measured on the probe that busy-waits 250 ms:
 | `shift=auto` | 250 ms on average, but each period swings between 180 and 370 ms |
 | off | 251 ms (253 ms without patch 0004) |
 
-The esp-generate blocking template (`500 ms` busy-wait) took 6.3-7.3 s under
-shift 3, and 502 ms with icount off. So the worker runs a Rust esp-hal image on
-the C3 with `-icount` off (`icount_shift_for_run`), unless a line sensor
-(DHT22, HC-SR04, IR) is attached, which keeps shift 3 for pulse timing.
-Arduino / ESP-IDF images keep shift 3: their `delay()` sleeps in the idle task,
-so they never paid this cost.
+So the worker (`icount_shift_for_run`) runs a Rust esp-hal image on the C3
+with `-icount` off. With a line sensor (DHT22, HC-SR04, IR) attached at start
+it uses shift 6: a bit-banged Rust DHT22 driver decoded 12/12 frames at shift
+6 (shift 7 broke the checksum, and with `-icount` off the response is never
+seen), while its 250 ms `Delay` took ~0.40 s. A line sensor attached to a
+running Rust image prints a `[velxio]` line in the serial monitor asking for a
+restart, since `-icount` is fixed when QEMU starts. Arduino / ESP-IDF images
+keep shift 3: their `delay()` sleeps in the idle task. The worker logs which
+rule chose the setting on every C3 run: the compile lane's `firmware_kind`
+(`'rust'` from the Rust lane, passed through the browser with the firmware),
+else a scan of the image for an esp-hal source path.
 
 ## License notes
 

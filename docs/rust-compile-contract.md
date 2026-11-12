@@ -121,6 +121,7 @@ Same shape as the ESP-IDF lane (`CompileResponse`), plus `diagnostics`:
 | `error` | short summary on failure, e.g. `"cargo build failed (2 errors)"`. |
 | `error_kind` | set by the backend, never left to the regex classifier (closed set below). |
 | `diagnostics` | list, see below. `[]` on a clean build; `null` from non-Rust lanes. |
+| `firmware_kind` | `"rust"` on success, `null` on failure and from the other lanes. The browser sends it with the firmware (`start_esp32` / `load_firmware`) so the QEMU worker times the image as Rust (see `docs/BUILD-QEMU.md`, "Busy-wait timing") instead of guessing from its bytes. |
 
 While the job runs, `/api/compile/status/{id}` `stdout` streams
 human-readable lines: cargo status lines and each diagnostic's `rendered`

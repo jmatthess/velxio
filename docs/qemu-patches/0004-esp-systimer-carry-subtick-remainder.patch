@@ -2,12 +2,13 @@ SPDX-License-Identifier: GPL-2.0-or-later
 Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
 licensed under the GNU GPL version 2 or (at your option) any later version;
 see COPYING in the QEMU source tree.
-Base: Velxio qemu-source-83a944ce (the source of libqemu-riscv32-amd64 1.2.7).
-Origin: Velxio qemu-source-98580369 (backport of its esp_systimer.c change)
-Apply with: git apply <this file>   (or: patch -p1 < <this file>)
+Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
+from 83a944ce + docs/qemu-patches (0001-0005, in order).
+Origin: Velxio qemu-source-98580369 (backport of its esp_systimer.c change; reset of the carry added here)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
 
-From d1cf5d06975214695d8c8067c8d253f97ac33128 Mon Sep 17 00:00:00 2001
-From: Velxio local patches <local@localhost>
+From ab0723fc8bb2adca39546bb94753b034303377b6 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 10:49:35 +0000
 Subject: [PATCH 4/5] hw/timer/esp_systimer: carry the sub-tick remainder
  between counter updates
@@ -18,13 +19,15 @@ whole ticks, then moved the base to now. Dropping the remainder loses
 time per read rather than per unit of time, so a guest that polls the
 counter (esp-hal Delay / Instant::now, esp_timer busy-waits) sees time
 run several times slower than the virtual clock under -icount.
+
+The remainder is zeroed on reset.
 ---
- hw/timer/esp_systimer.c         | 9 ++++++++-
- include/hw/timer/esp_systimer.h | 2 ++
- 2 files changed, 10 insertions(+), 1 deletion(-)
+ hw/timer/esp_systimer.c         | 12 +++++++++++-
+ include/hw/timer/esp_systimer.h |  2 ++
+ 2 files changed, 13 insertions(+), 1 deletion(-)
 
 diff --git a/hw/timer/esp_systimer.c b/hw/timer/esp_systimer.c
-index 75f9861..d7a9f4e 100644
+index 75f9861..4253904 100644
 --- a/hw/timer/esp_systimer.c
 +++ b/hw/timer/esp_systimer.c
 @@ -33,7 +33,14 @@
@@ -43,6 +46,16 @@ index 75f9861..d7a9f4e 100644
      counter->value = (counter->value + ticks) & ESP_SYSTIMER_52BIT_MASK;
      counter->base = now;
  }
+@@ -593,6 +600,9 @@ static void esp_systimer_reset_hold(Object *obj, ResetType type)
+         comp->irq = irq;
+         comp->systimer = s;
+     }
++    for (int i = 0; i < ESP_SYSTIMER_COUNTER_COUNT; i++) {
++        s->counter[i].frac = 0;
++    }
+     esp_systimer_default_conf(s);
+ }
+ 
 diff --git a/include/hw/timer/esp_systimer.h b/include/hw/timer/esp_systimer.h
 index d8e2955..fe61ad2 100644
 --- a/include/hw/timer/esp_systimer.h
