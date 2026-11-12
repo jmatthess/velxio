@@ -505,13 +505,19 @@ describe('firmwareLoader — ESP32-C3 integration (fixture)', () => {
   it('readFirmwareFile loads .elf for ESP32-C3 board → base64', async () => {
     if (!esp32ElfData) return;
     const file = mockFile('blink.elf', esp32ElfData);
+    // A RISC-V ELF on a C3 board is converted to a flash image by the backend
+    // (/compile/elf-to-image) instead of flattening its segments.
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: true, binary_content: btoa('merged-image') }),
+    })));
     const result = await readFirmwareFile(file, 'esp32-c3');
+    vi.unstubAllGlobals();
 
     expect(result.format).toBe('elf');
     expect(result.elfInfo!.architectureName).toBe('RISC-V');
-    // base64 output
-    const decoded = atob(result.program);
-    expect(decoded.length).toBeGreaterThan(0);
+    expect(atob(result.program)).toBe('merged-image');
   });
 });
 

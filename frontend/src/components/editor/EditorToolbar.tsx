@@ -680,7 +680,7 @@ export const EditorToolbar = ({
         result.success ? '' : [result.stderr, result.error].filter(Boolean).join('\n'),
       );
       // Structured diagnostics (Rust) -> editor markers; empty clears them.
-      publishCompileDiagnostics(result.success ? [] : result.diagnostics);
+      if (activeBoard) publishCompileDiagnostics(activeBoard.activeFileGroupId, result.diagnostics);
 
       if (result.success) {
         const program = result.hex_content ?? result.binary_content ?? null;
@@ -1261,6 +1261,8 @@ export const EditorToolbar = ({
           board.languageMode,
         );
         setCompileLogs((prev: CompilationLog[]) => [...prev, ...resultLogs]);
+
+        publishCompileDiagnostics(board.activeFileGroupId, result.diagnostics);
 
         if (result.success) {
           const program = result.hex_content ?? result.binary_content ?? null;

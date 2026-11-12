@@ -130,6 +130,19 @@ export function boardSupportsLanguageMode(kind: BoardKind, mode: LanguageMode | 
   }
 }
 
+/**
+ * The mode to apply to a board loaded from a saved project. A kind this build
+ * does not know yet is an overlay board whose registration has not run
+ * (registerProBoards is async), so its BOARD_SUPPORTS_* membership is not
+ * known either: keep the saved mode and re-validate once the kind resolves.
+ * A known kind that cannot run the mode falls back to Arduino.
+ */
+export function languageModeForLoad(kind: BoardKind, mode: LanguageMode | undefined): LanguageMode {
+  if (!mode || mode === 'arduino') return 'arduino';
+  if (!isKnownBoardKind(kind)) return mode;
+  return boardSupportsLanguageMode(kind, mode) ? mode : 'arduino';
+}
+
 export interface WifiStatus {
   status: string; // 'initializing' | 'connected' | 'got_ip' | 'disconnected'
   ssid?: string;

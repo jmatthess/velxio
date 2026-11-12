@@ -59,7 +59,7 @@ function normPath(p: string): string {
 export function diagnosticMatchesFile(diagFile: string, fileName: string): boolean {
   const a = normPath(diagFile);
   const b = normPath(fileName);
-  return a === b || a.endsWith('/' + b);
+  return a === b;
 }
 
 /** Marker data for the diagnostics that belong to `fileName`. */
@@ -89,21 +89,29 @@ export function diagnosticsToMarkers(
   return out;
 }
 
-let current: readonly CompileDiagnostic[] = [];
+const byGroup = new Map<string, readonly CompileDiagnostic[]>();
 let version = 0;
 const listeners = new Set<() => void>();
 
-/** Replace the published diagnostics (empty list clears the markers). */
-export function publishCompileDiagnostics(diagnostics: readonly CompileDiagnostic[] | null | undefined): void {
+/**
+ * Replace the diagnostics of one board's file group (an empty list clears
+ * them). Keyed by group so two Rust boards that both have a `src/bin/main.rs`
+ * do not show each other's markers.
+ */
+export function publishCompileDiagnostics(
+  groupId: string,
+  diagnostics: readonly CompileDiagnostic[] | null | undefined,
+): void {
   const next = diagnostics ?? [];
-  if (next.length === 0 && current.length === 0) return;
-  current = next;
+  if (next.length === 0 && !byGroup.has(groupId)) return;
+  if (next.length === 0) byGroup.delete(groupId);
+  else byGroup.set(groupId, next);
   version += 1;
   listeners.forEach((l) => l());
 }
 
-export function getCompileDiagnostics(): readonly CompileDiagnostic[] {
-  return current;
+export function getCompileDiagnostics(groupId: string): readonly CompileDiagnostic[] {
+  return byGroup.get(groupId) ?? [];
 }
 
 export function getCompileDiagnosticsVersion(): number {

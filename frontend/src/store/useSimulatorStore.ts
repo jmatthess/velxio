@@ -29,6 +29,7 @@ import {
   BOARD_SUPPORTS_RUST,
   EMULATED_WIFI_SSIDS,
   boardSupportsLanguageMode,
+  languageModeForLoad,
   isKnownBoardKind,
   isPiBoardKind,
   isStm32BoardKind,
@@ -2376,6 +2377,13 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       // Still unknown: wait (a settled registry makes Run say why it cannot).
       if (!isKnownBoardKind(kind)) continue;
       pendingBoardKinds.delete(id);
+      // The registry now knows the kind: re-validate the mode that was kept
+      // while it was unknown (see languageModeForLoad).
+      if (board.languageMode && !boardSupportsLanguageMode(kind, board.languageMode)) {
+        set((s) => ({
+          boards: s.boards.map((bb) => (bb.id === id ? { ...bb, languageMode: 'arduino' } : bb)),
+        }));
+      }
       attachBoardRuntime(id, kind, pm);
       // The part of addBoard that read the registry before it knew the kind.
       if (isPiBoardKind(kind)) {
@@ -2940,13 +2948,11 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
         // A saved mode the board cannot run (a hand-edited .vlx, or a project
         // from a build that supported more) falls back to Arduino instead of
         // putting the board into a mode with no compiler for it.
-        if (
-          b.languageMode &&
-          b.languageMode !== 'arduino' &&
-          boardSupportsLanguageMode(b.boardKind as BoardKind, b.languageMode as LanguageMode)
-        ) {
-          patch.languageMode = b.languageMode as LanguageMode;
-        }
+        const loadedMode = languageModeForLoad(
+          b.boardKind as BoardKind,
+          b.languageMode as LanguageMode | undefined,
+        );
+        if (loadedMode !== 'arduino') patch.languageMode = loadedMode;
         if (b.name && b.name.trim()) patch.name = b.name;
         if (b.rotation) patch.rotation = normalizeRotation(b.rotation);
         // P2.4 — restore per-board persisted fields that ride in boards_json.
