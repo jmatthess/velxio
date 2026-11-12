@@ -327,6 +327,13 @@ export const BOARD_KIND_LABELS: Record<BoardKind, string> = {
   attiny85: 'ATtiny85',
 };
 
+/** Kinds the OSS build itself ships, snapshotted before any overlay patches
+ *  BOARD_KIND_LABELS. The overlay must not re-register or shadow these. */
+const OSS_BOARD_KINDS: ReadonlySet<string> = new Set(Object.keys(BOARD_KIND_LABELS));
+export function isOssBoardKind(kind: string): boolean {
+  return OSS_BOARD_KINDS.has(kind);
+}
+
 /** Display name for a board instance: the user's custom name if set, else the
  *  kind label. Route every user-facing board label through this so renamed
  *  boards show their name everywhere (file explorer, compile console, canvas). */

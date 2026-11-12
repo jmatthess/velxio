@@ -2,7 +2,7 @@ import React from 'react';
 import { useSimulatorStore } from '../../store/useSimulatorStore';
 import { isBoardSeated } from '../../utils/socketSnap';
 import { getProBoard } from '../../lib/proBoardRegistry';
-import type { BoardInstance, BoardLedVisuals } from '../../types/board';
+import { isOssBoardKind, type BoardInstance, type BoardLedVisuals } from '../../types/board';
 import { ArduinoUno } from '../velxio-components/ArduinoUno';
 import { ArduinoNano } from '../velxio-components/ArduinoNano';
 import { ArduinoMega } from '../velxio-components/ArduinoMega';
@@ -111,7 +111,8 @@ export const BoardOnCanvas = ({
     // a render function or we mount its custom element directly — the element
     // was defined by the overlay's import, and pinInfo lives on the DOM node
     // like any other board Web Component.
-    const proDef = getProBoard(boardKind);
+    // An OSS-owned kind always renders through its OSS case below.
+    const proDef = isOssBoardKind(boardKind) ? undefined : getProBoard(boardKind);
     if (proDef) {
       if (proDef.render) return proDef.render({ id, x, y, running: !!board.running });
       return React.createElement(proDef.tag, {

@@ -393,7 +393,10 @@ export const ComponentPickerModal: React.FC<ComponentPickerModalProps> = ({
 
   // Boards list: static OSS kinds + overlay-registered boards (proBoardRegistry).
   const allBoards = useMemo(() => {
-    return [...ALL_BOARDS, ...(listProBoards().map((d) => d.kind) as BoardKind[])];
+    // OSS first; an overlay def for a kind the OSS list already carries adds no second card.
+    return Array.from(
+      new Set([...ALL_BOARDS, ...(listProBoards().map((d) => d.kind) as BoardKind[])]),
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [proBoardsVersion]);
 

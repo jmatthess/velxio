@@ -252,7 +252,7 @@ export function buildStarterSections(defs: ProBoardDef[]): StarterSection[] {
       ],
     },
     // One card per ESP32 chip generation, XIAO variant preferred where
-    // Seeed makes one: classic → DevKit V1, S3/C3 → XIAO, C6 → XIAO (overlay).
+    // Seeed makes one: classic → DevKit V1, S3/C3 → XIAO, C6 → XIAO.
     // The S3 Sense sits here next to its sibling — a separate Seeed section
     // would repeat a brand this section already carries (operator call,
     // 2026-08-28).

@@ -436,8 +436,8 @@ const ONBOARD_LED_FOOTPRINTS: Record<string, Record<string, LedFootprint>> = {
   // The 5050 body under the "RGB" silk.
   'esp32-s3': { rgb: { x: 37.9, y: 200.1, size: 12 } },
   'xiao-esp32-s3': { led: { x: 82.5, y: 15, size: 6, color: '#ffb020' } },
-  // GPIO15 user LED (yellow), same corner as the S3's by the USB-C.
-  'xiao-esp32c6': { led: { x: 82.5, y: 15, size: 6, color: '#ffb020' } },
+  // GPIO15 user LED (yellow): the grey 5.5 x 2.6 part the SVG draws by the USB-C.
+  'xiao-esp32c6': { led: { x: 73.8, y: 15.8, size: 5, color: '#ffb020' } },
   // The 0603 at the corner by the D13 pad (Arduino's top view puts
   // LED_BUILTIN at that corner of the USB-C), the 5050 dome right of the
   // connector for the RGB.

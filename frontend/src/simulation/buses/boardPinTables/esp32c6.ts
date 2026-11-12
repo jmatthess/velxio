@@ -17,12 +17,13 @@ const ESP32C6_IO_MUX: readonly PinRow[] = [
   [2, 'spi', 2, 'miso'], // FSPIQ
   [6, 'spi', 2, 'sck'], // FSPICLK
   [7, 'spi', 2, 'mosi'], // FSPID
+  [16, 'spi', 2, 'cs', 0], // FSPICS0 (SPI2_IOMUX_PIN_NUM_CS)
 ];
 
 /** variants/XIAO_ESP32C6/pins_arduino.h: SDA D4, SCL D5, SCK D8, MISO D9, MOSI D10, SS D3. */
 const CONTROLLERS: ControllerDef[] = [
   { bus: 'uart', unit: 0, name: 'UART0', arduino: ['Serial0'], defaultPins: { tx: 16, rx: 17 } },
-  { bus: 'uart', unit: 1, name: 'UART1', arduino: ['Serial1'], defaultPins: { tx: 16, rx: 17 } },
+  { bus: 'uart', unit: 1, name: 'UART1', arduino: ['Serial1'], defaultPins: { tx: 5, rx: 4 } },
   {
     bus: 'spi',
     unit: 2,

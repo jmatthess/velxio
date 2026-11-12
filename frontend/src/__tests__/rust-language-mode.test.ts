@@ -56,7 +56,7 @@ describe('BOARD_SUPPORTS_RUST', () => {
     expect([...BOARD_SUPPORTS_RUST].sort()).toEqual([...C3_KINDS, 'xiao-esp32c6'].sort());
   });
 
-  it('is a subset of the ESP-IDF and MicroPython sets, so the language selector is reachable', () => {
+  it('is a subset of the ESP-IDF set (and of MicroPython, except the XIAO ESP32-C6), so the language selector is reachable', () => {
     for (const k of BOARD_SUPPORTS_RUST) {
       if (k !== 'xiao-esp32c6') expect(BOARD_SUPPORTS_MICROPYTHON.has(k)).toBe(true);
       expect(BOARD_SUPPORTS_ESPIDF.has(k)).toBe(true);
