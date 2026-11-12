@@ -1,4 +1,5 @@
-//! Real-time waiting that works the same in Velxio's simulator and on a board.
+//! INTERIM: real-time waiting that works the same in Velxio's simulator and on
+//! a board. Goes away once Velxio's QEMU reports interrupt sources.
 //!
 //! `Sleeper::sleep` arms a SYSTIMER alarm and halts the CPU (`wfi`) until it
 //! fires, the way FreeRTOS `delay()` does in Arduino sketches.

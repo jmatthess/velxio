@@ -20,35 +20,69 @@ button. Interrupt-driven code, embassy and esp-rtos all hang or interrupt-storm.
 | esp-generate | `2.0.0` (used once to get the project shape; not needed at runtime) |
 | esp-hal | `1.2.2` (`~1.2.2`, feature `unstable`) |
 | esp-bootloader-esp-idf | `0.6.0` (`esp_app_desc!()`, required by the bootloader) |
-| esp-println | `0.18.0` (`default-features = false`, `critical-section` + `auto`) |
+| esp-println | `0.18.0` (default features = `auto` + `colors` + `critical-section`, as esp-generate emits it) |
 | esp-backtrace | `0.20.0` (`panic-handler`, `println`) |
+| critical-section | `1.2.0` (in esp-generate's dependency set; unused by the interim main) |
 | esp-riscv-rt / riscv | `0.15.0` / `0.15.0` (via esp-hal) |
 | Host linker for build scripts | Debian `gcc 14.2.0` + `libc6-dev` (`apt-get install gcc libc6-dev`) |
 | Bootloader in the merged image | espflash's bundled ESP-IDF `v6.1-829` 2nd-stage bootloader |
 
-`Cargo.lock` has 145 packages. It was resolved with `rust-version = "1.95"`
+`Cargo.lock` has 145 packages (step 0 added `critical-section` to the root package's dependency list; no version changed). It was resolved with `rust-version = "1.95"`
 (cargo picks MSRV-compatible versions), and it serves both chip features
 (`--locked` works for C3 and C6).
 
-## Template layout
+## Template layout (D1: esp-generate layout, re-laid in step 0)
 
-```
-Cargo.toml   features: default = ["esp32c3"], esp32c3, esp32c6
-Cargo.lock
-build.rs     from esp-generate: adds -Tlinkall.x + friendly linker errors
-src/main.rs  blink D10 at 2 Hz, button D1 toggles slow/fast, println
-src/pins.rs  XIAO D0..D10 -> GPIO per chip, `xiao!(peripherals, D10)`
-src/sleep.rs Sleeper: SYSTIMER alarm + wfi with interrupts masked
-```
+Scaffolding: esp-generate 2.0.0 output with
+`esp-generate --headless -s --toolchain 1.99.1 -o esp32c3 -o unstable-hal -o esp-backtrace velxio_rust`,
+plus a small Velxio overlay. Every overlay block is marked
+`--- Velxio overlay ---`.
 
-There is no `.cargo/config*` and no `rust-toolchain*`. Nothing else is needed:
+| File | Origin |
+|---|---|
+| `build.rs`, `rust-toolchain.toml`, `.cargo/esp-config.toml`, `.clippy.toml`, `.gitignore` | esp-generate, byte-for-byte |
+| `.cargo/config.toml` | esp-generate (first part, byte-for-byte) + overlay appended: a C6 runner (`espflash flash --monitor --chip esp32c6`) and the aliases `cargo c6` (run on a real XIAO C6) and `cargo c6-build` |
+| `Cargo.toml` | esp-generate: same `[package]`, `[[bin]]`, profiles and dependency set. Overlay: the chip feature moves out of each dependency into `[features]` (`default = ["esp32c3"]`, `esp32c3`, `esp32c6`) |
+| `src/lib.rs` | esp-generate `#![no_std]` + overlay `pub mod pins; pub mod sleep;` |
+| `src/bin/main.rs` | overlay, **INTERIM** seed: blink D10 at 2 Hz, button D1 polled, println. It keeps esp-generate's header attributes and app descriptor. It is the seed's active tab |
+| `src/pins.rs` | overlay: XIAO D0..D10 -> GPIO per chip; `velxio_rust::xiao!(peripherals, D10)`, `pins::D`, `pins::CHIP` |
+| `src/sleep.rs` | overlay, **INTERIM**: Sleeper (SYSTIMER alarm + `wfi`, interrupts masked). Deleted, with its `lib.rs` line, when the QEMU interrupt fix lands |
+| `Cargo.lock` | overlay, generated (145 packages) |
+| `PHASE0.md` | this file: documentation, not a seed file |
+
+`sleep.rs` lives in the lib, not in `src/bin/`: a file in `src/bin/` would be
+auto-discovered as a second binary.
+
+The repo-root `.gitattributes` forces LF for `rust-template/**`, so a Windows
+checkout stays byte-identical to esp-generate output.
+
+**`scripts/regen-rust-template.sh [TEMPLATE_DIR]`** regenerates with the
+pinned esp-generate into a temp dir and checks:
+- byte-identical files;
+- the `config.toml` and `lib.rs` prefixes;
+- `Cargo.toml` package, bin, profiles and dependency set (via `tomllib`, after
+  folding the chip features back in).
+
+It exits 0 when everything matches and 1 on drift (with a diff). Verified both
+ways: the current template gives OK; a bumped esp-println version plus an
+edited rustflag gives two DRIFT lines and rc=1. Run it in the dev container
+(the docker cp steps are in its header).
+
+Notes:
 - `-Tlinkall.x` comes from `build.rs` (`cargo:rustc-link-arg`).
-- `build-std` is not needed: the rustup target ships a prebuilt `core`, and
-  `rust-src` is not installed.
-- esp-generate's `-C force-frame-pointers` rustflag only improves backtraces,
-  so it is dropped. If wanted, pass
-  `CARGO_TARGET_RISCV32IMC_UNKNOWN_NONE_ELF_RUSTFLAGS="-C force-frame-pointers"`,
-  but changing it rebuilds everything.
+- esp-generate's `[build] rustflags = ["-C", "force-frame-pointers"]` in
+  `.cargo/config.toml` now applies to backend builds as well. `rustc -v` shows
+  `-C force-frame-pointers` on the crate; the backend never sets `RUSTFLAGS`,
+  so config rustflags are honoured.
+- `[build] target = riscv32imc-unknown-none-elf` is overridden by `--target`.
+- `rust-toolchain.toml` lists only `riscv32imc` under `targets`. A local user
+  running `cargo c6` with the toolchain file in charge gets `riscv32imac` only
+  if they `rustup target add riscv32imac-unknown-none-elf`. That is left alone
+  so the file stays byte-for-byte.
+- Running esp-generate is NOT harmless. With `--toolchain 1.99.1` it installed
+  `rust-src` into 1.99.1; without `--toolchain` it installed a whole `stable`
+  toolchain. Never run it in the production image. Both were removed again from
+  `velxio-dev`.
 
 ## Exact build commands (what the backend must run)
 
@@ -67,9 +101,12 @@ CARGO_TERM_COLOR=never
 
 ```
 cargo build --release --target riscv32imc-unknown-none-elf --locked \
-      --message-format=json-render-diagnostics
+      --message-format=json
 espflash save-image --chip esp32c3 --merge <elf> out.bin
 ```
+
+(Phase 0 originally used `json-render-diagnostics`; step 0 below settles on
+`json`.)
 
 Then trim trailing `0xFF` (the worker pads it back with `pad_to_flash_size`).
 
@@ -79,16 +116,13 @@ Then trim trailing `0xFF` (the worker pads it back with `pad_to_flash_size`).
   nvs / phy_init / factory at 0x10000). App about 91 KB; trimmed image
   156,688 bytes. No `--flash-mode`/`--flash-size` flags were needed. espflash
   prints `App/part. size` to stdout.
-- stdout/stderr: with `json-render-diagnostics`, stdout carries the JSON
-  messages, and stderr carries both the rendered diagnostics AND cargo's status
-  lines (`Updating`, `Locking`, `Downloading`, `Compiling`, `Finished`). The
-  contract wants status lines on stdout, so Phase 1 must move lines matching
-  `^\s+(Updating|Locking|Adding|Downloading|Downloaded|Compiling|Finished|Blocking)`
-  from stderr to stdout. A syntax error exits with rc 101 and a normal rustc
-  diagnostic with ` --> src/main.rs:65:9`.
-- C6 (built, not emulated):
+- stdout/stderr: see "Step 0 answers" (b) below. With `--message-format=json`,
+  stdout carries every compiler message as JSON (spans plus `rendered`), and
+  stderr carries only cargo's own lines.
+- C6 (built, not emulated), via the feature switch:
   `cargo build --release --no-default-features --features esp32c6 --target riscv32imac-unknown-none-elf --locked`,
-  then `espflash save-image --chip esp32c6 --merge ...` (157,952 bytes trimmed).
+  then `espflash save-image --chip esp32c6 --merge ...` (158,816 bytes trimmed
+  after step 0).
 
 ## Build times (inside velxio-dev, this host)
 
@@ -225,3 +259,76 @@ docker exec -e VELXIO_RUST_IMAGE=/tmp/p0/tpl-c3.bin velxio-dev \
 docker exec -e CARGO_HOME=/var/cache/cargo velxio-dev \
     python -m pytest -v -p no:cacheprovider /tmp/test_esp32c3_rust_emulation.py
 ```
+
+## Step 0 answers (2026-11-12, after the D1 re-lay)
+
+All of these were run in `velxio-dev` with only the backend overrides:
+`RUSTUP_TOOLCHAIN=1.99.1`, `CARGO_HOME=/var/cache/cargo`, `CARGO_TARGET_DIR`,
+`--target`, `--locked`. No `RUSTFLAGS` and no `CARGO_ENCODED_RUSTFLAGS` were
+set (`env | grep -ci rustflags` = 0). The literal esp-generate
+`.cargo/config.toml` and `rust-toolchain.toml` were in place.
+
+- **C3:** `cargo build --release --target riscv32imc-unknown-none-elf --locked`
+  succeeds: 12.2 s on a fresh target dir with a warm registry, 0.7–0.9 s warm.
+  App 91,968 bytes.
+- **C6 (feature switch):**
+  `--no-default-features --features esp32c6 --target riscv32imac-unknown-none-elf --locked`
+  succeeds in 12.7 s, and `espflash save-image --chip esp32c6 --merge` gives a
+  158,816-byte trimmed image.
+
+**(a) Is `[unstable] build-std` ignored on stable without `rust-src`? YES,
+silently.**
+- `rust-src` was removed from 1.99.1
+  (`rustup component list --installed` shows no rust-src).
+- A clean build with the generated config still succeeded (rc 0).
+- The log has zero `Compiling core` / `Compiling compiler_builtins` lines; the
+  prebuilt `core` from `rust-std-riscv32imc` is used.
+- There was no warning about the `[unstable]` table on stdout or stderr.
+- Control: `-Zbuild-std=core` on the command line is rejected ("the `-Z` flag
+  is only accepted on the nightly channel"). So on stable, the config table is
+  dropped without a word, and the image needs no `rust-src`.
+- Afterwards `rust-src` was still absent: with `RUSTUP_TOOLCHAIN` set, rustup
+  does not install the toolchain file's `components`.
+
+**Toolchain file override: YES.**
+- With `rust-toolchain.toml` changed to `channel = "nightly-2026-10-01"`,
+  `RUSTUP_TOOLCHAIN=1.99.1 rustup show active-toolchain` prints
+  `1.99.1-x86_64-unknown-linux-gnu (overridden by environment variable RUSTUP_TOOLCHAIN)`,
+  `cargo -V` reports 1.99.1, and the build succeeds.
+- Without the variable, `RUSTUP_AUTO_INSTALL=0 rustup show active-toolchain`
+  errors that the file names an uninstalled toolchain.
+- **Hazard:** any rustup proxy (`cargo`, `rustc`, `rustup toolchain list`...)
+  run in the project directory WITHOUT `RUSTUP_TOOLCHAIN` *auto-installs* the
+  file's toolchain (it happened once here: a 1.101 nightly, removed again). So
+  every subprocess Phase 1 starts must carry `RUSTUP_TOOLCHAIN`; that includes
+  `cargo metadata`. As a safety net, also set `RUSTUP_AUTO_INSTALL=0`.
+
+**(b) `--message-format=json` vs `json-render-diagnostics`: use `json`.**
+Tested with an error (`let bad: u32 = "text";`) and, separately, a warning
+(an unused variable).
+
+| | `json` | `json-render-diagnostics` |
+|---|---|---|
+| stdout | `compiler-artifact` (151), `build-script-executed` (27), **`compiler-message`** for every warning and error, `build-finished {success}` | the same, but **no `compiler-message`** at all |
+| compiler message content | `message.level`, `message.code.code` (e.g. `E0308`, `unused_variables`), `message.message`, `message.spans[]` with `is_primary`, `file_name` (`src/bin/main.rs`, relative to the package), `line_start`/`column_start`/`line_end`/`column_end`, and **`message.rendered`** (the full human text with the `-->` arrow and the caret art) | rendered text only, written to stderr |
+| stderr | **only cargo's own lines**: `Compiling velxio_rust v0.1.0 (...)`, `Finished ...` on success; `Compiling ...` + `error: could not compile ... due to 1 previous error` on failure. On a cold build also `Updating`, `Locking`, `Downloading`, `Downloaded` | cargo's lines plus all rendered diagnostics, interleaved |
+
+The error produced two JSON messages: the `error` E0308 with primary span
+`src/bin/main.rs:53:20-53:26`, and a `failure-note` ("For more information
+about this error...") with no spans. Filter on `level in (error, warning)` and
+a primary span. The `executable` of the bin's `compiler-artifact` is the ELF
+path. So D4 works as written:
+- diagnostics come from the `compiler-message` primary spans;
+- the stderr shown to the user is each `rendered` text;
+- all of cargo's stderr goes to stdout, except the tail when the build fails
+  with no compiler errors.
+
+**Gate on the re-laid template: 5/5 PASS.**
+- Built by the test itself: cargo build 11.4 s, 491 toggles, median
+  half-period 258 ms slow and 52 ms fast.
+- Run again on the exact probe image `gate-template-c3.bin`: 5/5.
+
+**Probe images for the QEMU fix:** `E:\GitRepos\velxio-shared\rust-probes\`
+holds `gate-template-c3.bin`/`.elf`, `neg-embassy-esp-rtos.bin`,
+`neg-busywait-gpio-irq.bin`, the negative controls' sources, `probe.py`, and a
+README with the expected results before and after the fix, plus sha256 sums.

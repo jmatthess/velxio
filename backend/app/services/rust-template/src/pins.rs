@@ -1,6 +1,6 @@
 //! Seeed XIAO pin names (D0..D10) mapped to GPIOs for each chip.
 //!
-//! Use `xiao!(peripherals, D10)` to take the GPIO peripheral behind a XIAO
+//! Use `velxio_rust::xiao!(peripherals, D10)` to take the GPIO peripheral behind a XIAO
 //! pin name, and `pins::D[10]` for its GPIO number.
 //!
 //! | Pin | XIAO ESP32-C3 | XIAO ESP32-C6 |
