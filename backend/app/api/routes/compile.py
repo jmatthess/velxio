@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -1131,24 +1132,27 @@ async def _compile_job(
     started_at = job["started_at"]
     job_key = job.get("key")
 
-    # Live stdout buffer — written from a worker thread (espidf_compiler
-    # drain threads). dict[str].update with a single str assignment is GIL-
-    # protected so we don't need an explicit lock; the polling endpoint
-    # reads the same field.
+    # Live stdout buffer — written from worker threads (the compilers' drain
+    # threads, one per pipe). The append is a read-modify-write, so two
+    # threads calling at once (the Rust lane streams stdout AND stderr) would
+    # drop one line without the lock. The polling endpoint only reads the
+    # field, and a single str assignment is atomic under the GIL.
     COMPILE_JOBS[job_id]["stdout_buffer"] = ""
+    buffer_lock = threading.Lock()
 
     def on_progress_line(line: str) -> None:
         # Cap buffer at 256 KB so a runaway build can't OOM the process.
         # Keep the tail (most recent output) — that's what the user wants
         # to see anyway.
-        current = COMPILE_JOBS.get(job_id)
-        if current is None:
-            return
-        new = (current.get("stdout_buffer", "") or "") + line
-        if len(new) > 262_144:
-            new = new[-262_144:]
-        current["stdout_buffer"] = new
-        _scan_progress(line, current)
+        with buffer_lock:
+            current = COMPILE_JOBS.get(job_id)
+            if current is None:
+                return
+            new = (current.get("stdout_buffer", "") or "") + line
+            if len(new) > 262_144:
+                new = new[-262_144:]
+            current["stdout_buffer"] = new
+            _scan_progress(line, current)
 
     heavy = _is_heavy_compile(request.board_fqbn)
     lane_name = "heavy" if heavy else "light"
@@ -1524,7 +1528,11 @@ async def compile_start(
         _CACHE_BYPASS_TOKEN
         and http_request.headers.get("x-velxio-cache-bypass", "") == _CACHE_BYPASS_TOKEN
     )
-    cached = None if bypass_cache else _artifact_load(key)
+    # A Rust image cached while the lane was enabled must not be handed out
+    # once it is off (VELXIO_RUST_ENABLE unset, or the toolchain gone): the
+    # build then reports "disabled" like any other Rust compile.
+    rust_lane_off = request.language == "rust" and not rust_compiler.available
+    cached = None if (bypass_cache or rust_lane_off) else _artifact_load(key)
     if cached is not None:
         job_id = uuid.uuid4().hex
         now = time.time()
@@ -1653,6 +1661,24 @@ class ElfToImageResponse(BaseModel):
 # base64 of the 16 MB ELF cap, plus slack for line breaks.
 _MAX_ELF_B64_CHARS = (rust_compiler_module.MAX_ELF_BYTES * 4) // 3 + 4096
 
+# elf-to-image is not behind VELXIO_RUST_ENABLE: that flag exists because a
+# cargo build runs the project's build.rs and proc-macros as root, and this
+# endpoint runs none of the user's code — only espflash parsing an ELF. It
+# does cost CPU, memory (a 16 MB body + a temp copy) and disk, though, and it
+# is outside the compile queue, so it gets its own small bound: at most two
+# conversions at once, a request waits at most this long for a slot (then
+# 503), and espflash itself is killed after ESPFLASH_TIMEOUT_S.
+_ELF_TO_IMAGE_CONCURRENCY = 2
+_ELF_TO_IMAGE_WAIT_S = 30.0
+_elf_to_image_slots: asyncio.Semaphore | None = None
+
+
+def _elf_slots() -> asyncio.Semaphore:
+    global _elf_to_image_slots
+    if _elf_to_image_slots is None:
+        _elf_to_image_slots = asyncio.Semaphore(_ELF_TO_IMAGE_CONCURRENCY)
+    return _elf_to_image_slots
+
 
 @router.post("/elf-to-image", response_model=ElfToImageResponse)
 async def elf_to_image(request: ElfToImageRequest):
@@ -1661,7 +1687,8 @@ async def elf_to_image(request: ElfToImageRequest):
     The Wokwi-style local workflow: build with cargo yourself, load the ELF.
     `espflash save-image --merge` adds the bootloader and partition table the
     way a Velxio Rust build does, so the result boots in the emulator (a
-    flattened ELF does not). Only espflash runs; no user code is executed.
+    flattened ELF does not). Only espflash runs; no user code is executed,
+    which is why it works without VELXIO_RUST_ENABLE (see the bound above).
     """
     if len(request.elf_base64) > _MAX_ELF_B64_CHARS:
         raise HTTPException(status_code=413, detail="ELF is larger than 16 MB")
@@ -1684,7 +1711,15 @@ async def elf_to_image(request: ElfToImageRequest):
             status_code=422,
             detail=f"chip {chip!r} is not supported; use esp32c3 or esp32c6",
         )
-    result = await rust_compiler_module.elf_to_image(data, chip)
+    slots = _elf_slots()
+    try:
+        await asyncio.wait_for(slots.acquire(), timeout=_ELF_TO_IMAGE_WAIT_S)
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=503, detail="ELF conversion is busy; try again shortly")
+    try:
+        result = await rust_compiler_module.elf_to_image(data, chip)
+    finally:
+        slots.release()
     if result.get("unavailable"):
         raise HTTPException(status_code=503, detail=result["error"])
     result.pop("unavailable", None)

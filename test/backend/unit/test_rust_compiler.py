@@ -91,13 +91,36 @@ def compiler_message(level="error", message="mismatched types", code="E0308",
     }
 
 
+# What cargo 1.99.1 (and any cargo >= 1.95) prints for `--locked` against a
+# lock that Cargo.toml has outgrown. Both `cargo metadata` and `cargo build`.
+STALE_LOCK_1_99 = (
+    "error: cannot update the lock file /var/lib/velxio-build/rust-esp32c3/project/Cargo.lock "
+    "because --locked was passed to prevent this\n"
+    "help: to generate the lock file without accessing the network, remove the --locked flag "
+    "and use --offline instead.\n"
+)
+ESPFLASH_STDERR = "[2026-11-12T10:00:00Z INFO ] Image successfully saved!\n"
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
 class FakeRunner:
     """Stands in for run_group: answers metadata / build / save-image."""
 
     def __init__(self, *, metadata=None, build_stdout=None, build_stderr=None,
                  build_rc=0, metadata_rc=0, metadata_stderr="", image=None,
-                 espflash_rc=0, build_timed_out=False, stale_lock_once=False):
+                 espflash_rc=0, build_timed_out=False, stale_lock_once=False,
+                 build_stale_lock_once=False, clock=None, cost=None):
         self.calls: list[dict] = []
+        self.build_stale_lock_once = build_stale_lock_once
+        self.clock = clock
+        self.cost = cost or {}
         self.metadata = metadata if metadata is not None else make_metadata()
         self.build_stdout = build_stdout if build_stdout is not None else [
             json.dumps(artifact()),
@@ -118,9 +141,16 @@ class FakeRunner:
     def __call__(self, cmd, *, cwd, env, timeout, on_stdout=None, on_stderr=None, nice=None):
         self.calls.append({"cmd": list(cmd), "cwd": cwd, "env": dict(env), "timeout": timeout})
         sub = cmd[1]
+        if self.clock is not None:
+            self.clock.t += self.cost.get(sub, 0)
         if sub == "metadata":
             if self.stale_lock_once and "--locked" in cmd:
-                return rc.RunResult(101, "", "error: the lock file /p/Cargo.lock needs to be updated but --locked was passed to prevent this\n")
+                return rc.RunResult(101, "", STALE_LOCK_1_99)
+        if sub == "build" and self.build_stale_lock_once and "--locked" in cmd:
+            if on_stderr:
+                on_stderr(STALE_LOCK_1_99)
+            return rc.RunResult(101, "", STALE_LOCK_1_99)
+        if sub == "metadata":
             return rc.RunResult(self.metadata_rc, json.dumps(self.metadata) if self.metadata_rc == 0 else "",
                                 self.metadata_stderr)
         if sub == "build":
@@ -138,7 +168,9 @@ class FakeRunner:
                 Path(cmd[-1]).write_bytes(self.image)
                 if on_stdout:
                     on_stdout("App/part. size: 91,968/4,128,768 bytes, 2.23%\n")
-                return rc.RunResult(0, "App/part. size: 91,968/4,128,768 bytes, 2.23%\n", "")
+                if on_stderr:
+                    on_stderr(ESPFLASH_STDERR)
+                return rc.RunResult(0, "App/part. size: 91,968/4,128,768 bytes, 2.23%\n", ESPFLASH_STDERR)
             return rc.RunResult(1, "", "Error: espflash::app_desc_missing\n")
         raise AssertionError(f"unexpected command {cmd}")
 
@@ -368,16 +400,17 @@ class WorkspaceSyncTests(unittest.TestCase):
             self.assertEqual((proj / "src/main.rs").read_text(), "m2")
             self.assertAlmostEqual((proj / "Cargo.toml").stat().st_mtime, old, delta=1)
 
-    def test_files_cargo_created_are_removed(self):
+    def test_stray_files_are_removed(self):
+        # (A cargo-generated Cargo.lock is the one exception: KeepGeneratedLockTests.)
         with tempfile.TemporaryDirectory() as d:
             proj = Path(d) / "project"
             rc.sync_workspace(proj, {"Cargo.toml": "a"})
-            (proj / "Cargo.lock").write_text("generated")
             (proj / "stray").mkdir()
             (proj / "stray" / "f").write_text("x")
+            (proj / "build-output.txt").write_text("x")
             rc.sync_workspace(proj, {"Cargo.toml": "a"})
-            self.assertFalse((proj / "Cargo.lock").exists())
             self.assertFalse((proj / "stray").exists())
+            self.assertFalse((proj / "build-output.txt").exists())
 
     def test_bytes_are_written_verbatim(self):
         with tempfile.TemporaryDirectory() as d:
@@ -446,7 +479,7 @@ class CommandAndEnvTests(CompilerCase):
         self.assertIn("--locked", cmd)
         self.assertIn("--message-format=json", cmd)
         self.assertNotIn("--no-default-features", cmd)
-        self.assertEqual(build["timeout"], 720)
+        self.assertAlmostEqual(build["timeout"], 720, delta=5)  # whole-build budget
         self.assertEqual(Path(build["cwd"]), self.root / "rust-esp32c3" / "project")
 
     def test_no_lock_no_locked(self):
@@ -1108,6 +1141,277 @@ class ElfToImageTests(unittest.TestCase):
             resp = self.call(elf_base64=base64.b64encode(self.elf()).decode())
         self.assertFalse(resp.success)
         self.assertIn("bad elf", resp.stderr)
+
+
+# ── Fix round 1 (review findings) ────────────────────────────────────────────
+
+class StaleLockTests(CompilerCase):
+    def test_regex_matches_current_and_old_cargo_wording(self):
+        self.assertTrue(rc.is_stale_lock(STALE_LOCK_1_99))
+        self.assertTrue(rc.is_stale_lock(
+            "error: cannot create the lock file /p/Cargo.lock because --locked was passed to prevent this\n"))
+        self.assertTrue(rc.is_stale_lock(
+            "error: the lock file /p/Cargo.lock needs to be updated but --locked was passed to prevent this\n"))
+        self.assertFalse(rc.is_stale_lock("error: failed to parse manifest at `/p/Cargo.toml`\n"))
+        self.assertFalse(rc.is_stale_lock(""))
+
+    def test_metadata_stale_lock_retries_unlocked(self):
+        runner = FakeRunner(stale_lock_once=True)
+        res = self.build(runner)
+        self.assertTrue(res["success"], res)
+        metas = runner.by("metadata")
+        self.assertEqual(len(metas), 2)
+        self.assertIn("--locked", metas[0]["cmd"])
+        self.assertNotIn("--locked", metas[1]["cmd"])
+        self.assertNotIn("--locked", runner.by("build")[0]["cmd"])
+
+    def test_build_stale_lock_retries_unlocked(self):
+        runner = FakeRunner(build_stale_lock_once=True)
+        res = self.build(runner)
+        self.assertTrue(res["success"], res)
+        builds = runner.by("build")
+        self.assertEqual(len(builds), 2)
+        self.assertIn("--locked", builds[0]["cmd"])
+        self.assertNotIn("--locked", builds[1]["cmd"])
+        self.assertIn("building without --locked", res["stdout"])
+        # The first attempt's error does not leak into the result.
+        self.assertNotIn("cannot update the lock file", res["stdout"] + res["stderr"])
+
+
+class EspflashOutputTests(CompilerCase):
+    def test_success_log_goes_to_stdout(self):
+        res = self.build(FakeRunner())
+        self.assertTrue(res["success"])
+        self.assertIn("Image successfully saved!", res["stdout"])
+        self.assertNotIn("Image successfully saved!", res["stderr"])
+
+    def test_failure_keeps_espflash_stderr(self):
+        res = self.build(FakeRunner(espflash_rc=1))
+        self.assertIn("app_desc", res["stderr"])
+
+    def test_update_check_is_off(self):
+        runner = FakeRunner()
+        self.build(runner)
+        for call in runner.calls:
+            self.assertEqual(call["env"]["ESPFLASH_SKIP_UPDATE_CHECK"], "1")
+
+
+class DeadlineTests(CompilerCase):
+    def build_with_clock(self, cost, **kw):
+        clock = FakeClock()
+        runner = FakeRunner(clock=clock, cost=cost, **kw)
+        with mock.patch.object(rc, "_now", clock):
+            res = self.build(runner)
+        return res, runner
+
+    def test_steps_share_one_budget(self):
+        res, runner = self.build_with_clock({"metadata": 100, "build": 500})
+        self.assertTrue(res["success"])
+        meta, build, flash = runner.calls
+        self.assertEqual(meta["timeout"], rc.METADATA_TIMEOUT_S)
+        self.assertAlmostEqual(build["timeout"], 720 - 100)
+        self.assertAlmostEqual(flash["timeout"], min(rc.ESPFLASH_TIMEOUT_S, 720 - 600))
+
+    def test_total_never_exceeds_the_budget(self):
+        res, runner = self.build_with_clock({"metadata": 100, "build": 610})
+        # 100 s metadata + 610 s build leave espflash 10 s, not its own 120.
+        self.assertAlmostEqual(runner.calls[-1]["timeout"], 10)
+        self.assertTrue(res["success"])
+
+    def test_retry_draws_from_the_same_budget(self):
+        res, runner = self.build_with_clock({"build": 300}, build_stale_lock_once=True)
+        b1, b2 = runner.by("build")
+        self.assertAlmostEqual(b1["timeout"], 720)
+        self.assertAlmostEqual(b2["timeout"], 720 - 300)
+
+    def test_exhausted_budget_skips_espflash(self):
+        res, runner = self.build_with_clock({"build": 720})
+        self.assertFalse(res["success"])
+        self.assertIn("timed out", res["error"])
+        self.assertEqual(res["error_kind"], "unknown")
+        self.assertEqual(runner.by("save-image"), [])
+
+
+class KeepGeneratedLockTests(unittest.TestCase):
+    def test_lock_kept_when_manifest_unchanged_and_none_sent(self):
+        with tempfile.TemporaryDirectory() as d:
+            proj = Path(d) / "project"
+            rc.sync_workspace(proj, {"Cargo.toml": "a"})
+            (proj / "Cargo.lock").write_text("generated")
+            rc.sync_workspace(proj, {"Cargo.toml": "a", "src/main.rs": "m"})
+            self.assertEqual((proj / "Cargo.lock").read_text(), "generated")
+
+    def test_lock_dropped_when_manifest_changes(self):
+        with tempfile.TemporaryDirectory() as d:
+            proj = Path(d) / "project"
+            rc.sync_workspace(proj, {"Cargo.toml": "a"})
+            (proj / "Cargo.lock").write_text("generated")
+            rc.sync_workspace(proj, {"Cargo.toml": "b"})
+            self.assertFalse((proj / "Cargo.lock").exists())
+
+    def test_a_sent_lock_replaces_the_generated_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            proj = Path(d) / "project"
+            rc.sync_workspace(proj, {"Cargo.toml": "a"})
+            (proj / "Cargo.lock").write_text("generated")
+            rc.sync_workspace(proj, {"Cargo.toml": "a", "Cargo.lock": "sent"})
+            self.assertEqual((proj / "Cargo.lock").read_text(), "sent")
+
+
+class ChipSwitchFeatureTests(unittest.TestCase):
+    def test_seed_shape(self):
+        pkg = {"features": {"default": ["esp32c3"], "esp32c3": ["esp-hal/esp32c3"],
+                            "esp32c6": ["esp-hal/esp32c6"]}}
+        self.assertEqual(rc.chip_switch_features(pkg, "esp32c6"), (["esp32c6"], []))
+
+    def test_other_defaults_are_kept(self):
+        pkg = {"features": {"default": ["esp32c3", "log", "esp-println/colors"],
+                            "esp32c3": [], "esp32c6": [], "log": []}}
+        feats, dropped = rc.chip_switch_features(pkg, "esp32c6")
+        self.assertEqual(feats, ["esp32c6", "log", "esp-println/colors"])
+        self.assertEqual(dropped, [])
+
+    def test_defaults_that_pull_the_other_chip_are_dropped(self):
+        pkg = {"features": {
+            "default": ["board-xiao", "wifi", "dep:heapless", "esp-hal/esp32c3"],
+            "board-xiao": ["board-common"], "board-common": ["esp32c3"],
+            "wifi": [], "esp32c3": [], "esp32c6": []}}
+        feats, dropped = rc.chip_switch_features(pkg, "esp32c6")
+        self.assertEqual(feats, ["esp32c6", "wifi"])
+        self.assertEqual(dropped, ["board-xiao", "dep:heapless", "esp-hal/esp32c3"])
+
+    def test_build_passes_them(self):
+        case = CompilerCase()
+        case.setUp()
+        try:
+            meta = make_metadata()
+            meta["packages"][0]["features"] = {"default": ["esp32c3", "log"], "esp32c3": [],
+                                               "esp32c6": [], "log": []}
+            runner = FakeRunner(metadata=meta)
+            res = case.build(runner, rust_chip="esp32c6")
+            cmd = runner.by("build")[0]["cmd"]
+            i = cmd.index("--features")
+            self.assertEqual(cmd[i + 1], "esp32c6,log")
+            self.assertIn("--no-default-features", cmd)
+            self.assertTrue(res["success"])
+        finally:
+            case.tearDown()
+
+
+class ProgressBufferTests(unittest.TestCase):
+    def test_two_drain_threads_lose_no_lines(self):
+        import threading
+
+        n_threads, n_lines = 4, 3000
+
+        async def fake_run_compile(request, files, progress_callback=None, **kw):
+            def pump(tag):
+                for i in range(n_lines):
+                    progress_callback(f"{tag}{i}\n")
+            ts = [threading.Thread(target=pump, args=(f"t{k}-",)) for k in range(n_threads)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            return CompileResponse(success=False, stdout="", stderr="", error="x")
+
+        req = CompileRequest(files=[{"name": "Cargo.toml", "content": "x"}],
+                             board_fqbn="esp32:esp32:esp32c3", language="rust")
+        job_id = "job-buffer"
+        compile_module.COMPILE_JOBS[job_id] = {"state": "pending", "stage": "queued",
+                                               "started_at": time.time(), "key": None}
+        # Switch threads often, so a read-modify-write without the lock loses
+        # lines on every run (checked: 5/5 failures with the lock removed).
+        old_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        self.addCleanup(sys.setswitchinterval, old_interval)
+        try:
+            with mock.patch.object(compile_module, "_run_compile", fake_run_compile), \
+                    mock.patch.object(compile_module, "record_compile", mock.AsyncMock()):
+                run(compile_module._compile_job(job_id, req, [], None))
+            buf = compile_module.COMPILE_JOBS[job_id]["stdout_buffer"]
+            self.assertEqual(buf.count("\n"), n_threads * n_lines)
+        finally:
+            compile_module.COMPILE_JOBS.pop(job_id, None)
+
+
+class CacheGateTests(unittest.TestCase):
+    def _start(self, enabled: bool):
+        req = CompileRequest(files=[{"name": "Cargo.toml", "content": "x"}],
+                             board_fqbn="esp32:esp32:esp32c3", language="rust")
+        http = mock.MagicMock()
+        http.headers = {}
+        cached = {"success": True, "binary_content": "AA==", "stdout": "", "stderr": ""}
+        with mock.patch.object(compile_module, "_artifact_load", return_value=cached) as load, \
+                mock.patch.object(compile_module, "_compile_job", mock.AsyncMock()) as job, \
+                mock.patch.object(compile_module, "_record_async_metric", mock.AsyncMock()), \
+                mock.patch.object(type(compile_module.rust_compiler), "available",
+                                  new_callable=mock.PropertyMock, return_value=enabled):
+            async def go():
+                resp = await compile_module.compile_start(req, http, None)
+                await asyncio.sleep(0)
+                return resp
+            resp = run(go())
+        state = compile_module.COMPILE_JOBS.pop(resp.job_id)
+        for k, v in list(compile_module.JOB_BY_KEY.items()):
+            if v == resp.job_id:
+                compile_module.JOB_BY_KEY.pop(k)
+        return load, job, state
+
+    def test_cache_hit_when_enabled(self):
+        load, job, state = self._start(True)
+        load.assert_called_once()
+        self.assertEqual(state["state"], "done")
+        job.assert_not_called()
+
+    def test_no_cache_when_the_lane_is_off(self):
+        load, job, state = self._start(False)
+        load.assert_not_called()
+        self.assertEqual(state["state"], "pending")
+        job.assert_called_once()
+
+
+class ElfConcurrencyTests(unittest.TestCase):
+    def test_busy_is_503(self):
+        elf = ElfToImageTests.elf()
+        req = compile_module.ElfToImageRequest(elf_base64=base64.b64encode(elf).decode())
+
+        async def go():
+            compile_module._elf_to_image_slots = None
+            slots = compile_module._elf_slots()
+            for _ in range(compile_module._ELF_TO_IMAGE_CONCURRENCY):
+                await slots.acquire()
+            with mock.patch.object(compile_module, "_ELF_TO_IMAGE_WAIT_S", 0.01):
+                with self.assertRaises(compile_module.HTTPException) as cm:
+                    await compile_module.elf_to_image(req)
+            return cm.exception.status_code
+        try:
+            self.assertEqual(run(go()), 503)
+        finally:
+            compile_module._elf_to_image_slots = None
+
+    def test_slot_is_released(self):
+        elf = ElfToImageTests.elf()
+        req = compile_module.ElfToImageRequest(elf_base64=base64.b64encode(elf).decode())
+
+        def fake(cmd, **kw):
+            Path(cmd[-1]).write_bytes(b"\x01")
+            return rc.RunResult(0, "", ESPFLASH_STDERR)
+
+        async def go():
+            compile_module._elf_to_image_slots = None
+            for _ in range(compile_module._ELF_TO_IMAGE_CONCURRENCY + 2):
+                resp = await compile_module.elf_to_image(req)
+                self.assertTrue(resp.success)
+                self.assertIn("successfully saved", resp.stdout)
+                self.assertEqual(resp.stderr, "")
+            return compile_module._elf_slots()._value
+        try:
+            with mock.patch.object(rc, "find_tool", return_value="/x/espflash"), \
+                    mock.patch.object(rc, "run_group", fake):
+                self.assertEqual(run(go()), compile_module._ELF_TO_IMAGE_CONCURRENCY)
+        finally:
+            compile_module._elf_to_image_slots = None
 
 
 if __name__ == "__main__":
