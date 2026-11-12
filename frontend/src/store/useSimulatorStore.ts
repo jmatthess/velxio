@@ -708,6 +708,7 @@ export class Esp32BridgeShim {
     ) {
       return pin >= 0 && pin <= 5 ? pin : -1;
     }
+    if (kind === 'xiao-esp32c6') return pin >= 0 && pin <= 6 ? pin : -1; // ADC1 CH0-6 on GPIO0-6
     if (pin >= 36 && pin <= 39) return pin - 36; // GPIO 36→CH0 … 39→CH3
     if (pin >= 32 && pin <= 35) return pin - 28; // GPIO 32→CH4 … 35→CH7
     // Classic ESP32 ADC2: GPIO4/0/2/15/13/12/14/27/25/26 → ch0..9, answered as
@@ -1520,6 +1521,7 @@ const ESP32_RISCV_KINDS = new Set<BoardKind>([
   'esp32-c3',
   'xiao-esp32-c3',
   'aitewinrobot-esp32c3-supermini',
+  'xiao-esp32c6',
 ]);
 
 function isEsp32Kind(kind: BoardKind): boolean {

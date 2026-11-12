@@ -28,6 +28,7 @@ describe('issue #139 — BOARD_SUPPORTS_ESPIDF', () => {
     'arduino-nano-esp32',
     'esp32-c3',
     'xiao-esp32-c3',
+    'xiao-esp32c6',
     'aitewinrobot-esp32c3-supermini',
   ];
 
@@ -57,6 +58,8 @@ describe('issue #139 — BOARD_SUPPORTS_ESPIDF', () => {
     // matches — so every espidf-capable board must be in the outer set or
     // the option would be unreachable.
     for (const kind of BOARD_SUPPORTS_ESPIDF) {
+      // XIAO ESP32-C6: no MicroPython yet; the selector shows through ESP-IDF/Rust.
+      if (kind === 'xiao-esp32c6') continue;
       expect(BOARD_SUPPORTS_MICROPYTHON.has(kind)).toBe(true);
     }
   });

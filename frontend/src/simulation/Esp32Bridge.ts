@@ -70,6 +70,7 @@ export function toQemuBoardType(kind: BoardKind): 'esp32' | 'esp32-s3' | 'esp32-
   if (proFam) return proFam;
   if (kind === 'esp32-s3' || kind === 'xiao-esp32-s3' || kind === 'arduino-nano-esp32')
     return 'esp32-s3';
+  if (kind === 'xiao-esp32c6') return 'esp32-c6';
   if (kind === 'esp32-c3' || kind === 'xiao-esp32-c3' || kind === 'aitewinrobot-esp32c3-supermini')
     return 'esp32-c3';
   return 'esp32'; // esp32, esp32-devkit-c-v4, esp32-cam, wemos-lolin32-lite
@@ -200,6 +201,8 @@ export interface ChipFramebufferFrame {
 }
 
 export class Esp32Bridge {
+  /** Backend uart id for the USB-Serial-JTAG console (ESP32-C6). */
+  static readonly USB_SERIAL_JTAG_UART = 0x10;
   readonly boardId: string;
   readonly boardKind: BoardKind;
 
@@ -380,6 +383,7 @@ export class Esp32Bridge {
       case 'arduino-nano-esp32':
         return 43;
       case 'esp32-c6':
+      case 'xiao-esp32c6':
         return 16; // U0TXD default on the C6 (silkscreen TX on the DevKitC-1)
       case 'esp32-c3':
       case 'xiao-esp32-c3':
@@ -514,7 +518,11 @@ export class Esp32Bridge {
           // a MicroPython upload filters its own protocol out (see below). The
           // waveform below still gets every byte — they really were on the pin.
           let shown = text;
-          if (this.onUartTxBytes) {
+          // USB-Serial-JTAG output (ESP32-C6, uart id 0x10, same id as the
+          // backend) is the board's main serial console but never crosses a
+          // pad: no UART TX waveform, no custom-chip byte feed, no scope trace.
+          const isUsj = uart === Esp32Bridge.USB_SERIAL_JTAG_UART;
+          if (this.onUartTxBytes && !isUsj) {
             const b64 = msg.data.b64;
             const raw =
               typeof b64 === 'string'
@@ -526,7 +534,7 @@ export class Esp32Bridge {
           // oscilloscope shows a real frame, matching how a real ESP32
           // drives the pin.  Falls back to UART0 when no uart index is
           // provided (which is the case for all current backend events).
-          if (this.onPinChangeWithTime) {
+          if (this.onPinChangeWithTime && !isUsj) {
             for (let i = 0; i < text.length; i++) {
               this.emitUartTxFrame(text.charCodeAt(i) & 0xff, uart ?? 0);
             }

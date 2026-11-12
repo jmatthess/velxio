@@ -710,6 +710,120 @@ void app_main(void) {
       },
     ],
   },
+  // ── Seeed XIAO ESP32-C6 (RISC-V, QEMU esp32c6-picsimlab) ──
+  {
+    id: 'xiao-esp32c6-blink',
+    title: 'XIAO ESP32-C6: Blink',
+    description:
+      'Blink an external LED on D10 (GPIO18) together with the on-board user LED (GPIO15, lit when the pin is LOW) of the Seeed XIAO ESP32-C6, and print the state over Serial.',
+    category: 'basics',
+    difficulty: 'beginner',
+    boardType: 'xiao-esp32c6',
+    boardFilter: 'xiao-esp32c6',
+    tags: ['esp32-c6', 'xiao', 'gpio', 'led', 'serial'],
+    code: `// Seeed XIAO ESP32-C6 - blink an external LED (D10 = GPIO18) and the
+// on-board user LED (GPIO15, active LOW: it lights when the pin is LOW).
+// Wiring: D10 -> 220R -> LED anode, LED cathode -> GND.
+
+#define LED_EXT 18    // D10
+#define LED_USER 15   // on-board yellow LED, active LOW
+
+void setup() {
+  pinMode(LED_EXT, OUTPUT);
+  pinMode(LED_USER, OUTPUT);
+  Serial.begin(115200);
+  Serial.println("XIAO ESP32-C6 blink ready!");
+}
+
+void loop() {
+  digitalWrite(LED_EXT, HIGH);
+  digitalWrite(LED_USER, LOW);   // on-board LED on
+  Serial.println("LED ON");
+  delay(500);
+  digitalWrite(LED_EXT, LOW);
+  digitalWrite(LED_USER, HIGH);  // on-board LED off
+  Serial.println("LED OFF");
+  delay(500);
+}`,
+    components: [
+      { type: 'wokwi-resistor', id: 'r-led', x: 340, y: 120, properties: { value: '220' } },
+      { type: 'wokwi-led', id: 'led-ext', x: 470, y: 100, properties: { color: 'red' } },
+    ],
+    wires: [
+      {
+        id: 'w-d10-r',
+        start: { componentId: 'xiao-esp32c6', pinName: 'D10' },
+        end: { componentId: 'r-led', pinName: '1' },
+        color: '#e74c3c',
+      },
+      {
+        id: 'w-r-led',
+        start: { componentId: 'r-led', pinName: '2' },
+        end: { componentId: 'led-ext', pinName: 'A' },
+        color: '#e74c3c',
+      },
+      {
+        id: 'w-led-gnd',
+        start: { componentId: 'led-ext', pinName: 'C' },
+        end: { componentId: 'xiao-esp32c6', pinName: 'GND' },
+        color: '#2c3e50',
+      },
+    ],
+  },
+  // ── Rust (esp-hal) on the simulated XIAO ESP32-C6. Same Rust seed as the
+  // C3 example: the chip is picked from the board's FQBN and src/pins.rs maps
+  // the XIAO pin names to the C6's GPIOs. ──
+  {
+    id: 'xiao-esp32c6-rust-blink',
+    title: 'XIAO ESP32-C6: Rust Blink + Button',
+    description:
+      'Blink an LED on D10 (GPIO18) from a no_std Rust project built with esp-hal, and press the button on D1 (GPIO1) to switch between slow and fast blinking.',
+    category: 'basics',
+    difficulty: 'intermediate',
+    boardType: 'xiao-esp32c6',
+    boardFilter: 'xiao-esp32c6',
+    languageMode: 'rust',
+    tags: ['esp32-c6', 'rust', 'esp-hal', 'gpio', 'xiao'],
+    code: '',
+    files: RUST_TEMPLATE_FILES.map((f) => ({ name: f.path, content: f.content })),
+    components: [
+      { type: 'wokwi-resistor', id: 'r-led', x: 340, y: 120, properties: { value: '220' } },
+      { type: 'wokwi-led', id: 'led-ext', x: 470, y: 100, properties: { color: 'red' } },
+      { type: 'wokwi-pushbutton', id: 'btn1', x: 470, y: 200, properties: { color: 'green' } },
+    ],
+    wires: [
+      {
+        id: 'w-d10-r',
+        start: { componentId: 'xiao-esp32c6', pinName: 'D10' },
+        end: { componentId: 'r-led', pinName: '1' },
+        color: '#e74c3c',
+      },
+      {
+        id: 'w-r-led',
+        start: { componentId: 'r-led', pinName: '2' },
+        end: { componentId: 'led-ext', pinName: 'A' },
+        color: '#e74c3c',
+      },
+      {
+        id: 'w-led-gnd',
+        start: { componentId: 'led-ext', pinName: 'C' },
+        end: { componentId: 'xiao-esp32c6', pinName: 'GND' },
+        color: '#2c3e50',
+      },
+      {
+        id: 'w-d1-btn',
+        start: { componentId: 'xiao-esp32c6', pinName: 'D1' },
+        end: { componentId: 'btn1', pinName: '1.l' },
+        color: '#27ae60',
+      },
+      {
+        id: 'w-btn-gnd',
+        start: { componentId: 'btn1', pinName: '2.l' },
+        end: { componentId: 'xiao-esp32c6', pinName: 'GND' },
+        color: '#2c3e50',
+      },
+    ],
+  },
   {
     id: 'pico-oled-4pin-i2c',
     title: 'Raspberry Pi Pico: SSD1306 OLED (4-pin I2C)',

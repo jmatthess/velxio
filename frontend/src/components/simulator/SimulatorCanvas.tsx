@@ -170,6 +170,7 @@ function isEsp32Kind(kind: BoardKind): boolean {
     kind.startsWith('esp32') ||
     kind === 'xiao-esp32-s3' ||
     kind === 'xiao-esp32-c3' ||
+    kind === 'xiao-esp32c6' ||
     kind === 'arduino-nano-esp32' ||
     kind === 'aitewinrobot-esp32c3-supermini' ||
     kind === 'esp32-cam' ||

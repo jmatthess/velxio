@@ -52,6 +52,7 @@ const BOARD_BLURBS: Record<string, string> = {
   'esp32-cam': 'ESP32 + OV2640 camera, streams to LCD (QEMU)',
   'xiao-esp32-s3': 'Seeed XIAO tiny form, 8MB flash+PSRAM (QEMU)',
   'xiao-esp32-c3': 'Seeed XIAO ESP32-C3 mini board (QEMU)',
+  'xiao-esp32c6': 'Seeed XIAO ESP32-C6, RISC-V, WiFi 6+BLE (QEMU)',
   'stm32-bluepill': 'STM32F103C8 Cortex-M3, 64KB flash, 37 GPIO (QEMU)',
   'stm32-blackpill': 'STM32F411CE Cortex-M4, 512KB flash, 50 GPIO (QEMU)',
   'stm32-bluepill-f103cb': 'STM32F103CB Cortex-M3, 128KB flash, 37 GPIO (QEMU)',
@@ -263,7 +264,7 @@ export function buildStarterSections(defs: ProBoardDef[]): StarterSection[] {
         oss('xiao-esp32-s3'),
         ...pro('xiao-esp32s3-sense'),
         oss('xiao-esp32-c3'),
-        ...pro('xiao-esp32c6'),
+        oss('xiao-esp32c6'),
       ],
     },
     // M5Stack all-in-ones (overlay): ahead of STM32 by operator request —

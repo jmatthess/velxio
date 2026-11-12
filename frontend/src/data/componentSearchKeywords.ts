@@ -180,6 +180,7 @@ const BOARD_KEYWORDS: Record<string, string> = {
   'arduino-nano-esp32': 'arduino nano esp32 s3 espressif wifi bluetooth',
   'esp32-c3': 'esp32 c3 espressif wifi bluetooth riscv risc-v',
   'xiao-esp32-c3': 'esp32 c3 seeed xiao espressif wifi bluetooth riscv small',
+  'xiao-esp32c6': 'esp32 c6 seeed xiao espressif wifi6 wifi 6 bluetooth ble riscv zigbee thread small',
   'aitewinrobot-esp32c3-supermini': 'esp32 c3 supermini espressif wifi bluetooth riscv small',
   'stm32-bluepill': 'stm32 arm cortex m3 f103 blue pill stmicro',
   'stm32-blackpill': 'stm32 arm cortex m4 f401 f411 black pill stmicro',

@@ -21,6 +21,7 @@ export type BoardKind =
   | 'arduino-nano-esp32' // Arduino Nano ESP32 (S3), QEMU (esp32-s3)
   | 'esp32-c3' // RISC-V RV32IMC, QEMU backend
   | 'xiao-esp32-c3' // Seeed XIAO ESP32-C3, QEMU backend
+  | 'xiao-esp32c6' // Seeed XIAO ESP32-C6, QEMU backend (esp32c6-picsimlab)
   | 'aitewinrobot-esp32c3-supermini' // ESP32-C3 SuperMini, QEMU backend
   | 'stm32-bluepill' // STM32F103C8 (Cortex-M3), QEMU backend (libqemu-arm)
   | 'stm32-blackpill' // STM32F411CE (Cortex-M4), QEMU backend (libqemu-arm)
@@ -96,6 +97,7 @@ export const BOARD_SUPPORTS_ESPIDF = new Set<BoardKind>([
   'esp32-c3',
   'xiao-esp32-c3',
   'aitewinrobot-esp32c3-supermini',
+  'xiao-esp32c6',
 ]);
 
 /** Boards that can build Rust (esp-hal, no_std) projects. Only the simulated
@@ -106,6 +108,7 @@ export const BOARD_SUPPORTS_RUST = new Set<BoardKind>([
   'esp32-c3',
   'xiao-esp32-c3',
   'aitewinrobot-esp32c3-supermini',
+  'xiao-esp32c6',
 ]);
 
 /**
@@ -311,6 +314,7 @@ export const BOARD_KIND_LABELS: Record<BoardKind, string> = {
   'arduino-nano-esp32': 'Arduino Nano ESP32',
   'esp32-c3': 'ESP32-C3 DevKit',
   'xiao-esp32-c3': 'XIAO ESP32-C3',
+  'xiao-esp32c6': 'Seeed XIAO ESP32-C6',
   'aitewinrobot-esp32c3-supermini': 'ESP32-C3 SuperMini',
   'stm32-bluepill': 'STM32 Blue Pill',
   'stm32-blackpill': 'STM32 Black Pill',
@@ -351,6 +355,7 @@ export const BOARD_KIND_FQBN: Record<BoardKind, string | null> = {
   'arduino-nano-esp32': 'esp32:esp32:nano_nora',
   'esp32-c3': 'esp32:esp32:esp32c3',
   'xiao-esp32-c3': 'esp32:esp32:XIAO_ESP32C3',
+  'xiao-esp32c6': 'esp32:esp32:XIAO_ESP32C6',
   'aitewinrobot-esp32c3-supermini': 'esp32:esp32:esp32c3',
   'stm32-bluepill': 'STMicroelectronics:stm32:GenF1:pnum=BLUEPILL_F103C8',
   'stm32-blackpill': 'STMicroelectronics:stm32:GenF4:pnum=BLACKPILL_F411CE',
@@ -489,6 +494,9 @@ export const BOARD_ONBOARD_LEDS: Record<BoardKind, readonly OnboardLed[]> = {
   // Seeed XIAO ESP32C3: no user LED on the board, and variants/XIAO_ESP32C3
   // defines none.
   'xiao-esp32-c3': NO_ONBOARD_LED,
+  // Seeed XIAO ESP32C6: user LED on GPIO15 (variants/XIAO_ESP32C6 LED_BUILTIN
+  // = 15), sunk by the pin from 3V3, so LOW lights it.
+  'xiao-esp32c6': [{ id: 'led', kind: 'gpio', pin: 15, activeLow: true }],
   // ESP32-C3 SuperMini: a plain blue LED on GPIO8, sunk by the pin from 3V3,
   // so LOW lights it. The generic esp32c3 FQBN the kind builds with declares
   // an RGB LED on that pin instead, so an Arduino LED_BUILTIN write becomes

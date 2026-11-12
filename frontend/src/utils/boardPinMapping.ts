@@ -295,6 +295,7 @@ export const BOARD_COMPONENT_IDS = [
   'arduino-nano-esp32',
   'esp32-c3',
   'xiao-esp32-c3',
+  'xiao-esp32c6',
   'aitewinrobot-esp32c3-supermini',
   'stm32-bluepill',
   'stm32-blackpill',
@@ -540,6 +541,27 @@ export function boardPinToNumber(boardId: string, pinName: string): number | nul
     };
     const map = boardId === 'arduino-nano-esp32' ? NANO_ESP32_MAP : XIAO_S3_MAP;
     if (pinName in map) return map[pinName];
+    const num = parseInt(pinName, 10);
+    if (!isNaN(num)) return num;
+    return null;
+  }
+
+  if (boardId === 'xiao-esp32c6') {
+    if (POWER_PAD_RE.test(pinName)) return -1;
+    const XIAO_C6_MAP: Record<string, number> = {
+      D0: 0,
+      D1: 1,
+      D2: 2,
+      D3: 21,
+      D4: 22,
+      D5: 23,
+      D6: 16,
+      D7: 17,
+      D8: 19,
+      D9: 20,
+      D10: 18,
+    };
+    if (pinName in XIAO_C6_MAP) return XIAO_C6_MAP[pinName];
     const num = parseInt(pinName, 10);
     if (!isNaN(num)) return num;
     return null;

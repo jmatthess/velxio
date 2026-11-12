@@ -25,6 +25,7 @@ const wemosLolin32SvgUrl = '/boards/wemos-lolin32-lite.svg';
 const xiaoEsp32S3SvgUrl = '/boards/xiao-esp32-s3.svg';
 const arduinoNanoEsp32SvgUrl = '/boards/arduino-nano-esp32.svg';
 const xiaoEsp32C3SvgUrl = '/boards/xiao-esp32-c3.svg';
+const xiaoEsp32C6SvgUrl = '/boards/xiao-esp32c6.svg';
 const aitewinC3SvgUrl = '/boards/esp32c3-supermini.svg';
 
 // ─── Pin positions (mm × 5 px/mm, from board.json) ───────────────────────────
@@ -307,6 +308,11 @@ const PINS_ARDUINO_NANO_ESP32 = [
 // Seeed XIAO ESP32-C3: 18.1 mm × 23.4 mm → 91 × 117 px (same form as XIAO ESP32-S3)
 const PINS_XIAO_ESP32_C3 = PINS_XIAO_ESP32_S3;
 
+// Seeed XIAO ESP32-C6: same 21 x 17.8 mm XIAO footprint and D0-D10/3V3/GND/5V
+// pad order as the C3 / S3, so the pin tips are identical (the GPIO behind
+// each D-name differs; see boardPinMapping).
+const PINS_XIAO_ESP32_C6 = PINS_XIAO_ESP32_S3;
+
 // Aitewinrobot ESP32-C3 SuperMini: 18.0 mm × 24.576 mm → 90 × 123 px
 // Left col: x = 1.46 mm → 7 px  |  Right col: x = 16.70 mm → 84 px
 const PINS_AITEWIN_C3 = [
@@ -430,6 +436,8 @@ const ONBOARD_LED_FOOTPRINTS: Record<string, Record<string, LedFootprint>> = {
   // The 5050 body under the "RGB" silk.
   'esp32-s3': { rgb: { x: 37.9, y: 200.1, size: 12 } },
   'xiao-esp32-s3': { led: { x: 82.5, y: 15, size: 6, color: '#ffb020' } },
+  // GPIO15 user LED (yellow), same corner as the S3's by the USB-C.
+  'xiao-esp32c6': { led: { x: 82.5, y: 15, size: 6, color: '#ffb020' } },
   // The 0603 at the corner by the D13 pad (Arduino's top view puts
   // LED_BUILTIN at that corner of the USB-C), the 5050 dome right of the
   // connector for the RGB.
@@ -480,6 +488,7 @@ const BOARD_CONFIGS: Record<string, BoardConfig> = {
     pins: PINS_ARDUINO_NANO_ESP32,
   },
   'xiao-esp32-c3': { svgUrl: xiaoEsp32C3SvgUrl, w: 91, h: 117, pins: PINS_XIAO_ESP32_C3 },
+  'xiao-esp32c6': { svgUrl: xiaoEsp32C6SvgUrl, w: 91, h: 117, pins: PINS_XIAO_ESP32_C6 },
   'aitewinrobot-esp32c3-supermini': {
     svgUrl: aitewinC3SvgUrl,
     w: 90,

@@ -201,6 +201,7 @@ function isEsp32Bridge(boardKind: string): boolean {
     // different QEMU binary on the backend (libqemu-riscv32).
     boardKind === 'esp32-c3' ||
     boardKind === 'xiao-esp32-c3' ||
+    boardKind === 'xiao-esp32c6' ||
     boardKind === 'aitewinrobot-esp32c3-supermini' ||
     boardKind === 'xiao-c3' ||
     boardKind === 'c3-supermini' ||

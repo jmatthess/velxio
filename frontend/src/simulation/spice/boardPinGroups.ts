@@ -155,6 +155,7 @@ export const BOARD_PIN_GROUPS: Record<AllBoardKinds, BoardPinGroup> = {
     aux: { volts: 5, pins: ['VIN', '5V', '5V.1', '5V.2'] },
   },
   'xiao-esp32-c3': { vcc: 3.3, gnd: ['GND'], vcc_pins: ['3V3'], aux: { volts: 5, pins: ['5V'] } },
+  'xiao-esp32c6': { vcc: 3.3, gnd: ['GND'], vcc_pins: ['3V3'], aux: { volts: 5, pins: ['5V'] } },
   'aitewinrobot-esp32c3-supermini': {
     vcc: 3.3,
     gnd: ['GND'],

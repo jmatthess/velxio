@@ -25,6 +25,7 @@ const ESP32_ELEMENT_KINDS = new Set([
   'arduino-nano-esp32',
   'esp32-c3',
   'xiao-esp32-c3',
+  'xiao-esp32c6',
   'aitewinrobot-esp32c3-supermini',
 ]);
 

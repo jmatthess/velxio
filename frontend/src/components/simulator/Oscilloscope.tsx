@@ -79,6 +79,8 @@ function fallbackPinsForBoardKind(boardKind: BoardKind): { pin: number; label: s
     case 'xiao-esp32-c3':
     case 'aitewinrobot-esp32c3-supermini':
       return Array.from({ length: 22 }, (_, i) => ({ pin: i, label: `GPIO${i}` }));
+    case 'xiao-esp32c6':
+      return Array.from({ length: 31 }, (_, i) => ({ pin: i, label: `GPIO${i}` }));
     case 'raspberry-pi-3':
     case 'raspberry-pi-4':
     case 'raspberry-pi-5':
