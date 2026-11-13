@@ -72,6 +72,11 @@ class FakeLibQemu:
         self._in_sel = None
         # IO_MUX words per pad (index 3; FUN_WPU bit 8, FUN_WPD bit 7), op 'iomux'.
         self._iomux = None
+        # GPIO_PINn words per pad (index 9; PAD_DRIVER bit 2), op 'pinregs'.
+        self._pinregs = None
+        # velxio_cap_c6 of a C6 library, when the test sets BB_FAKE_C6_REV.
+        if os.environ.get('BB_FAKE_C6_REV'):
+            self.velxio_cap_c6 = type('Cap', (), {'value': int(os.environ['BB_FAKE_C6_REV'])})()
         self.qemu_picsimlab_get_internals = _Fn(self._internals)
         # The C6 LEDC waveform pad mask (velxio_cap_c6 3): exported only when
         # the test sets BB_FAKE_LEDC_WAVE, like a library that has it.
@@ -124,6 +129,8 @@ class FakeLibQemu:
             return ctypes.addressof(self._in_sel)
         if idx == 3 and self._iomux is not None:
             return ctypes.addressof(self._iomux)
+        if idx == 9 and self._pinregs is not None:
+            return ctypes.addressof(self._pinregs)
         return 0
 
     # ── the guest ───────────────────────────────────────────────────────────
@@ -212,6 +219,12 @@ class FakeLibQemu:
                 self._iomux = (ctypes.c_uint32 * 64)()
             for pad, word in op['iomux'].items():
                 self._iomux[int(pad)] = int(word)
+            return {}
+        if kind == 'pinregs':
+            if self._pinregs is None:
+                self._pinregs = (ctypes.c_uint32 * 64)()
+            for pad, word in op['pinregs'].items():
+                self._pinregs[int(pad)] = int(word)
             return {}
         if kind == 'sync':
             # The guest sampled its inputs (GPIO_IN read): picsimlab_dir_pin(-1, -1).

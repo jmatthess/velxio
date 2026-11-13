@@ -1456,9 +1456,33 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             if sig >= 256:
                 continue
             v = int(view[sig])
-            if v & _in_sel_matrix_bit and (v & _in_sel_pad_mask) == pad:
+            if v & _in_sel_matrix_bit:
+                if (v & _in_sel_pad_mask) == pad:
+                    return unit
+                continue
+            # RX taken straight from its IO_MUX pad (SIG_IN_SEL clear): the
+            # unit's own RX pad, while that pad's MCU_SEL is the UART function.
+            io = _uart_iomux.get(unit)
+            if io is not None and io[1] == pad and _iomux_func(pad) == io[2]:
                 return unit
         return None
+
+    _uart_iomux = _sigmod.uart_iomux_pads(machine)
+
+    def _iomux_func(pad: int) -> int | None:
+        """IO_MUX MCU_SEL of a pad, or None when IO_MUX cannot be read."""
+        word = _iomux_word(pad)
+        if word is None:
+            return None
+        return (word >> _sigmod.IOMUX_MCU_SEL_SHIFT) & _sigmod.IOMUX_MCU_SEL_MASK
+
+    def _uart_tx_on(pad: int, uart_id: int, out_sel) -> bool:
+        """Does UART `uart_id` transmit on `pad`, through the matrix or its
+        IO_MUX pad?"""
+        if _uart_tx_sig.get(int(out_sel[pad]) & _sel_mask) == uart_id:
+            return True
+        io = _uart_iomux.get(uart_id)
+        return io is not None and io[0] == pad and _iomux_func(pad) == io[2]
 
     _spi_data_sig = _sigmod.spi_data_signals(machine)
 
@@ -1486,6 +1510,8 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                 return True
         return False
 
+    _uart_feed_noted: set = set()
+
     def _uart_net_feed(uart_id: int, byte_val: int) -> None:
         """Feed a byte UART `uart_id` transmitted into the UART whose RX pad
         is wired (same-board net) to the pad its TX leaves on."""
@@ -1496,7 +1522,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         for tx_pad in _board_nets.pads():
             if tx_pad >= _GPIO_COUNT:
                 continue
-            if _uart_tx_sig.get(int(out_sel[tx_pad]) & _sel_mask) != uart_id:
+            if not _uart_tx_on(tx_pad, uart_id, out_sel):
                 continue
             for rx_pad in _board_nets.peers(tx_pad):
                 unit = _uart_rx_unit_on(rx_pad)
@@ -1506,6 +1532,10 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                 # Called only from the guest's UART TX callback, on QEMU's
                 # thread with the BQL held: uart_receive is safe there and the
                 # lock must never be taken (c6-loopback contract, Q2 answers).
+                if (uart_id, unit) not in _uart_feed_noted:
+                    _uart_feed_noted.add((uart_id, unit))
+                    _log(f'[board-nets] UART{uart_id} TX pad {tx_pad} -> UART{unit} RX pad '
+                         f'{rx_pad}: bytes fed')
                 buf = (ctypes.c_uint8 * 1)(byte_val & 0xFF)
                 lib.qemu_picsimlab_uart_receive(int(unit), buf, 1)
 
@@ -1728,25 +1758,56 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
     _adc_ch_of = _sigmod.adc1_channels(machine)
     _iomux_view: list = [None]
 
-    def _pad_pull_now(gpio: int) -> int:
-        """0 none, 1 up, 2 down, read from IO_MUX now (FUN_WPU bit 8, FUN_WPD
-        bit 7, the same word _refresh_pin_pulls polls)."""
+    def _iomux_word(gpio: int) -> int | None:
+        """The IO_MUX register of a pad (get_internals(3)), or None."""
         view = _iomux_view[0]
         if view is None:
             try:
                 ptr = lib.qemu_picsimlab_get_internals(3)
                 if not ptr:
-                    return 0
+                    return None
                 view = (ctypes.c_uint32 * _GPIO_COUNT).from_address(ptr)
             except Exception:  # noqa: BLE001 - called from QEMU callbacks
-                return 0
+                return None
             _iomux_view[0] = view
         if not 0 <= gpio < _GPIO_COUNT:
+            return None
+        return int(view[gpio])
+
+    def _pad_pull_now(gpio: int) -> int:
+        """0 none, 1 up, 2 down, read from IO_MUX now (FUN_WPU bit 8, FUN_WPD
+        bit 7, the same word _refresh_pin_pulls polls)."""
+        reg = _iomux_word(gpio)
+        if reg is None:
             return 0
-        reg = int(view[gpio])
         return 1 if (reg >> 8) & 1 else (2 if (reg >> 7) & 1 else 0)
 
-    _board_nets = _BoardNets(_net_write, _GPIO_COUNT, log=_log)
+    # GPIO_PINn per pad (get_internals(9), PAD_DRIVER bit 2 = open drain): C6
+    # libraries from revision 4. Older libraries and other chips have no such
+    # index (asking prints "Invalid internal request"), and their nets stay
+    # push-pull as before.
+    _pin_regs_view: list = [None]
+    _pin_regs_spec = _sigmod.PIN_REGS_INTERNAL_BY_CHIP.get(_sigmod._chip_of(machine))
+    _pin_regs_ok = bool(_pin_regs_spec) and lib_c6_revision(lib) >= _pin_regs_spec[1]
+
+    def _pad_open_drain(gpio: int) -> bool:
+        if not _pin_regs_ok or not 0 <= gpio < _GPIO_COUNT:
+            return False
+        view = _pin_regs_view[0]
+        if view is None:
+            try:
+                ptr = lib.qemu_picsimlab_get_internals(_pin_regs_spec[0])
+                if not ptr:
+                    return False
+                view = (ctypes.c_uint32 * _GPIO_COUNT).from_address(ptr)
+            except Exception:  # noqa: BLE001 - called from QEMU callbacks
+                return False
+            _pin_regs_view[0] = view
+        return bool((int(view[gpio]) >> 2) & 1)
+
+    _board_nets = _BoardNets(_net_write, _GPIO_COUNT, log=_log,
+                             is_open_drain=_pad_open_drain,
+                             pull_of=lambda g: _pad_pull_now(g))
     _net_set_pin_noted: set = set()
 
     # The C6 LEDC can drive its pad in virtual time (velxio_cap_c6 >= 3,

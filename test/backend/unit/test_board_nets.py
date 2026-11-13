@@ -165,3 +165,41 @@ class TestUndrivenNets:
         m.on_dir(2, False)
         m.resolve_undriven(lambda p: 1, drives=lambda p: p == 2)
         assert rec.writes == []
+
+
+class TestOpenDrain:
+    """GPIO_PINn.PAD_DRIVER: an open-drain 1 releases the line, any 0 wins
+    (gpio_electrical hw.log: pu1_w01=r00, pu1_w11=r11, pu0_w11=r00)."""
+
+    def _make(self, pulls):
+        rec = Rec()
+        m = bn.BoardNets(rec, 31, is_open_drain=lambda p: True, pull_of=lambda p: pulls.get(p, 0))
+        rec.nets = m
+        m.set_nets([[0, 1]])
+        m.on_dir(0, True)
+        m.on_dir(1, True)
+        return m, rec
+
+    def test_any_zero_wins_and_both_pads_read_it(self):
+        m, rec = self._make({0: 1, 1: 1})
+        m.on_output(0, 0)
+        m.on_output(1, 1)
+        assert rec.writes[-2:] in ([(0, 0), (1, 0)], [(1, 0), (0, 0)]) or             (m._held.get(0), m._held.get(1)) == (0, 0)
+
+    def test_both_released_with_pull_ups_read_one(self):
+        m, rec = self._make({0: 1, 1: 1})
+        m.on_output(0, 1)
+        m.on_output(1, 1)
+        assert (m._held.get(0), m._held.get(1)) == (1, 1)
+
+    def test_both_released_without_pulls_read_zero(self):
+        m, rec = self._make({})
+        m.on_output(0, 1)
+        m.on_output(1, 1)
+        assert (m._held.get(0), m._held.get(1)) == (0, 0)
+
+    def test_push_pull_unchanged(self):
+        m, rec = make([[0, 1]])
+        m.on_dir(0, True)
+        m.on_output(0, 1)
+        assert rec.writes == [(1, 1)]

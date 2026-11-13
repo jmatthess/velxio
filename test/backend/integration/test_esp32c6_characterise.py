@@ -149,7 +149,7 @@ TOLERANCES: list[tuple[str, dict]] = [
     (r'^delayus_(\d+)$', {'verdict': False, 'keys': {'cyc_us_min': ('delayus',)}, 'default': ('ignore',)}),
     (r'^delay_10ms$', {'keys': {'micros_min': ('range', 9900, 10100), 'micros_max': ('range', 9900, 10100)}}),
     (r'^delay_1ms$', {'keys': {'micros_max': ('range', 900, 1100)}, 'default': ('ignore',)}),
-    (r'^(gptimer_|arduino_timer_)\w+us$', {'keys': {'count': ('rel', 0, 1), 'mean_period_us': ('rel', 0.001, 0)},
+    (r'^(gptimer_|arduino_timer_)\w+us$', {'keys': {'count': ('own', 'expected', 1), 'mean_period_us': ('rel', 0.001, 0)},
                                            'default': ('ignore',)}),
     # pcnt
     (r'^pcnt_\d+hz_', {'keys': {'count': ('rel', 1e-4, 3), 'ledc_freq': ('exact',)}, 'default': ('ignore',)}),
@@ -240,6 +240,12 @@ def _check(test: str, key: str, r: tuple, hval: str, eval_: str, ekv: dict) -> s
         if ref is None:
             return None
         return None if en and en[0] >= 0.98 * ref[0] else f'{key}={eval_} (below {r[1]}={ekv.get(r[1])})'
+    if kind == 'own':
+        # Against the line's own reference (SPEC: count = floor(window/period)
+        # +-1, and the window is the run's own, printed as `expected`).
+        ref = _nums(ekv.get(r[1], ''))
+        ok = en is not None and ref is not None and abs(en[0] - ref[0]) <= r[2]
+        return None if ok else f'{key}={eval_} (own {r[1]}={ekv.get(r[1])} +-{r[2]})'
     if kind == 'tec':
         return None if eval_.split(',')[0] == '128' else f'{key}={eval_} (want TEC 128, error passive)'
     if kind == 'cat':
@@ -313,19 +319,15 @@ def hw_results(area: str) -> dict:
 # Keyed by area, then test-name regex. A listed test that passes fails the run,
 # an unlisted test that fails fails the run. The [Gx.y] tags are the sections
 # of c6-characterise-gaps.md (notes folder) where the register-level detail is.
-_UART_HANG = ('runs 2-3 never happen: the image hangs in run 1 at uart_break, '
-              'uart_write_bytes_with_break() waits for TX_BRK_DONE, which the C6 UART never raises [G2.1]')
+# The gaps below are the state of the library revision the table was last
+# measured on; an older library has more, so the test skips on it.
+GAPS_REVISION = 4
+
 GAPS: dict[str, list[tuple[str, str]]] = {
     'timers': [
-        (r'^reset_reason$', 'SYSTIMER keeps counting across esp_restart(): the SW-reset boot reads '
-                            'setup_entry_us ~1.6 s (board 8 ms) [G1.4]'),
-        (r'^cyclecount_idle', 'the cycle counter (mcycle / esp_cpu_get_cycle_count) keeps counting at '
-                              '160 MHz while the CPU waits in WFI; silicon stops it [G1.1]'),
-        (r'^delayus_', 'delayMicroseconds(N) returns 0.1-0.3 us early in cycle-counter terms: busy-wait '
-                       'on esp_timer vs mcycle at -icount 3 [G1.2]'),
-        (r'^(gptimer|arduino_timer)_\w+us$', 'TIMG alarm auto-reload happens when the ISR re-arms the alarm, '
-                                             'not at the alarm: 1946/1999 alarms at 1 ms, ~16100/19992 at '
-                                             '100 us [G1.3]'),
+        (r'^delayus_100$', 'delayMicroseconds(100) returns 0.2 us early in cycle-counter terms in run 2 '
+                           '(cyc_us_min 99.81; board >= 100.6): esp_timer busy-wait vs mcycle at '
+                           '-icount 3 [G1.2]'),
     ],
     'pcnt': [(r'.', 'PCNT not modelled: every count is 0; the 1 MHz LEDC waveform relayed pad to pad '
                     'also makes the run time out [G4]')],
@@ -342,29 +344,28 @@ GAPS: dict[str, list[tuple[str, str]]] = {
                            '(mismatches) and takes no wire time [G6.3]'),
     ],
     'uart': [
-        (r'^uart_(\d+_8|break|parity|baud_mismatch)', _UART_HANG),
-        (r'^uart_avail_timing', 'bytes arrive with no wire time and the RX FIFO-full threshold is not '
-                                'honoured (130 B readable after 34 us; board 10.4 ms) [G2.2]'),
-        (r'^uart_bitwidth', 'UART TX drives no level on its pad (the RMT capture sees nothing); also ' + _UART_HANG),
+        (r'^uart_9600_8N1$', 'the first Serial1.begin() of a boot receives nothing (0/100 at 9600 8N1 in '
+                             'run 1; every later case and run is exact) [G2.5]'),
+        (r'^uart_avail_timing', 'available() after 1 byte at 115200 is 99 us (board 198, SPEC 150-300); '
+                                'the 130 B / FIFO-full case differs [G2.2]'),
+        (r'^uart_bitwidth', 'the bit widths are captured by RMT RX on the TX pad, which is not modelled '
+                            '[G2.3, G5]'),
     ],
     'i2c_timing': [
         (r'^i2c_100khz_addr00', 'the general-call address 0 is ACKed (QEMU I2C core broadcast); the board '
                                 'NACKs it (endTransmission 4) [G8.2]'),
-        (r'^i2c_', 'no bus timing (NACK after 0.24 ms vs the 10 ms timeout, scan 24 us/address vs 140) and '
-                   'SCL/SDA are not driven on the pads [G8.1]'),
+        (r'^i2c_100khz_requestFrom$', 'after the general call was ACKed, the next requestFrom(0x3C, 4) '
+                                      'returns 4 bytes in 33 us (board 0 bytes, 16 ms) [G8.2]'),
+        (r'^i2c_100khz_addr3C_nack$|^i2c_scan', 'SCL/SDA are not on the pads (no scl_levels); the scan '
+                                                'takes 24 us per address (board 139.5) [G8.1]'),
     ],
     'twai': [(r'^twai_\d+_|^twai_125k_', 'TWAI not modelled: twai_driver_install() fails "hardware not in '
                                          'reset state" (MODE.RESET_MODE reads 0) [G10]')],
     'i2s': [(r'.', 'I2S not modelled: i2s_channel_read() times out (0x107) [G11]')],
-    'gpio_electrical': [
-        (r'^gpio_opendrain', 'open-drain outputs act push-pull on a jumper: the worker cannot see '
-                             'GPIO_PINn_PAD_DRIVER, so there is no wired-AND [G3.1]'),
-        (r'^gpio_glitch_pw(97|195)ns$', 'GPIO pin / flex glitch filters not modelled: 97 and 195 ns pulses '
-                                        'pass every filter [G3.2]'),
-    ],
     'adc': [
-        (r'^adc_.*(driveHIGH|pullup_only|pulldown_only|floating)_mv$', 'analogReadMilliVolts() reads 0: no ADC calibration in eFuse ("calibration efuse '
-                         'version does not match") [G7.2]'),
+        (r'^adc_.*(driveHIGH|pullup_only|pulldown_only|floating)_mv$',
+         'analogReadMilliVolts() reads 0: no ADC calibration in eFuse ("calibration efuse version does '
+         'not match", logged on every read, which also makes the area ~4x slower) [G7.2]'),
         (r'^adc_.*drive(LOW|HIGH)_raw$|^adc_11db_pullup_only_raw$',
          'no attenuation transfer and no conversion time: 3.3 V reads 4095 at every attenuation (board '
          '3332 at 11 dB), 15.5 us per read (board 36.5) [G7.1, G7.3]'),
@@ -436,6 +437,26 @@ class CharRun:
 
 
 _runs: dict[str, CharRun] = {}
+_rev: list = []
+
+
+def _lib_revision() -> int:
+    if not _rev:
+        gate.need_lib()
+        probe = ('import ctypes, sys; '
+                 'print(ctypes.c_int.in_dll(ctypes.CDLL(sys.argv[1]), "velxio_cap_c6").value)')
+        out = subprocess.run([sys.executable, '-c', probe, str(gate.LIB)], capture_output=True,
+                             text=True, timeout=60)
+        try:
+            _rev.append(int(out.stdout.strip()))
+        except ValueError:
+            _rev.append(0)
+    return _rev[0]
+
+
+# Per-area run limits: the ADC area logs an eFuse warning on every mV read and
+# takes ~4x longer than its 10 s on the board [G7.2].
+AREA_TIMEOUT = {'adc': 900.0}
 
 
 def emu_run(area: str) -> CharRun:
@@ -444,7 +465,7 @@ def emu_run(area: str) -> CharRun:
         img = d / area / f'{area}-c6.bin' if d else None
         if img is None or not img.is_file():
             gate.skip_or_fail(f'{area}-c6.bin not found (VELXIO_CHARACTERISE_DIR)')
-        _runs[area] = CharRun(img, float(os.environ.get('VELXIO_CHARACTERISE_TIMEOUT', '240')))
+        _runs[area] = CharRun(img, AREA_TIMEOUT.get(area, float(os.environ.get('VELXIO_CHARACTERISE_TIMEOUT', '240'))))
     return _runs[area]
 
 
@@ -464,6 +485,9 @@ def _cases():
 def test_matches_the_board(area: str, test: str) -> None:
     if area == 'none':
         gate.skip_or_fail('characterisation material not found (VELXIO_CHARACTERISE_DIR)')
+    if _lib_revision() < GAPS_REVISION:
+        gate.skip_or_fail(f'GAPS is measured on velxio_cap_c6 >= {GAPS_REVISION}; this library is '
+                          f'revision {_lib_revision()}')
     run = emu_run(area)
     assert run.booted, f'{area}: the image never printed its start line: {run.lines[-10:]}'
     ok, why = compare(test, hw_results(area)[test], parse_results(run.lines).get(test, []))
@@ -481,31 +505,37 @@ def test_matches_the_board(area: str, test: str) -> None:
 # One line per area for the report's summary: does the image run to IDLE, and
 # where the failures come from (QEMU model, worker, harness).
 AREA_NOTES = {
-    'timers': 'Runs to IDLE (USB-reset / esp_restart / TWDT-panic chain all reproduced). QEMU: cycle '
-              'counter in WFI, TIMG alarm reload, SYSTIMER across SW reset [G1].',
+    'timers': 'Runs to IDLE (USB-reset / esp_restart / TWDT-panic chain all reproduced). Q2 0022-0023 fixed '
+              'the cycle counter in WFI, the TIMG alarm reload and SYSTIMER across a SW reset; left: '
+              'delayMicroseconds(100) 0.2 us short in one run [G1.2].',
     'pcnt': 'TIMEOUT: no PCNT model (counts 0); the 1 MHz case also runs ~100x slower than real time '
             'because 2 M LEDC edges/s are relayed pad to pad through the worker [G4].',
     'rmt': 'TIMEOUT: RMT RX never completes; the sketch retries the idle test until the timeout [G5].',
     'mcpwm': 'Runs to IDLE. QEMU: no MCPWM model [G9].',
-    'spi': 'Runs to IDLE. Worker fix this round: MOSI->MISO over the D0-D1 jumper (all non-DMA data '
-           'tests pass). QEMU: SCLK on the pad, wire time, GDMA [G6].',
-    'uart': 'HANG in run 1 at uart_break (TX_BRK_DONE never raised) [G2.1]. Run 1 data/baud/parity of all '
-            '12 formats match the board (baudRate() 115211 / 922190 like silicon).',
-    'i2c_timing': 'Runs to IDLE. QEMU: no bus timing, SCL/SDA not on pads, general call ACKed [G8].',
+    'spi': 'Runs to IDLE. Worker: MOSI->MISO over the D0-D1 jumper (all non-DMA data tests pass). '
+           'QEMU: SCLK on the pad, wire time, GDMA [G6].',
+    'uart': 'Runs to IDLE (Q2 0024: break, wire-rate frames, RX from the line). Worker: UART0 on its IO_MUX '
+            'pads (GPIO16/17) is followed too. Data, baudRate() 115211/922190, break, 8O1->8E1 parity and '
+            'the baud mismatch match; left: the first Serial1.begin() of a boot [G2.5], avail timing '
+            '[G2.2], bit widths need RMT RX [G2.3].',
+    'i2c_timing': 'Runs to IDLE. 400 kHz / 1 MHz rows match (bus timing now modelled); left: SCL/SDA on '
+                  'the pads, the 100 kHz scan time [G8.1], the general call ACKed [G8.2].',
     'twai': 'Runs to IDLE (every test FAILs at driver install). QEMU: no TWAI model [G10].',
     'i2s': 'Runs to IDLE. QEMU: no I2S model [G11].',
-    'gpio_electrical': 'Runs to IDLE. Worker fix this round: an undriven jumper settles from the pulls '
-                       '(pull-down wins, floating 0) -> gpio_pulls matches. QEMU: open-drain visibility, '
-                       'glitch filters [G3].',
-    'adc': 'Runs to IDLE. Worker fix this round: the jumpered ADC pad reads the driven level (PWM now '
-           '~50/50). QEMU: attenuation curve, calibration eFuse, conversion time [G7].',
+    'gpio_electrical': 'Runs to IDLE; 13/13. Worker: an undriven jumper settles from the pulls, and an '
+                       'open-drain output (GPIO_PINn.PAD_DRIVER, get_internals(9), revision 4) makes the '
+                       'jumper a wired-AND. Q2 0025: glitch filters.',
+    'adc': 'Runs to IDLE in ~560 s (every mV read logs an eFuse warning). Worker: the jumpered ADC pad '
+           'reads the driven level (PWM ~50/50). QEMU: attenuation curve, calibration eFuse, conversion '
+           'time [G7].',
     'misc': 'Runs to IDLE; all 9 match (MAC, heap, temperature, random are the emulator own values).',
 }
 
 def report(out: Path, emu_dir: Path | None) -> None:
     d = char_dir()
     rows = ['# XIAO ESP32-C6: emulator vs real board (characterisation)', '']
-    rows.append('Generated by `test/backend/integration/test_esp32c6_characterise.py --report` '
+    rows.append('Library: libqemu-riscv32 parity-7cc062a9 (velxio_cap_c6 4, Q2 patches 0022-0025). '
+                'Generated by `test/backend/integration/test_esp32c6_characterise.py --report` '
                 '(the comparator and tolerances of the regression test). Board: hw.log (3 runs); '
                 'emulator: one headless run per image through esp32_worker.py with board_nets '
                 'D0-D1, D2-D3, D6-D7.')

@@ -24,6 +24,9 @@ Rules:
     reported, if any. A pad that becomes an input takes the level of a driver
     on its net, if there is one; otherwise it keeps what it has (a floating
     wire).
+  - Open-drain outputs (GPIO_PINn.PAD_DRIVER) make the net a wired-AND: an
+    open-drain 1 releases the line, any 0 wins, and every pad that is not a
+    push-pull output reads the line, the open-drain ones too.
   - A net no output drives is settled from the pads' pulls when the guest
     samples its inputs (resolve_undriven): pull-down wins, then pull-up, else
     the floating net reads 0, as on the XIAO ESP32-C6.
@@ -78,8 +81,14 @@ class BoardNets:
     """The same-board nets of one worker and the relay between their pads."""
 
     def __init__(self, write: Callable[[int, int], None], gpio_count: int,
-                 log: Optional[Callable[[str], None]] = None) -> None:
+                 log: Optional[Callable[[str], None]] = None,
+                 is_open_drain: Optional[Callable[[int], bool]] = None,
+                 pull_of: Optional[Callable[[int], int]] = None) -> None:
         self._write = write
+        # GPIO_PINn.PAD_DRIVER of a pad (open drain) and its IO_MUX pull, read
+        # from the library when a net with an open-drain output is settled.
+        self._is_od = is_open_drain or (lambda _p: False)
+        self._pull_of = pull_of or (lambda _p: 0)
         self._gpio_count = gpio_count
         self._log = log or (lambda _m: None)
         self._net_of: dict[int, tuple[int, ...]] = {}
@@ -126,12 +135,19 @@ class BoardNets:
         v = level & 1
         self._latch[pin] = v
         if pin in self._net_of:
-            self._relay(pin, v)
+            if self._wired(pin):
+                self._settle(self._net_of[pin])
+            else:
+                self._relay(pin, v)
 
     def on_dir(self, pin: int, output: bool) -> None:
         """The guest made `pin` an output (True) or an input (False)."""
         self._dir[pin] = 1 if output else 0
         if self._busy or pin not in self._net_of:
+            return
+        net = self._net_of[pin]
+        if any(self._is_od(p) for p in net if self._dir.get(p) == 1):
+            self._settle(net)
             return
         if output:
             if pin in self._latch:
@@ -157,15 +173,45 @@ class BoardNets:
         if self._busy:
             return
         for net in set(self._net_of.values()):
-            if any(self._dir.get(p) == 1 or (drives is not None and drives(p)) for p in net):
+            if drives is not None and any(drives(p) for p in net):
                 continue
-            pulls = [pull_of(p) for p in net]
-            level = 0 if 2 in pulls else (1 if 1 in pulls else 0)
-            for p in net:
-                if self._held.get(p) != level:
-                    self._put(p, level)
+            outs = [p for p in net if self._dir.get(p) == 1]
+            if outs and not all(self._is_od(p) for p in outs):
+                continue                      # a push-pull output relays itself
+            self._settle(net, pull_of)
 
     # ── internals ─────────────────────────────────────────────────────────
+
+    def _wired(self, pin: int) -> bool:
+        """Is `pin` an open-drain output (its 1 releases the line)?"""
+        return self._dir.get(pin) == 1 and self._is_od(pin)
+
+    def _settle(self, net: tuple, pull_of: Optional[Callable[[int], int]] = None) -> None:
+        """The level of a net as wired-AND: a push-pull output drives its
+        latch, an open-drain output drives 0 or lets go, any 0 wins; with no
+        driver left the pulls decide (pull-down, then pull-up, else 0). Every
+        pad that is not a push-pull output reads that level, the open-drain
+        ones included (they read the line, not their latch)."""
+        drive = []
+        for p in net:
+            if self._dir.get(p) != 1 or p not in self._latch:
+                continue
+            if self._is_od(p) and self._latch[p] == 1:
+                continue                      # released
+            drive.append(self._latch[p])
+        if drive:
+            level = 0 if 0 in drive else 1
+        else:
+            pulls = [(pull_of or self._pull_of)(p) for p in net]
+            level = 0 if 2 in pulls else (1 if 1 in pulls else 0)
+        for p in net:
+            if self._dir.get(p) == 1 and not self._is_od(p):
+                continue
+            # An open-drain output's input is rewritten every time: QEMU copies
+            # the pad's own latch into its input after the pin-out callback, so
+            # what this model put there last may already be gone.
+            if self._held.get(p) != level or self._dir.get(p) == 1:
+                self._put(p, level)
 
     def _relay(self, src: int, level: int) -> None:
         for q in self.peers(src):

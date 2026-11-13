@@ -250,3 +250,51 @@ def test_adc_pad_on_a_net_reads_the_driven_level(make):
     assert [1, 4095] in calls(w, 'set_apin')
     w.guest('pin', slot=1, value=0)
     assert calls(w, 'set_apin')[-1] == [1, 0]
+
+
+
+# ── UART0 on its IO_MUX pads, open drain from GPIO_PINn ──────────────────────
+
+def test_uart0_on_its_iomux_pads_feeds_its_rx_over_the_jumper(make):
+    """XIAO C6 D6/D7 = GPIO16/17 are UART0's IO_MUX pads (MCU_SEL 0): out_sel
+    shows a plain GPIO and U0RXD's IN_SEL has SIG_IN_SEL clear, yet the bytes
+    UART0 sends on D6 must reach its RX on D7."""
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[16, 17]]})
+    w.guest('in_sel', in_sel={'6': 0x3C})            # U0RXD from IO_MUX
+    w.guest('iomux', iomux={'16': 0 << 12, '17': 0 << 12})
+    w.guest('uart', uart=0, byte=0x55)
+    assert calls(w, 'uart_receive') == [[0, [0x55]]]
+    # The pads given to GPIO (MCU_SEL 1): no UART there any more.
+    w.guest('iomux', iomux={'16': 1 << 12, '17': 1 << 12})
+    w.guest('uart', uart=0, byte=0x56)
+    assert calls(w, 'uart_receive') == [[0, [0x55]]]
+
+
+def test_open_drain_jumper_is_a_wired_and(make, monkeypatch):
+    """With a revision-4 C6 library GPIO_PINn.PAD_DRIVER says open drain: an
+    open-drain 1 on A releases the line, so B's 0 wins on both pads."""
+    monkeypatch.setenv('BB_FAKE_C6_REV', '4')
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[0, 1]]})
+    w.guest('pinregs', pinregs={'0': 1 << 2, '1': 1 << 2})
+    w.guest('iomux', iomux={'0': 1 << 8, '1': 1 << 8})   # pull-ups
+    w.guest('dir', slot=1, value=1)
+    w.guest('dir', slot=2, value=1)
+    w.guest('pin', slot=1, value=1)                      # A releases
+    w.guest('pin', slot=2, value=0)                      # B pulls low
+    last = {}
+    for slot, level in calls(w, 'set_pin'):
+        last[slot] = level
+    assert last.get(1) == 0 and last.get(2) == 0
+    w.guest('pin', slot=2, value=1)                      # both released: pull-ups
+    last = {}
+    for slot, level in calls(w, 'set_pin'):
+        last[slot] = level
+    assert last.get(1) == 1 and last.get(2) == 1
+
+
+def test_older_library_keeps_push_pull(make):
+    """No revision 4: get_internals(9) is never asked and the relay is as before."""
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[0, 1]]})
+    w.guest('pinregs', pinregs={'0': 1 << 2})
+    drive(w, 0, 1)
+    assert [2, 1] in calls(w, 'set_pin')

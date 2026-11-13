@@ -423,6 +423,36 @@ IN_SEL_FIELD_BY_CHIP = {
 }
 
 
+# UARTs that can reach a pad through IO_MUX directly (no GPIO matrix): unit ->
+# (TX pad, RX pad, MCU_SEL function), from soc/<chip>/uart_pins.h and
+# io_mux_reg.h. A UART on these pads shows nothing in FUNC_OUT_SEL and its RX
+# IN_SEL has SIG_IN_SEL clear; the pad's IO_MUX MCU_SEL (bits 14:12) says it.
+# Classic U0 1/3 func 0, U1 10/9 func 4; S3 U0 43/44 func 0, U1 17/18 func 2;
+# C3 U0 21/20 func 0; C6 U0 16/17 func 0 (the XIAO's D6/D7). The C3/C6 UART1
+# has no IO_MUX pads.
+UART_IOMUX_PADS_BY_CHIP = {
+    'esp32': {0: (1, 3, 0), 1: (10, 9, 4)},
+    'esp32-s3': {0: (43, 44, 0), 1: (17, 18, 2)},
+    'esp32-c3': {0: (21, 20, 0)},
+    'esp32-c6': {0: (16, 17, 0)},
+}
+IOMUX_MCU_SEL_SHIFT = 12
+IOMUX_MCU_SEL_MASK = 0x7
+
+
+# Where a library exposes GPIO_PINn per pad (PAD_DRIVER bit 2 = open drain):
+# chip -> (get_internals index, minimum library revision). The C6 from
+# velxio_cap_c6 4 (docs/qemu-patches 0025). No other machine has it.
+PIN_REGS_INTERNAL_BY_CHIP = {
+    'esp32-c6': (9, 4),
+}
+
+
+def uart_iomux_pads(machine: str) -> dict[int, tuple[int, int, int]]:
+    """UART unit -> (TX pad, RX pad, IO_MUX function) for a machine string."""
+    return UART_IOMUX_PADS_BY_CHIP[_chip_of(machine or '')]
+
+
 def in_sel_field(machine: str) -> tuple[int, int]:
     """(pad mask, SIG_IN_SEL bit) of an input-select word on this chip."""
     return IN_SEL_FIELD_BY_CHIP[_chip_of(machine or '')]
