@@ -240,6 +240,10 @@ def _ensure_dir(path: Path, user: Optional[BuildUser], *, owned: bool) -> None:
     st = path.lstat()
     want = user.uid if owned else 0
     if st.st_uid == want:
+        if not owned and (st.st_mode & 0o555) != 0o555:
+            # root keeps it, but the build user must still get through it
+            # (a 0700 root-owned build root, e.g. a tempfile.mkdtemp, did not).
+            os.chmod(path, 0o755)
         return
     if owned:
         shutil.rmtree(path, ignore_errors=True)

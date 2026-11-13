@@ -36,7 +36,11 @@ import pytest
 from app.services import rust_compiler as rc
 
 ROOT = Path(__file__).resolve().parents[3]
+# In the repo the template sits beside the tests; copied into the container
+# (docstring above) only the installed backend has it.
 TEMPLATE = ROOT / 'backend' / 'app' / 'services' / 'rust-template'
+if not (TEMPLATE / 'Cargo.toml').is_file():
+    TEMPLATE = Path(rc.__file__).resolve().parent / 'rust-template'
 BUILD_TIMEOUT = rc.BUILD_TIMEOUT_S + 60
 
 
