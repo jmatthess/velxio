@@ -711,6 +711,10 @@ class CompileResponse(BaseModel):
     # The frontend passes it to the QEMU worker with the firmware, which times
     # a Rust esp-hal image differently (esp32_worker.icount_shift_for_run).
     firmware_kind: str | None = None
+    # Rust lane only: the Cargo.lock cargo wrote, when it differs from the one
+    # the request sent (the user added a crate). The editor stores it as the
+    # project's Cargo.lock so the next build is --locked again.
+    cargo_lock: str | None = None
 
     @model_validator(mode="after")
     def _classify(self) -> "CompileResponse":
@@ -989,6 +993,7 @@ async def _run_compile(
             error_kind=result.get("error_kind"),
             diagnostics=result.get("diagnostics") or [],
             firmware_kind="rust" if result["success"] else None,
+            cargo_lock=result.get("cargo_lock"),
         )
 
     # One report per compile: never inherit the previous job's.

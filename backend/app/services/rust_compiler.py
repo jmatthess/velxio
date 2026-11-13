@@ -10,9 +10,14 @@ synced into one persistent workspace per chip, built with
 is turned into a merged flash image by `espflash save-image --merge`. The
 result has the same shape as the ESP-IDF lane, plus `diagnostics`.
 
-Security: the build runs the project's build.rs and proc-macros as root in
-the container. The lane is therefore off unless VELXIO_RUST_ENABLE=1, which
-only the local docker-compose sets.
+Security: the build runs the project's build.rs and proc-macros (and those of
+every crate it depends on). The lane is therefore off unless
+VELXIO_RUST_ENABLE=1, which only the local docker-compose sets. Every cargo /
+espflash subprocess gets an allow-listed environment (never the backend's
+secrets), and when the backend runs as root and VELXIO_RUST_BUILD_USER names
+an account (the image's `velxio-build`), they run as that user: it owns the
+chip workspaces and the cargo cache and nothing else, the toolchain is
+read-only to it, and root never writes into a directory it owns.
 """
 
 from __future__ import annotations
@@ -37,11 +42,13 @@ logger = logging.getLogger(__name__)
 # Bump when the seed template (services/rust-template) or anything else that
 # changes what a given request builds to changes. It is folded into the
 # compile route's toolchain epoch, so cached artifacts are invalidated.
-RUST_TEMPLATE_VERSION = "2026-11-12.3"
+RUST_TEMPLATE_VERSION = "2026-11-13.1"
 
 # Pinned toolchain (PHASE0.md). Every cargo / rustup subprocess carries it,
 # otherwise a project's rust-toolchain.toml makes the rustup proxy
-# auto-install whatever the file names.
+# auto-install whatever the file names. The same version is written in
+# Dockerfile.standalone (ARG RUST_TOOLCHAIN) and scripts/regen-rust-template.sh;
+# test_rust_build_isolation.ToolchainVersionTests keeps them in step.
 RUST_TOOLCHAIN = "1.99.1"
 
 # chip -> (target triple, espflash --chip)
@@ -57,19 +64,45 @@ _ESP_HAL_CHIP_FEATURES = frozenset({
     "esp32p4", "esp32s2", "esp32s3",
 })
 
-# ONE budget for the whole build: metadata, cargo build, the unlocked retry
-# and espflash all draw from a single monotonic deadline (started when the
-# request arrives, so a wait on the chip lock counts too). Under the
-# frontend's and the MCP's 900 s.
+# ONE budget for the build: metadata, cargo build, the unlocked retry and
+# espflash all draw from a single monotonic deadline. It starts once the
+# chip lock is held, so a build queued behind another is not charged for the
+# wait. Under the frontend's and the MCP's 900 s.
 BUILD_TIMEOUT_S = 720
 METADATA_TIMEOUT_S = 300         # cap for the metadata step within the budget
 ESPFLASH_TIMEOUT_S = 120         # cap for espflash (and the elf-to-image endpoint)
 MAX_FILE_BYTES = 1024 * 1024     # D1: any file over 1 MB is rejected
+MAX_PROJECT_BYTES = 16 * 1024 * 1024   # all files together (nginx allows 20 MB)
+MAX_PROJECT_FILES = 2000
+MAX_LOCK_BYTES = MAX_FILE_BYTES  # the Cargo.lock read back for the editor
 TARGET_WIPE_BYTES = 8 * 1024 ** 3
 
 # Never inherited, never set (D1). The config file's [build] rustflags are
-# honoured because none of these is present.
+# honoured because none of these is present. (The allow-list below drops
+# them anyway; the explicit list documents the rule.)
 _STRIPPED_ENV = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS")
+
+# The only variables a cargo / espflash subprocess inherits from the backend
+# (M1). Everything else, in particular whatever backend/.env put in the
+# environment (SECRET_KEY, OAuth and API keys), stays out: the build runs
+# code from every crate in the dependency graph. Proxy variables are kept
+# because crate downloads need them; registry tokens are not.
+_ENV_ALLOW = frozenset({
+    "PATH", "LANG", "LANGUAGE", "TERM", "TZ", "TMPDIR",
+    "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+    "CARGO_HTTP_CAINFO", "CARGO_HTTP_PROXY", "CARGO_HTTP_TIMEOUT",
+    "CARGO_HTTP_CHECK_REVOKE", "CARGO_NET_RETRY", "CARGO_NET_OFFLINE",
+    "CARGO_NET_GIT_FETCH_WITH_CLI", "CARGO_REGISTRIES_CRATES_IO_PROTOCOL",
+})
+_ENV_ALLOW_PREFIXES = ("LC_",)
+# Windows dev hosts: a process cannot start without these.
+_ENV_ALLOW_NT = frozenset({
+    "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
+    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA",
+    "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+})
 
 # Cargo 1.95+ (our pinned 1.99.1): "cannot update the lock file <path>
 # because --locked was passed to prevent this" (or "cannot create" when the
@@ -101,7 +134,191 @@ def _cargo_home() -> str:
 
 
 def _cargo_bin_dir() -> str:
-    return os.environ.get("VELXIO_CARGO_BIN", "/root/.cargo/bin")
+    # The image puts the rustup proxies and espflash in /opt/rust/cargo/bin
+    # (readable by the build user); /root/.cargo/bin is the pre-M1 layout.
+    explicit = os.environ.get("VELXIO_CARGO_BIN")
+    if explicit:
+        return explicit
+    for cand in ("/opt/rust/cargo/bin", "/root/.cargo/bin"):
+        if os.path.isdir(cand):
+            return cand
+    return "/opt/rust/cargo/bin"
+
+
+def _rustup_home() -> Optional[str]:
+    explicit = os.environ.get("RUSTUP_HOME")
+    if explicit:
+        return explicit
+    for cand in ("/opt/rust/rustup", "/root/.rustup"):
+        if os.path.isdir(cand):
+            return cand
+    return None
+
+
+# ── Build user (M1) ──────────────────────────────────────────────────────────
+
+class BuildUserError(RuntimeError):
+    """VELXIO_RUST_BUILD_USER names an account that does not exist."""
+
+
+@dataclass(frozen=True)
+class BuildUser:
+    name: str
+    uid: int
+    gid: int
+    home: str
+
+
+_warned_root = False
+
+
+def build_user() -> Optional[BuildUser]:
+    """The account cargo and espflash run as, or None to run as ourselves.
+
+    Only when this process is root: an unprivileged backend (a dev host)
+    already runs the build unprivileged and cannot switch users anyway.
+    Raises BuildUserError when the configured account is missing, so a
+    misconfigured image refuses to build rather than building as root.
+    """
+    global _warned_root
+    name = os.environ.get("VELXIO_RUST_BUILD_USER", "").strip()
+    geteuid = getattr(os, "geteuid", None)
+    if os.name == "nt" or geteuid is None or geteuid() != 0:
+        return None
+    if not name:
+        if not _warned_root:
+            logger.warning("[rust] running cargo as root: set VELXIO_RUST_BUILD_USER "
+                           "to an unprivileged account (the image's is velxio-build)")
+            _warned_root = True
+        return None
+    import pwd
+    try:
+        pw = pwd.getpwnam(name)
+    except KeyError:
+        raise BuildUserError(
+            f"VELXIO_RUST_BUILD_USER={name!r} does not exist on this server") from None
+    if pw.pw_uid == 0:
+        raise BuildUserError(f"VELXIO_RUST_BUILD_USER={name!r} is root")
+    return BuildUser(name=name, uid=pw.pw_uid, gid=pw.pw_gid, home=pw.pw_dir or "/nonexistent")
+
+
+def base_env(user: Optional[BuildUser] = None) -> dict[str, str]:
+    """The allow-listed environment every cargo / espflash subprocess gets."""
+    allow = _ENV_ALLOW | (_ENV_ALLOW_NT if os.name == "nt" else frozenset())
+    env = {
+        k: v for k, v in os.environ.items()
+        if (k in allow or k.startswith(_ENV_ALLOW_PREFIXES)) and k not in _STRIPPED_ENV
+    }
+    env["PATH"] = _search_path()
+    if user is not None:
+        env["HOME"] = user.home
+        env["USER"] = env["LOGNAME"] = user.name
+    elif "HOME" in os.environ:
+        env["HOME"] = os.environ["HOME"]
+    rustup_home = _rustup_home()
+    if rustup_home:
+        env["RUSTUP_HOME"] = rustup_home
+    # espflash otherwise checks crates.io for a newer release on every call;
+    # the image pins its version, and the lookup only adds latency.
+    env["ESPFLASH_SKIP_UPDATE_CHECK"] = "true"  # clap bool: only true/false
+    return env
+
+
+def _ensure_dir(path: Path, user: Optional[BuildUser], *, owned: bool) -> None:
+    """Create `path`; with a build user, give it to that user (owned=True)
+    or keep it root's (owned=False).
+
+    A directory the user should own but does not (left by a pre-M1 build
+    that ran as root) is removed and recreated: chowning a tree the build
+    may have planted symlinks in is the riskier way round.
+    """
+    if path.is_symlink():
+        path.unlink()
+    path.mkdir(parents=True, exist_ok=True)
+    if user is None:
+        return
+    st = path.lstat()
+    want = user.uid if owned else 0
+    if st.st_uid == want:
+        return
+    if owned:
+        shutil.rmtree(path, ignore_errors=True)
+        path.mkdir()
+        os.chown(path, user.uid, user.gid)
+    else:
+        os.chown(path, 0, 0)
+    os.chmod(path, 0o755)
+
+
+def read_regular_file(path: Path, limit: int) -> Optional[bytes]:
+    """Read a file a build user could have tampered with, safely as root.
+
+    The last component is opened with O_NOFOLLOW (a planted symlink fails),
+    and only a regular file with a single link is read (a hard link to a
+    root file fails), at most `limit` bytes. None when any check fails.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        import stat as _stat
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > limit:
+            return None
+        chunks = []
+        left = limit + 1
+        while left > 0:
+            b = os.read(fd, min(left, 1 << 20))
+            if not b:
+                break
+            chunks.append(b)
+            left -= len(b)
+        data = b"".join(chunks)
+        return data if len(data) <= limit else None
+    finally:
+        os.close(fd)
+
+
+_SYNC_CHILD = (
+    "import json, sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from pathlib import Path\n"
+    "from app.services.rust_compiler import sync_workspace\n"
+    "sync_workspace(Path(sys.argv[2]), json.loads(sys.stdin.read()))\n"
+)
+
+
+def sync_workspace_as(user: Optional[BuildUser], project_dir: Path,
+                      written: dict[str, str]) -> None:
+    """sync_workspace, run as the build user when there is one.
+
+    The project dir belongs to the build user, and a build script could
+    have left a process behind that swaps paths under it, so root does not
+    write there; a short child process running as the user does.
+    """
+    if user is None:
+        sync_workspace(project_dir, written)
+        return
+    import sys
+    backend_dir = str(Path(__file__).resolve().parents[2])
+    env = base_env(user)
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", _SYNC_CHILD, backend_dir, str(project_dir)],
+        input=json.dumps(written), text=True, encoding="utf-8",
+        capture_output=True, env=env, cwd=str(project_dir), timeout=120,
+        **_user_kwargs(user),
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"workspace sync failed: {proc.stderr.strip()[-500:]}")
+
+
+def _user_kwargs(user: Optional[BuildUser]) -> dict[str, Any]:
+    """Popen arguments that drop to `user` (Python 3.9+), with no root groups."""
+    if user is None:
+        return {}
+    return {"user": user.uid, "group": user.gid, "extra_groups": []}
 
 
 def _search_path() -> str:
@@ -196,14 +413,21 @@ def classify_path(name: str) -> str:
 def validate_project_files(files: list[dict[str, str]]) -> ProjectFiles:
     out = ProjectFiles()
     seen: set[str] = set()
+    if len(files) > MAX_PROJECT_FILES:
+        raise RustPathError(f"too many files ({len(files)}; at most {MAX_PROJECT_FILES})")
+    total = 0
     for f in files:
         name = f.get("name", "")
         content = f.get("content", "")
         if not isinstance(content, str):
             raise RustPathError(f"file content must be text: {name!r}")
         kind = classify_path(name)
-        if len(content.encode("utf-8")) > MAX_FILE_BYTES:
+        size = len(content.encode("utf-8"))
+        if size > MAX_FILE_BYTES:
             raise RustPathError(f"{name} is over the 1 MB per-file limit")
+        total += size
+        if total > MAX_PROJECT_BYTES:
+            raise RustPathError("the project is over the 16 MB total size limit")
         if name in seen:
             raise RustPathError(f"duplicate file: {name}")
         seen.add(name)
@@ -314,16 +538,14 @@ class RunResult:
     timed_out: bool = False
 
 
-def _preexec(nice: Optional[int]):
+def _nice_prefix(nice: Optional[int]) -> list[str]:
+    """`nice -n N` in front of the command. Not preexec_fn: that is unsafe in
+    a process with threads (it can deadlock the child between fork and
+    exec), and run_group is called from asyncio.to_thread (review m7)."""
     if not nice or os.name == "nt":
-        return None
-
-    def _apply() -> None:
-        try:
-            os.nice(int(nice))
-        except OSError:
-            pass
-    return _apply
+        return []
+    tool = shutil.which("nice")
+    return [tool, "-n", str(int(nice))] if tool else []
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -348,13 +570,15 @@ def run_group(
     on_stdout: Optional[Callable[[str], None]] = None,
     on_stderr: Optional[Callable[[str], None]] = None,
     nice: Optional[int] = None,
+    user: Optional[BuildUser] = None,
 ) -> RunResult:
     """Run `cmd` in its own process group, streaming lines to the callbacks.
 
     `_run_with_streaming` in espidf_compiler only kills the parent on
     timeout; cargo leaves rustc, build scripts and the linker behind, so this
     kills the whole group instead (and once more after a normal exit, so a
-    stray grandchild cannot hold the pipes open).
+    stray grandchild cannot hold the pipes open). With `user`, the command
+    runs as that account (no supplementary groups).
     """
     kwargs: dict[str, Any] = dict(
         cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -362,9 +586,8 @@ def run_group(
     )
     if os.name != "nt":
         kwargs["start_new_session"] = True
-        pre = _preexec(nice)
-        if pre is not None:
-            kwargs["preexec_fn"] = pre
+        cmd = _nice_prefix(nice) + list(cmd)
+    kwargs.update(_user_kwargs(user))
     proc = subprocess.Popen(cmd, **kwargs)
     out_lines: list[str] = []
     err_lines: list[str] = []
@@ -624,7 +847,11 @@ def select_elf(artifacts: list[dict], metadata: Optional[dict]) -> tuple[Optiona
                 if name == wanted:
                     return exe, None
     names = ", ".join(n for n, _ in bins)
-    return None, f"several binaries ({names}); set `default-run` in Cargo.toml's [package]"
+    if pkg:
+        return None, f"several binaries ({names}); set `default-run` in Cargo.toml's [package]"
+    # A virtual workspace has no [package], so no default-run (review n4).
+    return None, (f"several binaries ({names}) in a virtual workspace; make the "
+                  "workspace build one binary (a root [package], or one bin crate)")
 
 
 def trim_ff(data: bytes) -> bytes:
@@ -695,20 +922,35 @@ class RustCompiler:
             lock = self._locks[chip] = asyncio.Lock()
         return lock
 
-    def build_env(self, chip: str) -> dict[str, str]:
-        env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV}
-        env["PATH"] = _search_path()
-        if "RUSTUP_HOME" not in env and os.path.isdir("/root/.rustup"):
-            env["RUSTUP_HOME"] = "/root/.rustup"  # the image's layout
+    def build_env(self, chip: str, user: Optional[BuildUser] = None) -> dict[str, str]:
+        env = base_env(user)
         env["CARGO_HOME"] = _cargo_home()
         env["RUSTUP_TOOLCHAIN"] = RUST_TOOLCHAIN
         env["RUSTUP_AUTO_INSTALL"] = "0"
         env["CARGO_TARGET_DIR"] = str(self.chip_dir(chip) / "target")
         env["CARGO_TERM_COLOR"] = "never"
-        # espflash otherwise checks crates.io for a newer release on every
-        # call; the image pins its version, and the lookup only adds latency.
-        env["ESPFLASH_SKIP_UPDATE_CHECK"] = "true"  # clap bool: only true/false
         return env
+
+    def prepare_dirs(self, chip: str, user: Optional[BuildUser]) -> None:
+        """Root keeps the build root and the chip dir; the build user owns
+        project/, target/ and out/ under it, and the cargo cache."""
+        chip_dir = self.chip_dir(chip)
+        _ensure_dir(self.build_root, user, owned=False)
+        _ensure_dir(chip_dir, user, owned=False)
+        for sub in ("project", "target", "out"):
+            _ensure_dir(chip_dir / sub, user, owned=True)
+        if user is not None:
+            cargo_home = Path(_cargo_home())
+            cargo_home.mkdir(parents=True, exist_ok=True)
+            if cargo_home.lstat().st_uid != user.uid:
+                # entrypoint.sh chowns an old root-owned cache at start;
+                # an empty or new one is simply handed over here.
+                if not any(cargo_home.iterdir()):
+                    os.chown(cargo_home, user.uid, user.gid)
+                else:
+                    logger.warning("[rust] %s is not owned by %s; crate downloads "
+                                   "will fail until it is (entrypoint.sh fixes it "
+                                   "on container start)", cargo_home, user.name)
 
     def resolve_chip(self, board_fqbn: str, rust_chip: Optional[str]) -> tuple[Optional[str], Optional[str]]:
         if rust_chip:
@@ -757,24 +999,33 @@ class RustCompiler:
             project = validate_project_files(files)
         except RustPathError as exc:
             return _fail(str(exc), kind="compile_error")
+        try:
+            user = build_user()
+        except BuildUserError as exc:
+            return _fail(str(exc), kind="core_install_failed")
 
-        deadline = _now() + BUILD_TIMEOUT_S
         async with self._lock(chip):
+            # The budget starts here, not when the request arrived: a build
+            # queued behind another one for the same chip is not charged for
+            # the wait (review m8).
+            deadline = _now() + BUILD_TIMEOUT_S
             return await self._compile_locked(
                 project, chip, cargo, espflash, progress_callback, cpu_nice, deadline,
+                user,
             )
 
     async def _compile_locked(
         self, project: ProjectFiles, chip: str, cargo: str, espflash: str,
         progress_callback: Optional[ProgressCallback], cpu_nice: Optional[int],
-        deadline: float,
+        deadline: float, user: Optional[BuildUser] = None,
     ) -> dict:
         spec = RUST_CHIPS[chip]
         triple = spec["triple"]
         chip_dir = self.chip_dir(chip)
         project_dir = chip_dir / "project"
         target_dir = chip_dir / "target"
-        env = self.build_env(chip)
+        out_dir = chip_dir / "out"
+        env = self.build_env(chip, user)
         notes: list[str] = []
 
         def emit(line: str) -> None:
@@ -795,12 +1046,20 @@ class RustCompiler:
         timeout_msg = f"Rust build timed out after {BUILD_TIMEOUT_S} s"
 
         # Disk guard, then the sources.
-        if target_dir.is_dir():
+        if target_dir.is_dir() and not target_dir.is_symlink():
             size = await asyncio.to_thread(dir_size, target_dir)
             if size > TARGET_WIPE_BYTES:
                 await asyncio.to_thread(shutil.rmtree, target_dir, True)
                 note(f"note: the {chip} target dir passed 8 GB and was wiped (cold build)")
-        await asyncio.to_thread(sync_workspace, project_dir, project.written)
+        try:
+            await asyncio.to_thread(self.prepare_dirs, chip, user)
+            await asyncio.to_thread(sync_workspace_as, user, project_dir, project.written)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            logger.exception("[rust] workspace setup failed")
+            return _fail(f"could not prepare the build workspace: {exc}", kind="unknown")
+        run_kw: dict[str, Any] = {"nice": cpu_nice}
+        if user is not None:
+            run_kw["user"] = user
 
         tc_note = toolchain_note(project.written)
         if tc_note:
@@ -816,12 +1075,12 @@ class RustCompiler:
         if budget() <= 0:
             return _fail(timeout_msg, kind="unknown", stdout="".join(n + "\n" for n in notes))
         meta = await self._run(meta_cmd(locked), cwd=str(project_dir), env=env,
-                               timeout=budget(METADATA_TIMEOUT_S), nice=cpu_nice)
+                               timeout=budget(METADATA_TIMEOUT_S), **run_kw)
         if meta.returncode != 0 and locked and not meta.timed_out and is_stale_lock(meta.stderr):
             locked = False
             note("note: Cargo.lock is out of date for Cargo.toml; resolving without --locked")
             meta = await self._run(meta_cmd(False), cwd=str(project_dir), env=env,
-                                   timeout=budget(METADATA_TIMEOUT_S), nice=cpu_nice)
+                                   timeout=budget(METADATA_TIMEOUT_S), **run_kw)
         if meta.timed_out:
             return _fail("cargo metadata timed out", kind="unknown", stdout="".join(n + "\n" for n in notes))
         if meta.returncode != 0:
@@ -900,7 +1159,7 @@ class RustCompiler:
         started = time.monotonic()
         res = await self._run(build_cmd(locked), cwd=str(project_dir), env=env,
                               timeout=budget(), on_stdout=on_stdout,
-                              on_stderr=on_stderr, nice=cpu_nice)
+                              on_stderr=on_stderr, **run_kw)
         if (res.returncode != 0 and not res.timed_out and locked
                 and is_stale_lock("".join(cargo_err_lines)) and not error_msgs
                 and budget() > 0):
@@ -910,7 +1169,7 @@ class RustCompiler:
             artifacts.clear(); cargo_err_lines.clear()
             res = await self._run(build_cmd(False), cwd=str(project_dir), env=env,
                                   timeout=budget(), on_stdout=on_stdout,
-                                  on_stderr=on_stderr, nice=cpu_nice)
+                                  on_stderr=on_stderr, **run_kw)
         logger.info("[rust] %s cargo build rc=%s in %.1fs", chip, res.returncode,
                     time.monotonic() - started)
 
@@ -943,8 +1202,13 @@ class RustCompiler:
             return _fail(elf_err, kind="compile_error", stdout=notes_text + cargo_err,
                          stderr=diag_text, diagnostics=diagnostics)
 
-        image_path = chip_dir / "image.bin"
-        image_path.unlink(missing_ok=True)
+        # out/ belongs to the build user (espflash writes there as that
+        # user); root reads the image back with read_regular_file.
+        image_path = out_dir / "image.bin"
+        try:
+            image_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         if budget() <= 0:
             return _fail(timeout_msg, kind="unknown", stdout=notes_text + cargo_err,
                          stderr=diag_text, diagnostics=diagnostics)
@@ -952,13 +1216,15 @@ class RustCompiler:
             [espflash, "save-image", "--chip", spec["espflash_chip"], "--merge",
              elf, str(image_path)],
             cwd=str(project_dir), env=env, timeout=budget(ESPFLASH_TIMEOUT_S),
-            on_stdout=emit, on_stderr=emit, nice=cpu_nice,
+            on_stdout=emit, on_stderr=emit, **run_kw,
         )
         stdout = notes_text + cargo_err + flash.stdout
         if flash.timed_out:
             return _fail(timeout_msg, kind="unknown", stdout=stdout,
                          stderr=diag_text + flash.stderr, diagnostics=diagnostics)
-        if flash.returncode != 0 or not image_path.is_file():
+        raw_image = (read_regular_file(image_path, MAX_IMAGE_BYTES)
+                     if flash.returncode == 0 else None)
+        if raw_image is None:
             return _fail(
                 "espflash save-image failed (is esp_app_desc!() missing?)",
                 kind="compile_error", stdout=stdout,
@@ -968,7 +1234,7 @@ class RustCompiler:
         # On success that is not a diagnostic, and the editor paints stderr
         # red, so it goes with the other status output.
         stdout += flash.stderr
-        image = trim_ff(image_path.read_bytes())
+        image = trim_ff(raw_image)
         return {
             "success": True,
             "hex_content": None,
@@ -981,12 +1247,28 @@ class RustCompiler:
             "error_kind": None,
             "diagnostics": diagnostics,
             "chip": chip,
+            "cargo_lock": updated_lock(project_dir, project.written.get("Cargo.lock")),
         }
 
 
 # ── ELF -> merged image (Upload firmware) ────────────────────────────────────
 
 MAX_ELF_BYTES = 16 * 1024 * 1024
+MAX_IMAGE_BYTES = 64 * 1024 * 1024   # a merged image is at most the flash size
+
+
+def updated_lock(project_dir: Path, sent: Optional[str]) -> Optional[str]:
+    """The Cargo.lock cargo left in the workspace, when it differs from the
+    one the request sent (or none was sent), so the editor can store it and
+    the next build is --locked again (review m1). None otherwise."""
+    data = read_regular_file(project_dir / "Cargo.lock", MAX_LOCK_BYTES)
+    if data is None:
+        return None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return None if text == sent else text
 
 
 def check_riscv_elf(data: bytes) -> Optional[str]:
@@ -1012,23 +1294,32 @@ async def elf_to_image(data: bytes, chip: str) -> dict:
         return {"success": False, "error": "espflash is not installed on this server",
                 "unavailable": True, "stdout": "", "stderr": ""}
     spec = RUST_CHIPS[chip]
+    try:
+        user = build_user()
+    except BuildUserError as exc:
+        return {"success": False, "error": str(exc), "unavailable": True,
+                "stdout": "", "stderr": ""}
     with tempfile.TemporaryDirectory(prefix="velxio-elf-") as tmp:
         elf_path = Path(tmp) / "firmware.elf"
         out_path = Path(tmp) / "image.bin"
         elf_path.write_bytes(data)
-        env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV}
-        env["PATH"] = _search_path()
-        env["ESPFLASH_SKIP_UPDATE_CHECK"] = "true"  # clap bool: only true/false
+        if user is not None:
+            # espflash parses an untrusted ELF: run it as the build user.
+            os.chown(tmp, user.uid, user.gid)
+            os.chown(elf_path, user.uid, user.gid)
+        kw: dict[str, Any] = {"user": user} if user is not None else {}
         res = await asyncio.to_thread(
             run_group,
             [espflash, "save-image", "--chip", spec["espflash_chip"], "--merge",
              str(elf_path), str(out_path)],
-            cwd=tmp, env=env, timeout=ESPFLASH_TIMEOUT_S,
+            cwd=tmp, env=base_env(user), timeout=ESPFLASH_TIMEOUT_S, **kw,
         )
-        if res.returncode != 0 or res.timed_out or not out_path.is_file():
+        raw = (read_regular_file(out_path, MAX_IMAGE_BYTES)
+               if res.returncode == 0 and not res.timed_out else None)
+        if raw is None:
             return {"success": False, "error": "espflash save-image failed",
                     "stdout": res.stdout, "stderr": res.stderr}
-        image = trim_ff(out_path.read_bytes())
+        image = trim_ff(raw)
     return {
         "success": True,
         "binary_content": base64.b64encode(image).decode("ascii"),
