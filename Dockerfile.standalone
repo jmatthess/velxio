@@ -472,17 +472,34 @@ ENV CCACHE_COMPRESSLEVEL=6
 RUN mkdir -p /var/cache/ccache /var/lib/velxio-build /root/Arduino
 
 # ── Rust (esp-hal) build lane ───────────────────────────────────────────────
-# rustup proxies + espflash in /root/.cargo/bin, toolchains in /root/.rustup.
-# entrypoint.sh appends /root/.cargo/bin to PATH AFTER sourcing IDF's
-# export.sh, so IDF's tools keep priority and `cc` stays /usr/bin/cc. The lane
-# itself stays off unless VELXIO_RUST_ENABLE=1 (rust_compiler.py).
+# rustup proxies + espflash in /opt/rust/cargo/bin, toolchains in
+# /opt/rust/rustup: outside /root (mode 0700), root-owned and read-only to
+# the build user, so a build script cannot rewrite the toolchain. rustup
+# finds its home through RUSTUP_HOME and rustc its sysroot relative to its
+# own path, so the move from the builder's /root layout is transparent.
+# entrypoint.sh appends the bin dir to PATH AFTER sourcing IDF's export.sh,
+# so IDF's tools keep priority and `cc` stays /usr/bin/cc. The lane itself
+# stays off unless VELXIO_RUST_ENABLE=1 (rust_compiler.py).
 # CARGO_HOME (crate registry + git checkouts) is a volume, separate from the
 # toolchain, so a crate cache survives image rebuilds.
-COPY --from=rust-builder /root/.cargo/bin /root/.cargo/bin
-COPY --from=rust-builder /root/.rustup /root/.rustup
-ENV RUSTUP_HOME=/root/.rustup
+#
+# cargo and espflash run as `velxio-build` (VELXIO_RUST_BUILD_USER), not as
+# root: build.rs and proc-macros of every crate in a project run during the
+# build. That user owns the cargo cache and the rust-<chip>/{project,target,
+# out} dirs the backend creates under /var/lib/velxio-build, nothing else.
+# UNVERIFIED in a built image (written without a Docker build); see
+# docs/rust-compile-contract.md, "Build user".
+COPY --from=rust-builder /root/.cargo/bin /opt/rust/cargo/bin
+COPY --from=rust-builder /root/.rustup /opt/rust/rustup
+ENV RUSTUP_HOME=/opt/rust/rustup
 ENV CARGO_HOME=/var/cache/cargo
-RUN mkdir -p /var/cache/cargo
+ENV VELXIO_CARGO_BIN=/opt/rust/cargo/bin
+ENV VELXIO_RUST_BUILD_USER=velxio-build
+RUN chmod -R a+rX,go-w /opt/rust \
+    && useradd --system --user-group --create-home --home-dir /home/velxio-build \
+       --shell /usr/sbin/nologin velxio-build \
+    && mkdir -p /var/cache/cargo \
+    && chown velxio-build:velxio-build /var/cache/cargo
 
 # ── Persistent paths ────────────────────────────────────────────────────────
 # Declaring these as VOLUMEs means `docker run` (without explicit -v) creates

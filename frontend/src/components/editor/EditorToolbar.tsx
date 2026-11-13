@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { registerEditorCommand } from '../../lib/editorCommands';
 import { publishCompileOutput } from '../../lib/intellisenseRegistry';
 import { publishCompileDiagnostics } from '../../lib/compileDiagnostics';
+import { applyCargoLock } from '../../lib/cargoLock';
 import { useEditorStore, chipFileGroupId } from '../../store/useEditorStore';
 import { useSimulatorStore, piRerunScript, keepWireShapes } from '../../store/useSimulatorStore';
 import { decideEngine } from '../../lib/instantEngine';
@@ -670,6 +671,8 @@ export const EditorToolbar = ({
       );
       // Structured diagnostics (Rust) -> editor markers; empty clears them.
       if (activeBoard) publishCompileDiagnostics(activeBoard.activeFileGroupId, result.diagnostics);
+      // Rust: cargo re-resolved a stale Cargo.lock; store the new one.
+      if (activeBoard) applyCargoLock(activeBoard.activeFileGroupId, result.cargo_lock);
 
       if (result.success) {
         const program = result.hex_content ?? result.binary_content ?? null;
@@ -1255,6 +1258,7 @@ export const EditorToolbar = ({
         setCompileLogs((prev: CompilationLog[]) => [...prev, ...resultLogs]);
 
         publishCompileDiagnostics(board.activeFileGroupId, result.diagnostics);
+        applyCargoLock(board.activeFileGroupId, result.cargo_lock);
 
         if (result.success) {
           const program = result.hex_content ?? result.binary_content ?? null;

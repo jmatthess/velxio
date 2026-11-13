@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, field_validator, model_validator
 
+from app.core.request_guard import JSON_WRITE, TRUSTED
 from app.core.hooks import (
     compile_admission,
     scope_fingerprint,
@@ -710,6 +711,10 @@ class CompileResponse(BaseModel):
     # The frontend passes it to the QEMU worker with the firmware, which times
     # a Rust esp-hal image differently (esp32_worker.icount_shift_for_run).
     firmware_kind: str | None = None
+    # Rust lane only: the Cargo.lock cargo wrote, when it differs from the one
+    # the request sent (the user added a crate). The editor stores it as the
+    # project's Cargo.lock so the next build is --locked again.
+    cargo_lock: str | None = None
 
     @model_validator(mode="after")
     def _classify(self) -> "CompileResponse":
@@ -988,6 +993,7 @@ async def _run_compile(
             error_kind=result.get("error_kind"),
             diagnostics=result.get("diagnostics") or [],
             firmware_kind="rust" if result["success"] else None,
+            cargo_lock=result.get("cargo_lock"),
         )
 
     # One report per compile: never inherit the previous job's.
@@ -1294,7 +1300,7 @@ async def _compile_job(
         )
 
 
-@router.post("/", response_model=CompileResponse)
+@router.post("/", response_model=CompileResponse, dependencies=JSON_WRITE)
 async def compile_sketch(
     request: CompileRequest,
     http_request: Request,
@@ -1442,7 +1448,7 @@ class CompileStatusResponse(BaseModel):
     priority: bool = False
 
 
-@router.post("/start", response_model=CompileStartResponse)
+@router.post("/start", response_model=CompileStartResponse, dependencies=JSON_WRITE)
 async def compile_start(
     request: CompileRequest,
     http_request: Request,
@@ -1606,7 +1612,7 @@ async def compile_start(
     return CompileStartResponse(job_id=job_id)
 
 
-@router.get("/status/{job_id}", response_model=CompileStatusResponse)
+@router.get("/status/{job_id}", response_model=CompileStatusResponse, dependencies=TRUSTED)
 async def compile_status(job_id: str):
     """Poll the status of an async compile job submitted via /compile/start.
 
@@ -1685,7 +1691,7 @@ def _elf_slots() -> asyncio.Semaphore:
     return _elf_to_image_slots
 
 
-@router.post("/elf-to-image", response_model=ElfToImageResponse)
+@router.post("/elf-to-image", response_model=ElfToImageResponse, dependencies=JSON_WRITE)
 async def elf_to_image(request: ElfToImageRequest):
     """Turn an uploaded ESP32-C3/C6 ELF into a merged flash image.
 
@@ -1736,7 +1742,7 @@ async def setup_status():
     return await arduino_cli.get_setup_status()
 
 
-@router.post("/ensure-core")
+@router.post("/ensure-core", dependencies=JSON_WRITE)
 async def ensure_core(request: CompileRequest):
     fqbn = request.board_fqbn
     result = await arduino_cli.ensure_core_for_board(fqbn)

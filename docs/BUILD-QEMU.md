@@ -256,7 +256,7 @@ the C3 does not use.
 |---|---|---|
 | `0001-esp32c3-intmatrix-intr-status.patch` | `INTERRUPT_CORE0_INTR_STATUS_0/1` (0x600C20F8/FC) return the raw source levels instead of 0. esp-hal's trap dispatcher reads them to find the firing source; without them embassy / esp-rtos hang in `esp_rtos::start` and a `#[handler]` storms. | Espressif `cbf704f7e9ec` (esp-develop), unchanged |
 | `0002-esp32c3-gpio-interrupts-and-pad-pulls.patch` | C3 GPIO per the TRM. The `INT_TYPE` event latches `GPIO_STATUS` whether or not `INT_ENA` is set; `STATUS_W1TC` clears it (a level that still holds sets it again). `GPIO_PCPU_INT` = `STATUS` & `INT_ENA` bit 0 and only that raises the GPIO source, so clearing `INT_ENA` (esp-hal's handler does) drops it; the NMI bit shows in `GPIO_PCPU_NMI_INT` only. The input sees the pad: a guest output's own edges go through the same latch, and an input pad that nothing drives reads its IO_MUX pull (`FUN_WPU`/`FUN_WPD`) as soon as IO_MUX is written, so `INPUT_PULLUP` + a low-level interrupt does not fire on the reset 0. Reset (after the ESP32 GPIO class's own reset phase, chained) clears the pin configuration, status, PCPU registers and the pad pulls (the IO_MUX resets with the chip); `GPIO_OUT`/`GPIO_ENABLE` and the host-driven levels are kept, as before. A pin that becomes an output reads its `GPIO_OUT` level at once (so `OUT=1; ENABLE=1` reads back 1 and an armed edge fires). `GPIO_PCPU_NMI_INT` reads the NMI-routed pins; the GPIO NMI interrupt source is not modelled. The ESP32 (Xtensa) GPIO path is unchanged. | Velxio |
-| `0003-esp32c3-picsimlab-capability-marker.patch` | Exports `const int velxio_cap_c3_intr_status = 1`. The worker looks for it and logs one warning line for a Rust run on a library without it. | Velxio |
+| `0003-esp32c3-picsimlab-capability-marker.patch` | Exports `const int velxio_cap_c3_intr_status = 1`. The worker looks for it; a Rust run on a library without it logs a warning and prints it on the serial monitor (UART0) with a `capability_missing` system event. | Velxio |
 | `0004-esp-systimer-carry-subtick-remainder.patch` | The SYSTIMER counter carries its sub-tick (62.5 ns) remainder between reads instead of dropping it on every read; the carry is zeroed on reset. | backport from Velxio `qemu-source-98580369` |
 | `0005-esp32c3-picsimlab-wifi-mac-after-efuse.patch` | Fixes a startup abort (`esp_efuse.c:141 assert(s->mirror)`) on every C3 run with `-nic` (a sketch that uses WiFi): the C3 picsimlab machine read the WiFi MAC out of the eFuses (a cold reset of the device) before the eFuse device was realized. The machine now sets up OpenCores Ethernet and the WiFi MAC after the eFuse realization. The unmodified 83a944ce archive has this bug, the distributed 1.2.7 binary does not. (Velxio qemu-source-98580369 guards the eFuse reset instead; this patch fixes the order and leaves `esp_efuse.c`, which the Xtensa build also compiles, untouched.) | Velxio |
 | `0006-esp32c6-espressif-import.patch` | The 45 new files of Espressif's ESP32-C6 support (machine, SoC models, headers) exactly as they are in esp-develop 7411393. Nothing builds them until 0007. | Espressif esp-develop `7411393`, unchanged |
@@ -291,6 +291,17 @@ told follows the clock PCR selects (0017).
 Espressif's `40edccac4156` (interrupts lost when MIE=0) is already in the
 83a944ce tree (`esp32c3_intmatrix_update_line`, `EspRISCVCPU.irq_lines`), so
 it is not repeated here.
+
+> **Provenance caveat.** The patched library is *not* "the distributed 1.2.7
+> binary plus five patches". The distributed binary was not built from the
+> unmodified 83a944ce archive (0005 exists because that archive aborts where
+> the binary does not), and build hashes do not reproduce, so nobody can
+> check a shipped `libqemu-riscv32` against these sources. The patches also
+> live outside any tree that compiles them, so a new source archive can
+> silently stop accepting them (the dry run in step 2 is the only check).
+> The fix is to keep them as commits on a QEMU fork branch that CI builds and
+> publishes, and to send 0002 and 0004 upstream (0001 already is). Until
+> then, treat a locally rebuilt library as a development artefact.
 
 ### Rebuild
 

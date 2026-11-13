@@ -13,6 +13,7 @@ from app.services.esp32_worker import (
     C3_INTR_STATUS_CAP,
     ICOUNT_SHIFT_C3,
     ICOUNT_SHIFT_RUST_LINE_SENSORS,
+    c3_rust_capability_events,
     c3_rust_capability_warning,
     icount_reason,
     lib_has_c3_intr_status,
@@ -121,6 +122,33 @@ class TestCapabilityWarning(unittest.TestCase):
         self.assertIsNone(c3_rust_capability_warning('esp32c3-picsimlab', True, _LibWith()))
         self.assertIsNone(c3_rust_capability_warning('esp32c3-picsimlab', False, _LibWithout()))
         self.assertIsNone(c3_rust_capability_warning('esp32-picsimlab', True, _LibWithout()))
+
+
+class TestCapabilityReachesTheUser(unittest.TestCase):
+    """Review M3: the warning must reach the browser, not only worker stderr."""
+
+    def test_serial_line_and_system_event(self):
+        events = c3_rust_capability_events('esp32c3-picsimlab', True, _LibWithout())
+        serial = [e for e in events if e['type'] == 'serial_output']
+        system = [e for e in events if e['type'] == 'system']
+        self.assertEqual(len(serial), 1)
+        self.assertEqual(serial[0]['uart'], 0)
+        self.assertIn(C3_INTR_STATUS_CAP, serial[0]['data'])
+        self.assertTrue(serial[0]['data'].startswith('\r\n[velxio] '))
+        self.assertTrue(serial[0]['data'].endswith('\r\n'))
+        self.assertEqual(system[0]['event'], 'capability_missing')
+        self.assertEqual(system[0]['capability'], C3_INTR_STATUS_CAP)
+
+    def test_nothing_when_the_library_can_run_it(self):
+        self.assertEqual(c3_rust_capability_events('esp32c3-picsimlab', True, _LibWith()), [])
+        self.assertEqual(c3_rust_capability_events('esp32c3-picsimlab', False, _LibWithout()), [])
+
+    def test_worker_emits_them(self):
+        # main() sends the events through _emit right where it logs the warning.
+        import inspect
+        from app.services import esp32_worker
+        src = inspect.getsource(esp32_worker.main)
+        self.assertRegex(src, r'for _ev in c3_rust_capability_events\(.*\):\s*\n\s*_emit\(_ev\)')
 
 
 if __name__ == '__main__':

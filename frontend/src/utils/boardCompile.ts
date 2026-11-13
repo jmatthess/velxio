@@ -12,6 +12,7 @@ import { fqbnForLanguage, type BoardInstance } from '../types/board';
 import { isNoiseBuildLine } from './compilationLogger';
 import { publishCompileOutput } from '../lib/intellisenseRegistry';
 import { publishCompileDiagnostics } from '../lib/compileDiagnostics';
+import { applyCargoLock } from '../lib/cargoLock';
 import { fingerprintSources } from './sourceFingerprint';
 
 /** Per-board compile extras (ESP32 options, SPIFFS, manifest, language, analytics). */
@@ -136,6 +137,8 @@ export async function compileBoardForFlash(
     );
     // Structured diagnostics (Rust) -> editor markers; empty clears them.
     publishCompileDiagnostics(board.activeFileGroupId, result.diagnostics);
+    // Rust: cargo re-resolved a stale Cargo.lock; store the new one.
+    applyCargoLock(board.activeFileGroupId, result.cargo_lock);
     const elapsedMs = performance.now() - t0;
     if (!result.success) {
       const text = [result.stderr, result.error].filter(Boolean).join('\n').trim();

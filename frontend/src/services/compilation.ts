@@ -66,6 +66,9 @@ export interface CompileResult {
   error?: string;
   /** Structured compiler diagnostics (Rust builds only); rendered text is in stderr. */
   diagnostics?: CompileDiagnosticInfo[] | null;
+  /** Rust builds: the Cargo.lock cargo wrote when the one sent was stale or
+   *  missing; the editor stores it (lib/cargoLock.ts). */
+  cargo_lock?: string | null;
   core_install_log?: string;
   /** P2.4 — the manifest is missing libraries the build really used. */
   manifest_incomplete?: boolean;

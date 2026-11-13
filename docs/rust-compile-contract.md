@@ -29,6 +29,32 @@ The chip table (backend owns the target; the user's files are never rewritten):
 Any other board chip (classic ESP32, S3, P4...) without a `rust_chip` fails
 with "Rust builds support ESP32-C3 and ESP32-C6 only ...".
 
+### Who may send it (CSRF / DNS rebinding)
+
+`/api/compile/` (sync), `/start`, `/elf-to-image` and `/ensure-core`, like
+every other route that runs a tool (`/api/compile-chip/`, `/api/compile-rom/`,
+`/api/libraries/install|uninstall`, `/api/micropython-libs/fetch`), are
+guarded by `app/core/request_guard.py`:
+
+- `Content-Type` must be `application/json` (or `application/*+json`);
+  anything else is HTTP **415**. A page in another origin cannot send that
+  without a CORS preflight, which the backend does not grant it.
+- `Host` must be `localhost`, `127.0.0.1`, `::1`, a `*.localhost` name, the
+  host of `FRONTEND_URL`, or a name in `VELXIO_ALLOWED_HOSTS`
+  (comma-separated; `*` turns the check off). Otherwise HTTP **403**.
+- `Origin` (or, without it, `Referer`), when present, must be the request's
+  own origin (same host and port as `Host`; nginx forwards `$http_host`), a
+  Vite dev server (`localhost` / `127.0.0.1` ports 5173-5175), a Tauri
+  origin, `FRONTEND_URL`, or one in `VELXIO_ALLOWED_ORIGINS`. `null` is
+  refused. Otherwise HTTP **403**.
+- A request with neither `Origin` nor `Referer` (curl, the MCP server's own
+  calls to `127.0.0.1:8001`) passes: browsers always send `Origin` on a
+  cross-origin POST.
+
+`GET /api/compile/status/{id}` and the simulation websocket get the
+`Host`/`Origin` check (a rebound page could otherwise read results or open
+a worker).
+
 ## Project path rules (D1)
 
 Paths are relative, `/`-separated. Every file is checked; the first rejected
@@ -42,7 +68,10 @@ path fails the whole build with a clear `error`.
 - legacy `.cargo/config` -> "rename it to `.cargo/config.toml`";
 - any other `.cargo/**` (deeper than `.cargo/<name>.toml`, a non-`.toml`
   file in `.cargo/`, or a `.cargo/` directory anywhere but the root);
-- any file whose content is over **1 MB** (1,048,576 bytes, UTF-8).
+- any file whose content is over **1 MB** (1,048,576 bytes, UTF-8);
+- **(clarification)** more than 2000 files, or more than **16 MB** in all.
+  nginx accepts compile bodies up to 20 MB (`location /api/compile/`), so
+  these limits answer with the contract's error, not an nginx 413.
 
 **Accepted, inert** (accepted, never written to the build workspace):
 - `wokwi.toml`, `diagram.json` (root), `README*` (root), `.gitignore` (any
@@ -70,12 +99,32 @@ builds.
 
 ## How the backend builds
 
-- Environment on **every** cargo / rustup subprocess (including
-  `cargo metadata`): `RUSTUP_TOOLCHAIN=1.99.1`, `RUSTUP_AUTO_INSTALL=0`,
+- Environment on **every** cargo / rustup / espflash subprocess (including
+  `cargo metadata`): built from an **allow-list**, never the backend's own
+  environment (which holds whatever `backend/.env` set). Inherited: `PATH`
+  (plus the rustup bin dir), `LANG`, `LANGUAGE`, `LC_*`, `TERM`, `TZ`,
+  `TMPDIR`, `SSL_CERT_FILE`/`SSL_CERT_DIR`, the proxy variables, and the
+  `CARGO_HTTP_*` / `CARGO_NET_*` network settings listed in
+  `rust_compiler._ENV_ALLOW` (no registry tokens). Set:
+  `RUSTUP_TOOLCHAIN=1.99.1`, `RUSTUP_AUTO_INSTALL=0`, `RUSTUP_HOME`,
   `CARGO_HOME=/var/cache/cargo`, `CARGO_TARGET_DIR=/var/lib/velxio-build/rust-<chip>/target`,
-  `CARGO_TERM_COLOR=never`, `ESPFLASH_SKIP_UPDATE_CHECK=1`. `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS` and
-  `CARGO_BUILD_RUSTFLAGS` are removed from the inherited environment and never
-  set (config `rustflags` in `.cargo/config.toml` are honoured).
+  `CARGO_TERM_COLOR=never`, `ESPFLASH_SKIP_UPDATE_CHECK=true` (clap takes
+  only `true`/`false`), and `HOME`/`USER`/`LOGNAME` of the build user.
+  `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS` and `CARGO_BUILD_RUSTFLAGS` are never
+  passed or set (config `rustflags` in `.cargo/config.toml` are honoured).
+- **Build user.** When the backend runs as root and `VELXIO_RUST_BUILD_USER`
+  names an account (the image sets `velxio-build`), cargo, espflash and the
+  workspace sync run as that account with no supplementary groups. It owns
+  `rust-<chip>/{project,target,out}` and `CARGO_HOME`; root keeps
+  `/var/lib/velxio-build` and `rust-<chip>/` and never writes inside a
+  directory the build user owns (the sync is a child process running as the
+  user; the image and `Cargo.lock` are read back with `O_NOFOLLOW`, regular
+  file, one link). The toolchain (`/opt/rust`) is root-owned and read-only
+  to it. A configured account that does not exist fails the build
+  (`core_install_failed`) rather than building as root; with the variable
+  unset a root backend builds as root and logs a warning. A non-root backend
+  (a dev host) builds as itself. Build scripts still have network access and
+  can read world-readable files in the container.
 - If the toolchain file names anything other than `stable` or `1.99.1`, one
   note line is printed on stdout; the pinned toolchain is used regardless.
 - Chip check: `cargo metadata --filter-platform <triple>` reads esp-hal's
@@ -93,17 +142,21 @@ builds.
   cargo 1.99.1 says "cannot update the lock file ... because --locked was
   passed"), the step retries once without `--locked` and prints a note on
   stdout. `cargo metadata` runs first, so that is normally where it happens.
-  The updated lock is not returned.
+  The lock cargo wrote is returned as `cargo_lock` (see Response) and the
+  editor stores it, so the next build is `--locked` again.
 - ELF: the `executable` of the bin's `compiler-artifact`. With several bins:
   the package's `default-run`, then the bin named like the package, else the
   error "several binaries; set `default-run` in Cargo.toml".
-- Image: `espflash save-image --chip <chip> --merge <elf> <out>`, then the
-  trailing `0xFF` bytes are trimmed (the worker pads back to the flash size).
+- Image: `espflash save-image --chip <chip> --merge <elf> rust-<chip>/out/image.bin`,
+  then the trailing `0xFF` bytes are trimmed (the worker pads back to the
+  flash size).
 - One workspace and one lock per chip; builds for the same chip queue.
-- Timeout: one 720 s budget for the whole request (the wait for the chip
-  lock, metadata, build, the unlocked retry and espflash together), so the
-  total stays under the frontend's and the MCP's 900 s. The whole process
-  group is killed on timeout (`error_kind: "unknown"`).
+- Timeout: one 720 s budget for metadata, build, the unlocked retry and
+  espflash together. It starts once the chip lock is held, so a build queued
+  behind another is not charged for the wait (the wait itself is bounded by
+  the frontend's and the MCP's 900 s; on a single-user install a queue is
+  rare). The whole process group is killed on timeout (`error_kind:
+  "unknown"`); a build script that calls `setsid` itself escapes the group.
 - `target/` over 8 GB is wiped before the build.
 
 ## Response
@@ -121,6 +174,7 @@ Same shape as the ESP-IDF lane (`CompileResponse`), plus `diagnostics`:
 | `error` | short summary on failure, e.g. `"cargo build failed (2 errors)"`. |
 | `error_kind` | set by the backend, never left to the regex classifier (closed set below). |
 | `diagnostics` | list, see below. `[]` on a clean build; `null` from non-Rust lanes. |
+| `cargo_lock` | **(m1)** Rust only: the `Cargo.lock` cargo left in the workspace when it differs from the one the request sent (or none was sent), else `null`. The editor replaces (or creates) the board's `Cargo.lock` with it (`frontend/src/lib/cargoLock.ts`). |
 | `firmware_kind` | `"rust"` on success, `null` on failure and from the other lanes. The browser sends it with the firmware (`start_esp32` / `load_firmware`) so the QEMU worker times the image as Rust (see `docs/BUILD-QEMU.md`, "Busy-wait timing") instead of guessing from its bytes. |
 
 While the job runs, `/api/compile/status/{id}` `stdout` streams
@@ -178,8 +232,9 @@ One entry per rustc `compiler-message` whose level is `error` or `warning`
   decoded (the base64 string at most 22 MB). Violations -> HTTP 413 / 422.
 - Needs only `espflash` on the server. Not behind `VELXIO_RUST_ENABLE`:
   that flag exists because a cargo build runs the project's `build.rs` and
-  proc-macros as root, and this endpoint runs no user code, only espflash
-  parsing the ELF. espflash absent -> HTTP 503.
+  proc-macros, and this endpoint runs no user code, only espflash parsing
+  the ELF (as the build user, with the allow-listed environment). espflash
+  absent -> HTTP 503.
 - Bounded on its own (it is outside the compile queue): at most 2
   conversions at once, a request waits at most 30 s for a slot (then HTTP
   503 "busy"), and espflash is killed after 120 s.

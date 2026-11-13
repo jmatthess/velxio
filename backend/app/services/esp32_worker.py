@@ -948,6 +948,23 @@ def rust_capability_warning(machine: str, firmware_is_rust: bool, lib) -> str | 
             or c6_rust_capability_warning(machine, firmware_is_rust, lib))
 
 
+def c3_rust_capability_events(machine: str, firmware_is_rust: bool, lib) -> list[dict]:
+    """What the user sees when a Rust image meets a C3 library without the
+    interrupt fix (review M3): a line on the serial monitor (UART0, the way
+    restart_needed_note reaches the user) and a system event the frontend
+    logs. Empty when the library can run it."""
+    warning = c3_rust_capability_warning(machine, firmware_is_rust, lib)
+    if not warning:
+        return []
+    return [
+        {'type': 'serial_output', 'uart': 0,
+         'data': ('\r\n[velxio] ' + warning + '. GPIO interrupt handlers will '
+                  'not work in this simulation.\r\n')},
+        {'type': 'system', 'event': 'capability_missing',
+         'capability': C3_INTR_STATUS_CAP, 'message': warning},
+    ]
+
+
 def main() -> None:  # noqa: C901  (complexity OK for inline worker)
     # ── 1. Read config from stdin ─────────────────────────────────────────────
     raw_cfg = sys.stdin.readline()
@@ -1122,6 +1139,8 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         _cap_warning = rust_capability_warning(machine, firmware_is_rust, lib)
         if _cap_warning:
             _log(_cap_warning)
+            for _ev in c3_rust_capability_events(machine, firmware_is_rust, lib):
+                _emit(_ev)
         _c6_warning = c6_library_warning(machine, lib)
         if _c6_warning and not _cap_warning:
             _log(_c6_warning)

@@ -33,6 +33,8 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query
+
+from app.core.request_guard import JSON_WRITE
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
@@ -221,7 +223,7 @@ async def _fetch_package_files(
     return files
 
 
-@router.post("/fetch", response_model=FetchResponse)
+@router.post("/fetch", response_model=FetchResponse, dependencies=JSON_WRITE)
 async def fetch_package(request: FetchRequest) -> FetchResponse:
     """Resolve one package (plus its declared deps) into .py files the
     frontend writes into the board's workspace."""
