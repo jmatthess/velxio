@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From f8ecbb269d37db6d347d726b760077bf0abb5103 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 23:37:58 +0000
-Subject: [PATCH 16/20] hw/char/esp32c6_uart: C6 CONF1 / TOUT_CONF / FIFO-reset
+Subject: [PATCH 16/23] hw/char/esp32c6_uart: C6 CONF1 / TOUT_CONF / FIFO-reset
  layout
 
 The C6 UART (Espressif's esp32c6_uart.c, a C3 UART subclass) decoded CONF1

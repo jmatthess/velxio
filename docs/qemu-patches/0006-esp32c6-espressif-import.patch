@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 9bf827fe12570d6ddcd060a87bf187d60461b3a8 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Fri, 13 Nov 2026 00:11:23 +0000
-Subject: [PATCH 6/20] hw/riscv, hw/*: import the ESP32-C6 files of Espressif
+Subject: [PATCH 6/23] hw/riscv, hw/*: import the ESP32-C6 files of Espressif
  esp-develop 7411393
 
 The 45 new files of Espressif's ESP32-C6 support as they are in the

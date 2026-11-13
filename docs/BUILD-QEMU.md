@@ -246,7 +246,9 @@ Espressif's esp-develop 7411393 C6 files byte for byte, 0007 builds and
 adapts them, so moving to a newer esp-develop is a copy of its files plus
 0007. 0011-0020 add its LEDC (with an optional PWM waveform on the pads),
 I2C, SPI and RMT for the host, the C6 UART register layout, the PCR clock
-tree and the fixes after review; the C3 machines behave as before. The C6 peripherals are new files, or shared models compiled into the
+tree and the fixes after review; 0021-0023 make timers match a real XIAO C6
+(alarm cadence, cycle counter, SYSTIMER reset, reset reasons). The C3 machines behave as before,
+except that 0021 fixes the C3 timer-group alarm period too. The C6 peripherals are new files, or shared models compiled into the
 RISC-V library unchanged (`esp32_i2c.c`, `esp32s3_gpspi.c`, `picsimlab_spi.c`),
 with their meson lines under `CONFIG_RISCV_ESP32C6`; the one shared file they
 touch, `esp32c3_picsimlab.c` (the host ABI), only gains optional SPI pieces
@@ -274,6 +276,9 @@ the C3 does not use.
 | `0018-esp32c6-ledc-para-up.patch` | LEDC `TIMER_SEL`, `SIG_OUT_EN` and a pending `DUTY_START` take effect at the channel's `PARA_UP`, `DUTY_RES`/`CLK_DIV` at the timer's; a reset sends 0 % to the host for every channel it last heard non-zero. | Velxio |
 | `0019-esp32c6-gpspi2-cs-bit-order.patch` | GPSPI2 drives CS0-CS5 (`MISC` `CSn_DIS`; CS4/5 events carry the full CS number in the data byte) and honours the C6's 2-bit `RD/WR_BIT_ORDER` (LSB first: bytes bit-reversed on the wire, so the host sees wire order). | Velxio |
 | `0020-esp32c6-usj-out-packets.patch` | USB-Serial-JTAG OUT data as explicit packets of at most 64 bytes; `SERIAL_OUT_RECV_PKT` is raised whenever a packet becomes the head of the queue. | Velxio |
+| `0021-esp32c3-timg-exact-alarm-cadence.patch` | Timer-group alarms keep their period exactly: the sub-tick remainder is carried across counter reads, the auto-reload happens at the alarm instant (not at the callback), and arming an alarm under `-icount` leaves the execution loop so the deadline is seen at once. Shared with the C3 (`esp32c3_timg.c`): a C3 behaviour change, recorded as a bug fix (its GPTimer / MWDT periods ran 2.5 % slow). | Velxio |
+| `0022-icount-exact-warp.patch` | `accel/tcg/icount-common.c`: an optional `icount_warp_exact` (default off, so every other machine and the Xtensa library keep QEMU's behaviour) caps the sleep warp of the virtual clock at the next virtual timer, so a timer callback runs at its deadline and not late by the host's scheduling latency. `esp32c6-picsimlab` sets it. | Velxio |
+| `0023-esp32c6-cycle-counter-systimer-reset-reasons.patch` | C6: the cycle counter stops in WFI (CPU property `cycles-stop-in-wfi`, off for the C3); SYSTIMER counters restart from 0 on reset and `VALUE_VALID` rises 125 ns after `UPDATE`; reset reasons `rst:0xc` for a CPU reset (`esp_restart`, panic) and `rst:0x3` for `HPSYS_SW_RESET`; the first boot reports `0x15` (USB-Serial-JTAG), as a XIAO flashed over USB does. | Velxio |
 
 What the ESP32-C6 machine does not model yet: the RMT receive channels,
 carrier and `TX_SIM`; GPSPI2 GDMA transfers (IDF `spi_master` above 64 bytes;
@@ -356,6 +361,7 @@ rebuilding the image: `docker cp build/libqemu-riscv32.so velxio-dev:/app/lib/`
 | 83a944ce + docs/qemu-patches 0001-0005 (the earlier 0005, an eFuse reset guard) | `5933928178fbc1f60bfffe97d25543bc0caba51945bdf0299a08e9d8ef90a8df` |
 | 83a944ce + docs/qemu-patches 0001-0010 (then numbered 0001-0009, before 0006 was split; fresh unpack) | `6e37a9732864b88f537bfed1eed0ce06a2de2ef9366d05d17f5105bdbac0a27c` |
 | 83a944ce + docs/qemu-patches 0001-0020 (fresh unpack, the C6 peripherals, pad waveform, UART layout, PCR clock tree, review fixes) | `394d18f671aaf085cc5af8ce1d5f121331c74c4a716b6c0eeb2f581a860c7365` |
+| 83a944ce + docs/qemu-patches 0001-0023 (fresh unpack, plus exact timers from the hardware characterisation) | `f3e50d3e39522c7d705765738a93093398ae76182f1b5fb38dd4010831ee640e` |
 
 These hashes do not reproduce on another machine: the library embeds build
 paths and debug info, and links static glib/slirp from the build host. The

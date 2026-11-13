@@ -1,0 +1,317 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
+from 83a944ce + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 08e5d9cebb3a45b7df34b94b52928ae2b3573064 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Fri, 13 Nov 2026 02:29:33 +0000
+Subject: [PATCH 23/23] esp32c6: cycle counter in WFI, SYSTIMER reset and read
+ latency, reset reasons
+
+From the real XIAO ESP32-C6 measurements (characterise/timers):
+
+ - Cycle counter (mpccr 0x7E2 / 0x802): counts at 160 MHz only while the CPU
+   runs; it stops in WFI. A new CPU property, cycles-stop-in-wfi (on for the
+   C6, off for the C3), makes the counter follow the executed instructions'
+   time under -icount (icount_to_ns(icount_get_raw())) instead of the
+   virtual clock, which also moves while the CPU sleeps. delay(100): 67 k
+   cycles (chip 97-105 k), was 16 M; busy 100 ms / 1 s: 160.000 MHz.
+ - SYSTIMER (C6 subclass): the counters start again from 0 on a reset, so
+   esp_timer_get_time() at setup() is the time since that reset (20-25 ms;
+   chip 8-12 ms), not since QEMU started (it was 1.6 s after esp_restart,
+   7.7 s after a TWDT panic). UNITn_OP.VALUE_VALID rises 125 ns (two 16 MHz
+   counter clocks) after UPDATE, as the snapshot crosses into the APB domain
+   on the chip, so a counter read takes that long. A guest write that arms a
+   comparator leaves the execution loop under -icount, so the alarm
+   (esp_timer, FreeRTOS tick) is not fired late by the rest of the budget.
+ - Reset reasons (LP): LP_AON_CPUCORE0_CFG.CPU_CORE0_SW_RESET is a CPU reset
+   (esp_rom_software_reset_cpu, used by esp_restart and the panic handler),
+   reported as 0x0C SW_CPU, not 0x03; LP_AON_SYS_CFG.HPSYS_SW_RESET (0x34
+   bit 31) is the system reset, 0x03. The LP model takes the first boot's
+   reason from first_reason; esp32c6-picsimlab sets 0x15 USB_UART, as a
+   XIAO flashed and reset over USB-Serial-JTAG reports. ROM banners and
+   esp_reset_reason(): first boot rst:0x15 / 11 (USB), esp_restart rst:0xc
+   / 3 (SW), TWDT panic rst:0xc / 6 (TASK_WDT), as on the chip.
+ - esp32c6-picsimlab sets icount_warp_exact (previous patch).
+
+getApbFrequency() already reads 40 MHz.
+---
+ hw/misc/esp32c6_lp.c                | 13 ++++-
+ hw/riscv/esp32c6_picsimlab.c        | 10 +++-
+ hw/timer/esp32c6_systimer.c         | 73 +++++++++++++++++++++++++++++
+ include/hw/misc/esp32c6_lp.h        |  3 ++
+ include/hw/timer/esp32c6_systimer.h |  5 ++
+ target/riscv/esp_cpu.c              | 16 +++++--
+ target/riscv/esp_cpu.h              |  4 ++
+ 7 files changed, 117 insertions(+), 7 deletions(-)
+
+diff --git a/hw/misc/esp32c6_lp.c b/hw/misc/esp32c6_lp.c
+index 5e70bcb..e0f0692 100644
+--- a/hw/misc/esp32c6_lp.c
++++ b/hw/misc/esp32c6_lp.c
+@@ -35,6 +35,8 @@ REG32(LP_AON_STORE0,         0x1000)
+ REG32(LP_AON_STORE4,         0x1010)
+ REG32(LP_AON_CPUCORE0_CFG,   0x1038)
+     FIELD(LP_AON_CPUCORE0_CFG, CPU_CORE0_SW_RESET, 28, 1)
++REG32(LP_AON_SYS_CFG,        0x1034)
++    FIELD(LP_AON_SYS_CFG, HPSYS_SW_RESET, 31, 1)
+ 
+ /* RTC I2C sub-block: 0x1800 - 0x18FF */
+ #define LP_RTC_I2C_BASE  0x1800
+@@ -99,7 +101,16 @@ static void esp32c6_lp_write(void *opaque, hwaddr addr, uint64_t value,
+         break;
+ 
+     case A_LP_AON_CPUCORE0_CFG:
++        /* A CPU reset (esp_rom_software_reset_cpu, esp_restart): the ROM
++         * reports rst:0xc (SW_CPU), as the chip does */
+         if (FIELD_EX32(value, LP_AON_CPUCORE0_CFG, CPU_CORE0_SW_RESET)) {
++            esp32c6_lp_reset_request(opaque, ESP32C6_CPU0_SW, 1);
++        }
++        break;
++
++    case A_LP_AON_SYS_CFG:
++        /* A system reset (esp_rom_software_reset_system): rst:0x3 */
++        if (FIELD_EX32(value, LP_AON_SYS_CFG, HPSYS_SW_RESET)) {
+             esp32c6_lp_reset_request(opaque, ESP32C6_CORE_SW, 1);
+         }
+         break;
+@@ -124,7 +135,7 @@ static void esp32c6_lp_reset_hold(Object *obj, ResetType type)
+     ESP32C6LpState *s = ESP32C6_LP(obj);
+ 
+     if (first_boot) {
+-        s->reset_reason = ESP32C6_CHIP_POWER_ON;
++        s->reset_reason = s->first_reason ? s->first_reason : ESP32C6_CHIP_POWER_ON;
+         /* Value expected by IDF early-boot code */
+         s->aon_store[(A_LP_AON_STORE4 - A_LP_AON_STORE0) / 4] = 0x00280028;
+         first_boot = false;
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 2723484..a43f418 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -32,6 +32,7 @@
+ #include "target/riscv/esp_cpu.h"
+ #include "hw/riscv/boot.h"
+ #include "sysemu/sysemu.h"
++#include "sysemu/cpu-timers.h"
+ #include "sysemu/runstate.h"
+ #include "sysemu/reset.h"
+ #include "sysemu/block-backend.h"
+@@ -530,6 +531,10 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+     qdev_prop_set_bit(DEVICE(&ms->soc), "has-pma", true);
+     /* mie (0x304) is a per-line external-interrupt enable bitmap (MXIE) */
+     qdev_prop_set_bit(DEVICE(&ms->soc), "mie-as-bitmap", true);
++    /* The cycle counter (mpccr) stops while the CPU waits in WFI */
++    qdev_prop_set_bit(DEVICE(&ms->soc), "cycles-stop-in-wfi", true);
++    /* Timers fire at their deadline after a sleeping-CPU warp (-icount) */
++    icount_warp_exact = true;
+     /* MPRV and the S-mode mstatus bits are hardwired to 0 */
+     RISCV_CPU(&ms->soc)->env.mstatus_warl_mask = ESP32C6_MSTATUS_WARL_MASK;
+ 
+@@ -790,8 +795,11 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSCON_BASE, mr, 0);
+     }
+ 
+-    /* LP domain (LP_CLKRST, LP_AON, LP_TIMER, RTC_I2C) */
++    /* LP domain (LP_CLKRST, LP_AON, LP_TIMER, RTC_I2C). The first boot
++     * reports a USB-Serial-JTAG reset (ROM rst:0x15, esp_reset_reason()
++     * ESP_RST_USB), as a XIAO flashed and reset over USB does. */
+     {
++        ms->lp.first_reason = ESP32C6_CORE_USB_UART;
+         sysbus_realize(SYS_BUS_DEVICE(&ms->lp), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->lp), 0);
+         memory_region_add_subregion_overlap(sys_mem, ESP32C6_LP_BASE, mr, 0);
+diff --git a/hw/timer/esp32c6_systimer.c b/hw/timer/esp32c6_systimer.c
+index 20033f9..947b05a 100644
+--- a/hw/timer/esp32c6_systimer.c
++++ b/hw/timer/esp32c6_systimer.c
+@@ -9,12 +9,85 @@
+  */
+ #include "qemu/osdep.h"
+ #include "hw/sysbus.h"
++#include "qemu/timer.h"
++#include "hw/core/cpu.h"
++#include "sysemu/cpu-timers.h"
+ #include "hw/registerfields.h"
+ #include "hw/boards.h"
+ #include "hw/timer/esp32c6_systimer.h"
+ 
++/* A chip reset (and IDF's PCR_SYSTIMER_RST_EN pulse before esp_restart's CPU
++ * reset) starts the counters again from 0: esp_timer_get_time() at setup()
++ * is the time since that reset, about 10 ms, not since QEMU started.
++ * (Velxio local patch) */
++static void esp32c6_systimer_reset_hold(Object *obj, ResetType type)
++{
++    ESP32C6SysTimerClass *k = ESP32C6_SYSTIMER_GET_CLASS(obj);
++    ESPSysTimerState *s = ESP_SYSTIMER(obj);
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (k->parent_phases.hold) {
++        k->parent_phases.hold(obj, type);
++    }
++    for (int i = 0; i < ESP_SYSTIMER_COUNTER_COUNT; i++) {
++        s->counter[i].value = 0;
++        s->counter[i].base = now;
++        s->counter[i].frac = 0;
++    }
++}
++
++/* A comparator armed from a guest write: under -icount the vCPU only sees the
++ * new deadline when it next recomputes its instruction budget, so the alarm
++ * (esp_timer, the FreeRTOS tick) could fire late by the rest of the current
++ * budget. Leave the execution loop after the write. */
++/* UNITn_OP.VALUE_VALID rises two counter clocks (16 MHz) after UPDATE, as
++ * the snapshot crosses into the APB domain: a read of the counter
++ * (esp_timer_get_time) takes that long on the chip, which is what keeps
++ * Arduino's delayMicroseconds(N) at N us or a little more. */
++#define C6_SYSTIMER_VALID_DELAY_NS 125
++
++static uint64_t esp32c6_systimer_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    ESP32C6SysTimerClass *k = ESP32C6_SYSTIMER_GET_CLASS(opaque);
++    ESP32C6SysTimerState *c6 = ESP32C6_SYSTIMER(opaque);
++    uint64_t r = k->parent_read(opaque, addr, size);
++
++    if (addr == A_SYSTIMER_UNIT0_OP || addr == A_SYSTIMER_UNIT1_OP) {
++        int unit = addr == A_SYSTIMER_UNIT1_OP;
++        if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - c6->update_ns[unit] < C6_SYSTIMER_VALID_DELAY_NS) {
++            r &= ~R_SYSTIMER_UNIT0_OP_VALUE_VALID_MASK;
++        }
++    }
++    return r;
++}
++
++static void esp32c6_systimer_write(void *opaque, hwaddr addr, uint64_t value,
++                                   unsigned int size)
++{
++    ESP32C6SysTimerClass *k = ESP32C6_SYSTIMER_GET_CLASS(opaque);
++    ESP32C6SysTimerState *c6 = ESP32C6_SYSTIMER(opaque);
++    if ((addr == A_SYSTIMER_UNIT0_OP || addr == A_SYSTIMER_UNIT1_OP) &&
++        (value & R_SYSTIMER_UNIT0_OP_UPDATE_MASK)) {
++        c6->update_ns[addr == A_SYSTIMER_UNIT1_OP] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    }
++    k->parent_write(opaque, addr, value, size);
++    if (current_cpu && icount_enabled()) {
++        cpu_exit(current_cpu);
++    }
++}
++
+ static void esp32c6_systimer_class_init(ObjectClass *klass, void *data)
+ {
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++    ESPSysTimerClass *sc = ESP_SYSTIMER_CLASS(klass);
++    ESP32C6SysTimerClass *c6 = ESP32C6_SYSTIMER_CLASS(klass);
++
++    c6->parent_write = sc->systimer_ops.write;
++    sc->systimer_ops.write = esp32c6_systimer_write;
++    c6->parent_read = sc->systimer_ops.read;
++    sc->systimer_ops.read = esp32c6_systimer_read;
++    resettable_class_set_parent_phases(rc, NULL, esp32c6_systimer_reset_hold, NULL,
++                                       &ESP32C6_SYSTIMER_CLASS(klass)->parent_phases);
+ }
+ 
+ static const TypeInfo esp32c6_systimer_info = {
+diff --git a/include/hw/misc/esp32c6_lp.h b/include/hw/misc/esp32c6_lp.h
+index 4c005ca..0632418 100644
+--- a/include/hw/misc/esp32c6_lp.h
++++ b/include/hw/misc/esp32c6_lp.h
+@@ -46,5 +46,8 @@ typedef struct {
+     /* LP_AON_STORE0..9: retained general-purpose registers. IDF keeps the boot time and the slow clock calibration here. */
+     uint32_t aon_store[10];
+     ESP32C6ResetReason reset_reason;
++    /* The reason the first boot reports (default CHIP_POWER_ON; a machine
++     * that stands for a board flashed and reset over USB sets CORE_USB_UART) */
++    uint32_t first_reason;
+     qemu_irq cpu_reset;
+ } ESP32C6LpState;
+diff --git a/include/hw/timer/esp32c6_systimer.h b/include/hw/timer/esp32c6_systimer.h
+index 541f04b..7ad27ed 100644
+--- a/include/hw/timer/esp32c6_systimer.h
++++ b/include/hw/timer/esp32c6_systimer.h
+@@ -18,8 +18,13 @@
+ 
+ typedef struct ESP32C6SysTimerState {
+     ESP32C3SysTimerState parent;
++    /* Virtual time of the last UNITn_OP.UPDATE (VALUE_VALID follows it) */
++    int64_t update_ns[2];
+ } ESP32C6SysTimerState;
+ 
+ typedef struct ESP32C6SysTimerClass {
+     ESP32C3SysTimerClass parent_class;
++    ResettablePhases parent_phases;
++    void (*parent_write)(void *opaque, hwaddr addr, uint64_t value, unsigned int size);
++    uint64_t (*parent_read)(void *opaque, hwaddr addr, unsigned int size);
+ } ESP32C6SysTimerClass;
+diff --git a/target/riscv/esp_cpu.c b/target/riscv/esp_cpu.c
+index 37ae56e..74b17b6 100644
+--- a/target/riscv/esp_cpu.c
++++ b/target/riscv/esp_cpu.c
+@@ -8,6 +8,7 @@
+  * (at your option) any later version.
+  */
+ #include "qemu/osdep.h"
++#include "sysemu/cpu-timers.h"
+ #include "qemu/log.h"
+ #include "qemu/timer.h"
+ #include "qemu/error-report.h"
+@@ -59,11 +60,15 @@ static RISCVException esp_cpu_csr_predicate(CPURISCVState *env, int csrno) {
+ }
+ 
+ 
+-static uint64_t esp_cpu_get_cycles(ESPCPUCycleCounter* cc)
++static uint64_t esp_cpu_get_cycles(ESPCPUCycleCounter* cc, bool stop_in_wfi)
+ {
+     /* Let's simulate the cycle count between two reads of MCYCLE thanks to the time API. */
+-    /* Calculate the time elapsed between now and the previous call */
+-    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    /* Calculate the time elapsed between now and the previous call. With
++     * stop_in_wfi under -icount, the time is that of the instructions
++     * executed: the virtual clock also moves while the CPU sleeps in WFI,
++     * the instruction count does not. */
++    uint64_t now = (stop_in_wfi && icount_enabled()) ? icount_to_ns(icount_get_raw())
++                                                    : qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     uint64_t diff = 0;
+ 
+     /* If we are not in the first call, calculate the difference */
+@@ -102,9 +107,9 @@ static RISCVException esp_cpu_csr_read(CPURISCVState *env, int csrno, target_ulo
+     EspRISCVCPU *s = esp_cpu_riscv_to_cpu(env);
+ 
+     if (csrno == ESP_CPU_CSR_MCYCLE_U) {
+-        *ret_value = esp_cpu_get_cycles(&s->cc_user);
++        *ret_value = esp_cpu_get_cycles(&s->cc_user, s->cycles_stop_in_wfi);
+     } else if (csrno == ESP_CPU_CSR_MCYCLE_M) {
+-        *ret_value = esp_cpu_get_cycles(&s->cc_machine);
++        *ret_value = esp_cpu_get_cycles(&s->cc_machine, s->cycles_stop_in_wfi);
+     } else if (csrno >= ESP_CPU_CSR_TSELECT && csrno <= ESP_CPU_CSR_TCONTROL) {
+         /* Nothing special to do here */
+     } else if (csrno >= ESP_CPU_CSR_PMACFG0 && csrno <= ESP_CPU_CSR_PMACFG15) {
+@@ -436,6 +441,7 @@ static Property riscv_harts_props[] = {
+     DEFINE_PROP_UINT32("hartid-base", EspRISCVCPU, hartid_base, 0),
+     DEFINE_PROP_BOOL("has-pma", EspRISCVCPU, has_pma, false),
+     DEFINE_PROP_BOOL("mie-as-bitmap", EspRISCVCPU, mie_as_bitmap, false),
++    DEFINE_PROP_BOOL("cycles-stop-in-wfi", EspRISCVCPU, cycles_stop_in_wfi, false),
+     DEFINE_PROP_END_OF_LIST(),
+ };
+ 
+diff --git a/target/riscv/esp_cpu.h b/target/riscv/esp_cpu.h
+index 23aa168..d89b3e4 100644
+--- a/target/riscv/esp_cpu.h
++++ b/target/riscv/esp_cpu.h
+@@ -81,6 +81,10 @@ typedef struct EspRISCVCPU {
+      * interrupt matrix uses it as a second per-line gate. The ESP32-C3 keeps
+      * the standard mie and leaves this off. */
+     bool mie_as_bitmap;
++    /* The cycle counter CSRs (0x7E2 / 0x802) count only while the CPU runs,
++     * not while it waits in WFI (ESP32-C6; off for the C3). Under -icount
++     * the running time is the executed instructions' time. */
++    bool cycles_stop_in_wfi;
+     uint32_t mie_enabled;
+     /* Called after every guest write to mie (mie_as_bitmap only), so the
+      * interrupt matrix can refresh its lines. */
+-- 
+2.34.1
+

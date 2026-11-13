@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 5c02ee497e8037a9c0d6cff34b7288528816c9a0 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 11:27:11 +0000
-Subject: [PATCH 5/20] hw/riscv/esp32c3_picsimlab: read the WiFi MAC after the
+Subject: [PATCH 5/23] hw/riscv/esp32c3_picsimlab: read the WiFi MAC after the
  eFuses are realized
 
 esp32c3_init_openeth() cold-resets the eFuse device to read the WiFi MAC
