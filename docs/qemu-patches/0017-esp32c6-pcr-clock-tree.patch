@@ -1,0 +1,1038 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
+from 83a944ce + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 7eca569534dbf87f010528bf2e2a3a4ffec5b3db Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Fri, 13 Nov 2026 00:02:37 +0000
+Subject: [PATCH 17/20] hw/misc/esp32c6_pcr: register file and clock query; UART,
+ LEDC, RMT, TIMG follow it
+
+Espressif's ESP32-C6 PCR model dropped every write and read 0 for all but
+three registers, so the clock tree the guest programs was lost. Each
+peripheral that needed a clock read it some other way: the UART assumed
+80 MHz (Arduino and the ROM select XTAL, 40 MHz, so the baud rate the host
+was told was twice the real one), the timer group took the C3's USE_XTAL
+bit, which the C6 HAL never writes (a GPTimer on XTAL ran at twice its rate
+and the MWDT, whose default source is XTAL, timed out in half the time), and
+LEDC and RMT each mapped their own 4-byte copy of their PCR register over
+the PCR.
+
+The PCR is now a register file: every register of ESP-IDF v5.5
+soc/esp32c6 pcr_reg.h starts at its reset value and keeps what the guest
+writes to its writable fields (the table, esp32c6_pcr_regs.h, is generated
+from the header: offset, reset value, writable bits; the C6 PCR has no
+self-clearing fields). PCR_SYSCLK_CONF and PCR_MSPI_CLK_CONF keep
+Espressif's computed values and 0x3F8 its "QEMU" identifier. 0xB0, which
+Espressif's model read as a random number (the C3 SYSCON RND address), is
+PCR_SDIO_SLAVE_CONF on the C6 and now reads as that register.
+
+esp32c6_pcr_get_clock_hz(pcr, clk) returns a peripheral's function clock:
+source select (UART/RMT/LEDC 1 PLL_F80M 2 RC_FAST 3 XTAL 0 none; timer
+groups and SPI2 0 XTAL 1 PLL_F80M 2 RC_FAST; I2C 0 XTAL 1 RC_FAST), the
+enable bit and, where there is one, the divider (DIV_NUM + 1 + A/B). After
+a write the machine's clock_changed hook rescales the users:
+ - UART0/1: baud = sclk * 16 / (CLKDIV_INT * 16 + CLKDIV_FRAG), recomputed
+   on a CLKDIV or PCR write (the C6 UART class; without a PCR link, the
+   80 MHz estimate stays);
+ - TIMG0/1: an optional clk_hz hook in the C3 timer group (NULL on the C3,
+   so its USE_XTAL path is unchanged) gives the timer and watchdog source;
+   esp32c3_timg_clock_changed() rescales a running timer keeping its count;
+ - LEDC and RMT ask the PCR; their PCR overlays are gone.
+
+Measured on arduino-esp32 3.x (XIAO C6, 1 kHz alarm counted against
+micros() over 3 s):
+                       before          after
+   GPTimer, PLL_F80M   972 /s          971 /s
+   GPTimer, XTAL       1921 /s         969 /s
+   Arduino hw_timer    977 /s          968 /s
+   MWDT1 300 ms reset  fires at 140-150 ms   fires at 290-300 ms
+   UART0/1 baud        230423          115211 (Serial.begin(115200))
+   delay(1000)         1000 ms         1000 ms
+(The ~3 % short of 1000 /s is the same before and after: the alarm is
+re-armed in the ISR.)
+---
+ hw/char/esp32c6_uart.c          |  22 +++++
+ hw/misc/esp32c6_ledc.c          |  50 ++----------
+ hw/misc/esp32c6_pcr.c           | 138 +++++++++++++++++++++++++++++---
+ hw/misc/esp32c6_pcr_regs.h      |  87 ++++++++++++++++++++
+ hw/misc/esp32c6_rmt.c           |  62 +++-----------
+ hw/riscv/esp32c6_picsimlab.c    |  55 ++++++++++---
+ hw/timer/esp32c3_timg.c         |  33 +++++++-
+ include/hw/char/esp32c6_uart.h  |   8 ++
+ include/hw/misc/esp32c6_ledc.h  |  15 ++--
+ include/hw/misc/esp32c6_pcr.h   |  36 +++++++++
+ include/hw/misc/esp32c6_rmt.h   |  17 ++--
+ include/hw/timer/esp32c3_timg.h |   9 +++
+ 12 files changed, 392 insertions(+), 140 deletions(-)
+ create mode 100644 hw/misc/esp32c6_pcr_regs.h
+
+diff --git a/hw/char/esp32c6_uart.c b/hw/char/esp32c6_uart.c
+index c359c48..e9d4da4 100644
+--- a/hw/char/esp32c6_uart.c
++++ b/hw/char/esp32c6_uart.c
+@@ -22,6 +22,24 @@
+  * full threshold Arduino and IDF set) never raised RXFIFO_TOUT and the
+  * driver never read it: Serial1 received nothing. (Velxio local patch)
+  */
++/* baud = sclk * 16 / (CLKDIV_INT * 16 + CLKDIV_FRAG), sclk = the PCR's
++ * source / (SCLK_DIV_NUM + 1 + A / B) (ESP-IDF uart_ll_get_baudrate) */
++void esp32c6_uart_clock_changed(ESP32C6UARTState *c6)
++{
++    ESP32UARTState *s = ESP32_UART(c6);
++
++    if (!c6->pcr) {
++        return;     /* the C3 layer's 80 MHz estimate stays */
++    }
++    uint32_t clkdiv = s->reg[A_ESP32C3_UART_CLKDIV / 4];
++    uint64_t div16 = ((uint64_t) FIELD_EX32(clkdiv, ESP32C3_UART_CLKDIV, CLKDIV) << 4) +
++                     FIELD_EX32(clkdiv, ESP32C3_UART_CLKDIV, CLKDIV_FRAG);
++    uint64_t sclk = esp32c6_pcr_get_clock_hz(c6->pcr, c6->pcr_clk);
++    if (div16 && sclk) {
++        s->baud_rate = (unsigned) ((sclk << 4) / div16);
++    }
++}
++
+ static void esp32c6_uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
+ {
+     ESP32C6UARTClass *class = ESP32C6_UART_GET_CLASS(opaque);
+@@ -58,6 +76,10 @@ static void esp32c6_uart_write(void *opaque, hwaddr addr, uint64_t value, unsign
+         esp32_uart_set_rx_timeout(s);
+         esp32_uart_update_irq(s);
+         return;
++    case A_ESP32C3_UART_CLKDIV:
++        class->c3_uart_write(opaque, addr, value, size);
++        esp32c6_uart_clock_changed(ESP32C6_UART(opaque));
++        return;
+     default:
+         class->c3_uart_write(opaque, addr, value, size);
+         return;
+diff --git a/hw/misc/esp32c6_ledc.c b/hw/misc/esp32c6_ledc.c
+index a627c00..c055f19 100644
+--- a/hw/misc/esp32c6_ledc.c
++++ b/hw/misc/esp32c6_ledc.c
+@@ -6,9 +6,8 @@
+  * The channel and timer registers sit where the C3's do, but the fields do
+  * not: DUTY_RES is 5 bits and CLK_DIV starts at bit 5 (10.8 fixed point),
+  * the duty is 25 bits (integer part << 4), LEDC_CONF moved to 0x1F0, the
+- * function clock is selected in PCR_LEDC_SCLK_CONF (PCR + 0x38, which this
+- * device owns because the PCR model drops writes: ledc_ll_get_slow_clk_sel()
+- * aborts on a 0 there), and each channel has a gamma (fade) RAM of 16
++ * function clock is selected in PCR_LEDC_SCLK_CONF (asked of the PCR model,
++ * esp32c6_pcr_get_clock_hz), and each channel has a gamma (fade) RAM of 16
+  * ranges, kept as plain storage. Every register reads back.
+  *
+  * No PWM waveform is generated. The host gets the effective duty of each
+@@ -52,28 +51,18 @@
+ #include "hw/misc/esp32c6_ledc.h"
+ 
+ #define ESP32C6_LEDC_DATE_DEFAULT   34672976
+-#define ESP32C6_PCR_LEDC_SCLK_RESET (1u << 22)      /* SCLK_EN = 1, SEL = 0 */
+ 
+ static inline uint32_t ledc_reg(Esp32C6LEDCState *s, hwaddr addr)
+ {
+     return s->regs[addr / 4];
+ }
+ 
++/* The LEDC function clock: PCR_LEDC_SCLK_CONF (1 PLL_F80M, 2 RC_FAST,
++ * 3 XTAL, 0 none) */
+ static uint32_t esp32c6_ledc_sclk_hz(Esp32C6LEDCState *s)
+ {
+-    if (!FIELD_EX32(s->sclk_conf, C6PCR_LEDC_SCLK_CONF, SCLK_EN)) {
+-        return 0;
+-    }
+-    switch (FIELD_EX32(s->sclk_conf, C6PCR_LEDC_SCLK_CONF, SCLK_SEL)) {
+-    case 1:
+-        return 80000000;    /* PLL_F80M */
+-    case 2:
+-        return 17500000;    /* RC_FAST */
+-    case 3:
+-        return 40000000;    /* XTAL */
+-    default:
+-        return 0;           /* no clock selected */
+-    }
++    return s->pcr ? esp32c6_pcr_get_clock_hz(s->pcr, ESP32C6_PCR_CLK_LEDC)
++                  : ESP32C6_CLK_PLL_F80M_HZ;
+ }
+ 
+ static void esp32c6_ledc_update_irq(Esp32C6LEDCState *s)
+@@ -437,20 +426,8 @@ static void esp32c6_ledc_write(void *opaque, hwaddr addr,
+     }
+ }
+ 
+-static uint64_t esp32c6_ledc_sclk_read(void *opaque, hwaddr addr, unsigned int size)
+-{
+-    Esp32C6LEDCState *s = ESP32C6_LEDC(opaque);
+-    return addr == 0 ? s->sclk_conf : 0;
+-}
+-
+-static void esp32c6_ledc_sclk_write(void *opaque, hwaddr addr,
+-                                    uint64_t value, unsigned int size)
++void esp32c6_ledc_clock_changed(Esp32C6LEDCState *s)
+ {
+-    Esp32C6LEDCState *s = ESP32C6_LEDC(opaque);
+-    if (addr != 0) {
+-        return;
+-    }
+-    s->sclk_conf = value;
+     for (int t = 0; t < ESP32C6_LEDC_TIMER_CNT; t++) {
+         esp32c6_ledc_update_timer(s, t);
+     }
+@@ -465,14 +442,6 @@ static const MemoryRegionOps esp32c6_ledc_ops = {
+     .impl.max_access_size = 4,
+ };
+ 
+-static const MemoryRegionOps esp32c6_ledc_sclk_ops = {
+-    .read = esp32c6_ledc_sclk_read,
+-    .write = esp32c6_ledc_sclk_write,
+-    .endianness = DEVICE_LITTLE_ENDIAN,
+-    .impl.min_access_size = 4,
+-    .impl.max_access_size = 4,
+-};
+-
+ static void esp32c6_ledc_reset_hold(Object *obj, ResetType type)
+ {
+     Esp32C6LEDCState *s = ESP32C6_LEDC(obj);
+@@ -489,7 +458,6 @@ static void esp32c6_ledc_reset_hold(Object *obj, ResetType type)
+         s->wave[ch].level = -1;
+     }
+     s->regs[A_C6LEDC_DATE / 4] = ESP32C6_LEDC_DATE_DEFAULT;
+-    s->sclk_conf = ESP32C6_PCR_LEDC_SCLK_RESET;
+     qemu_irq_lower(s->irq);
+ }
+ 
+@@ -501,14 +469,10 @@ static void esp32c6_ledc_init(Object *obj)
+     memory_region_init_io(&s->iomem, obj, &esp32c6_ledc_ops, s,
+                           TYPE_ESP32C6_LEDC, ESP32C6_LEDC_IO_SIZE);
+     sysbus_init_mmio(sbd, &s->iomem);
+-    memory_region_init_io(&s->sclk_iomem, obj, &esp32c6_ledc_sclk_ops, s,
+-                          TYPE_ESP32C6_LEDC ".pcr_sclk", 4);
+-    sysbus_init_mmio(sbd, &s->sclk_iomem);
+     sysbus_init_irq(sbd, &s->irq);
+     qdev_init_gpio_out_named(DEVICE(s), s->ledc_sync, ESP32C6_LEDC_SYNC, 1);
+ 
+     s->regs[A_C6LEDC_DATE / 4] = ESP32C6_LEDC_DATE_DEFAULT;
+-    s->sclk_conf = ESP32C6_PCR_LEDC_SCLK_RESET;
+     for (int ch = 0; ch < ESP32C6_LEDC_CHANNEL_CNT; ch++) {
+         timer_init_ns(&s->wave[ch].timer, QEMU_CLOCK_VIRTUAL, esp32c6_ledc_wave_cbs[ch], s);
+         s->wave[ch].level = -1;
+diff --git a/hw/misc/esp32c6_pcr.c b/hw/misc/esp32c6_pcr.c
+index 68d452e..496204b 100644
+--- a/hw/misc/esp32c6_pcr.c
++++ b/hw/misc/esp32c6_pcr.c
+@@ -1,7 +1,19 @@
+ /*
+  * ESP32-C6 PCR (Peripheral Clock and Reset) controller emulation
+  *
++ * A register file: every register of ESP-IDF's soc/esp32c6 pcr_reg.h keeps
++ * what the guest writes (its writable fields; read-only fields read their
++ * reset value) and starts at its reset value, so read-modify-write code and
++ * the clock-tree getters see what was programmed. Peripheral models ask
++ * esp32c6_pcr_get_clock_hz() for their function clock (source select,
++ * enable, divider); after a write the machine's clock_changed hook runs.
++ * Two registers keep Espressif's computed values (the CPU and flash clock
++ * the ROM and bootloader probe): PCR_SYSCLK_CONF (PLL, HS divider 2, 40 MHz
++ * crystal) and PCR_MSPI_CLK_CONF (fast clock divider 5), plus the "QEMU"
++ * identifier at 0x3F8.
++ *
+  * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ * Copyright (c) 2026 Velxio local patch (register file, clock query)
+  *
+  * This program is free software; you can redistribute it and/or modify
+  * it under the terms of the GNU General Public License version 2 or
+@@ -13,8 +25,8 @@
+ #include "hw/sysbus.h"
+ #include "hw/registerfields.h"
+ #include "hw/misc/esp32c6_pcr.h"
+-#include <stdlib.h>
+-#include <time.h>
++
++#include "esp32c6_pcr_regs.h"
+ 
+ /* ======================================================================
+  * ESP32-C6 PCR / SYSCON register layout.
+@@ -25,13 +37,25 @@
+ REG32(PCR_MSPI_CLK_CONF, 0x01C)
+     FIELD(PCR_MSPI_CLK_CONF, FAST_LS_DIV_NUM, 0,  8)
+     FIELD(PCR_MSPI_CLK_CONF, FAST_HS_DIV_NUM, 8,  8)
+-REG32(SYSCON_RND_DATA,   0x0B0)
+ REG32(PCR_SYSCLK_CONF,   0x110)
+     FIELD(PCR_SYSCLK_CONF, HS_DIV_NUM,    8,  8)
+     FIELD(PCR_SYSCLK_CONF, SOC_CLK_SEL,   16, 2)
+     FIELD(PCR_SYSCLK_CONF, CLK_XTAL_FREQ, 24, 7)
+ REG32(SYSCON_ORIGIN,     0x3F8) /* QEMU magic identifier "QEMU" */
+ 
++/* Function clock registers: DIV_A [5:0], DIV_B [11:6], DIV_NUM [19:12]
++ * where the clock has a divider, SEL [21:20] (bit 20 only for I2C), EN 22 */
++#define PCR_UART0_SCLK_CONF          0x004
++#define PCR_UART1_SCLK_CONF          0x010
++#define PCR_I2C_SCLK_CONF            0x024
++#define PCR_RMT_SCLK_CONF            0x030
++#define PCR_LEDC_SCLK_CONF           0x038
++#define PCR_TG0_TIMER_CLK_CONF       0x040
++#define PCR_TG0_WDT_CLK_CONF         0x044
++#define PCR_TG1_TIMER_CLK_CONF       0x04C
++#define PCR_TG1_WDT_CLK_CONF         0x050
++#define PCR_SPI2_CLKM_CONF           0x0C4
++
+ /* SOC_CLK_SEL values (matching IDF's SOC_CPU_CLK_SRC_*) */
+ #define PCR_SYSCLK_SEL_PLL  1
+ 
+@@ -47,8 +71,79 @@ REG32(SYSCON_ORIGIN,     0x3F8) /* QEMU magic identifier "QEMU" */
+ /* "QEMU" magic word in little-endian, returned at SYSCON_ORIGIN */
+ #define SYSCON_ORIGIN_QEMU_MAGIC     0x51454d55
+ 
++static const Esp32c6PcrRegInfo *esp32c6_pcr_reg_info(hwaddr addr)
++{
++    for (size_t i = 0; i < ARRAY_SIZE(esp32c6_pcr_regs); i++) {
++        if (esp32c6_pcr_regs[i].offset == addr) {
++            return &esp32c6_pcr_regs[i];
++        }
++    }
++    return NULL;
++}
++
++/* The source clock a SEL value names: UART/RMT/LEDC (1 PLL_F80M, 2 RC_FAST,
++ * 3 XTAL, 0 none), timer groups and SPI2 (0 XTAL, 1 PLL_F80M, 2 RC_FAST),
++ * I2C (0 XTAL, 1 RC_FAST) */
++static uint32_t esp32c6_pcr_source_hz(Esp32c6PcrClock clk, uint32_t sel)
++{
++    static const uint32_t uart_like[4] = {
++        0, ESP32C6_CLK_PLL_F80M_HZ, ESP32C6_CLK_RC_FAST_HZ, ESP32C6_CLK_XTAL_HZ,
++    };
++    static const uint32_t timg_like[4] = {
++        ESP32C6_CLK_XTAL_HZ, ESP32C6_CLK_PLL_F80M_HZ, ESP32C6_CLK_RC_FAST_HZ, 0,
++    };
++
++    switch (clk) {
++    case ESP32C6_PCR_CLK_UART0:
++    case ESP32C6_PCR_CLK_UART1:
++    case ESP32C6_PCR_CLK_RMT:
++    case ESP32C6_PCR_CLK_LEDC:
++        return uart_like[sel & 3];
++    case ESP32C6_PCR_CLK_I2C0:
++        return (sel & 1) ? ESP32C6_CLK_RC_FAST_HZ : ESP32C6_CLK_XTAL_HZ;
++    default:
++        return timg_like[sel & 3];
++    }
++}
++
++uint32_t esp32c6_pcr_get_clock_hz(ESP32C6PcrState *s, Esp32c6PcrClock clk)
++{
++    static const struct { uint16_t reg; bool div; } map[ESP32C6_PCR_CLK_COUNT] = {
++        [ESP32C6_PCR_CLK_UART0]     = { PCR_UART0_SCLK_CONF, true },
++        [ESP32C6_PCR_CLK_UART1]     = { PCR_UART1_SCLK_CONF, true },
++        [ESP32C6_PCR_CLK_I2C0]      = { PCR_I2C_SCLK_CONF, true },
++        [ESP32C6_PCR_CLK_RMT]       = { PCR_RMT_SCLK_CONF, true },
++        [ESP32C6_PCR_CLK_LEDC]      = { PCR_LEDC_SCLK_CONF, false },
++        [ESP32C6_PCR_CLK_TG0_TIMER] = { PCR_TG0_TIMER_CLK_CONF, false },
++        [ESP32C6_PCR_CLK_TG0_WDT]   = { PCR_TG0_WDT_CLK_CONF, false },
++        [ESP32C6_PCR_CLK_TG1_TIMER] = { PCR_TG1_TIMER_CLK_CONF, false },
++        [ESP32C6_PCR_CLK_TG1_WDT]   = { PCR_TG1_WDT_CLK_CONF, false },
++        [ESP32C6_PCR_CLK_SPI2]      = { PCR_SPI2_CLKM_CONF, false },
++    };
++
++    if (clk >= ESP32C6_PCR_CLK_COUNT) {
++        return 0;
++    }
++    uint32_t v = s->regs[map[clk].reg / 4];
++    if (!(v & (1u << 22))) {
++        return 0;               /* clock gated */
++    }
++    uint32_t hz = esp32c6_pcr_source_hz(clk, (v >> 20) & 3);
++    if (map[clk].div && hz) {
++        double div = ((v >> 12) & 0xFF) + 1;
++        uint32_t a = v & 0x3F, b = (v >> 6) & 0x3F;
++        if (b) {
++            div += (double) a / b;
++        }
++        hz = (uint32_t) (hz / div);
++    }
++    return hz;
++}
++
+ static uint64_t esp32c6_pcr_read(void *opaque, hwaddr addr, unsigned int size)
+ {
++    ESP32C6PcrState *s = ESP32C6_PCR(opaque);
++
+     switch (addr) {
+     case A_PCR_MSPI_CLK_CONF: {
+         uint32_t r = 0;
+@@ -59,15 +154,6 @@ static uint64_t esp32c6_pcr_read(void *opaque, hwaddr addr, unsigned int size)
+         return r;
+     }
+ 
+-    case A_SYSCON_RND_DATA: {
+-        static bool init;
+-        if (!init) {
+-            srand(time(NULL));
+-            init = true;
+-        }
+-        return rand();
+-    }
+-
+     case A_PCR_SYSCLK_CONF: {
+         uint32_t r = 0;
+         r = FIELD_DP32(r, PCR_SYSCLK_CONF, CLK_XTAL_FREQ,
+@@ -82,21 +168,44 @@ static uint64_t esp32c6_pcr_read(void *opaque, hwaddr addr, unsigned int size)
+         return SYSCON_ORIGIN_QEMU_MAGIC;
+ 
+     default:
+-        return 0;
++        return addr < ESP32C6_PCR_IO_SIZE ? s->regs[addr / 4] : 0;
+     }
+ }
+ 
+ static void esp32c6_pcr_write(void *opaque, hwaddr addr, uint64_t value,
+                               unsigned int size)
+ {
++    ESP32C6PcrState *s = ESP32C6_PCR(opaque);
++    const Esp32c6PcrRegInfo *info = esp32c6_pcr_reg_info(addr);
++
++    if (!info) {
++        return;     /* not a PCR register */
++    }
++    uint32_t v = (s->regs[addr / 4] & ~info->wmask) | ((uint32_t) value & info->wmask);
++    s->regs[addr / 4] = v & ~info->scmask;
++    if (s->clock_changed) {
++        s->clock_changed(s->clock_opaque);
++    }
+ }
+ 
+ static const MemoryRegionOps esp32c6_pcr_ops = {
+     .read  = esp32c6_pcr_read,
+     .write = esp32c6_pcr_write,
+     .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
+ };
+ 
++static void esp32c6_pcr_reset_hold(Object *obj, ResetType type)
++{
++    ESP32C6PcrState *s = ESP32C6_PCR(obj);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    for (size_t i = 0; i < ARRAY_SIZE(esp32c6_pcr_regs); i++) {
++        s->regs[esp32c6_pcr_regs[i].offset / 4] = esp32c6_pcr_regs[i].reset;
++    }
++}
++
+ static void esp32c6_pcr_init(Object *obj)
+ {
+     ESP32C6PcrState *s = ESP32C6_PCR(obj);
+@@ -106,10 +215,13 @@ static void esp32c6_pcr_init(Object *obj)
+                           TYPE_ESP32C6_PCR, ESP32C6_PCR_IO_SIZE);
+ 
+     sysbus_init_mmio(sbd, &s->iomem);
++    esp32c6_pcr_reset_hold(obj, RESET_TYPE_COLD);
+ }
+ 
+ static void esp32c6_pcr_class_init(ObjectClass *klass, void *data)
+ {
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++    rc->phases.hold = esp32c6_pcr_reset_hold;
+ }
+ 
+ static const TypeInfo esp32c6_pcr_info = {
+diff --git a/hw/misc/esp32c6_pcr_regs.h b/hw/misc/esp32c6_pcr_regs.h
+new file mode 100644
+index 0000000..97fa1e7
+--- /dev/null
++++ b/hw/misc/esp32c6_pcr_regs.h
+@@ -0,0 +1,87 @@
++/* Generated from ESP-IDF v5.5 components/soc/esp32c6/register/soc/pcr_reg.h
++ * by Velxio (offset, reset value, writable bits, self-clearing bits). */
++static const Esp32c6PcrRegInfo esp32c6_pcr_regs[] = {
++    { 0x000, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_UART0_CONF */
++    { 0x004, 0x00700000, 0x007fffff, 0x00000000 }, /* PCR_UART0_SCLK_CONF */
++    { 0x008, 0x00000002, 0x00000006, 0x00000000 }, /* PCR_UART0_PD_CTRL */
++    { 0x00c, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_UART1_CONF */
++    { 0x010, 0x00700000, 0x007fffff, 0x00000000 }, /* PCR_UART1_SCLK_CONF */
++    { 0x014, 0x00000002, 0x00000006, 0x00000000 }, /* PCR_UART1_PD_CTRL */
++    { 0x018, 0x00000005, 0x00000007, 0x00000000 }, /* PCR_MSPI_CONF */
++    { 0x01c, 0x00000300, 0x0000ffff, 0x00000000 }, /* PCR_MSPI_CLK_CONF */
++    { 0x020, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_I2C_CONF */
++    { 0x024, 0x00400000, 0x005fffff, 0x00000000 }, /* PCR_I2C_SCLK_CONF */
++    { 0x028, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_UHCI_CONF */
++    { 0x02c, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_RMT_CONF */
++    { 0x030, 0x00501000, 0x007fffff, 0x00000000 }, /* PCR_RMT_SCLK_CONF */
++    { 0x034, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_LEDC_CONF */
++    { 0x038, 0x00400000, 0x00700000, 0x00000000 }, /* PCR_LEDC_SCLK_CONF */
++    { 0x03c, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_TIMERGROUP0_CONF */
++    { 0x040, 0x00400000, 0x00700000, 0x00000000 }, /* PCR_TIMERGROUP0_TIMER_CLK_CONF */
++    { 0x044, 0x00400000, 0x00700000, 0x00000000 }, /* PCR_TIMERGROUP0_WDT_CLK_CONF */
++    { 0x048, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_TIMERGROUP1_CONF */
++    { 0x04c, 0x00400000, 0x00700000, 0x00000000 }, /* PCR_TIMERGROUP1_TIMER_CLK_CONF */
++    { 0x050, 0x00400000, 0x00700000, 0x00000000 }, /* PCR_TIMERGROUP1_WDT_CLK_CONF */
++    { 0x054, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_SYSTIMER_CONF */
++    { 0x058, 0x00400000, 0x00500000, 0x00000000 }, /* PCR_SYSTIMER_FUNC_CLK_CONF */
++    { 0x05c, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_TWAI0_CONF */
++    { 0x060, 0x00400000, 0x00500000, 0x00000000 }, /* PCR_TWAI0_FUNC_CLK_CONF */
++    { 0x064, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_TWAI1_CONF */
++    { 0x068, 0x00400000, 0x00500000, 0x00000000 }, /* PCR_TWAI1_FUNC_CLK_CONF */
++    { 0x06c, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_I2S_CONF */
++    { 0x070, 0x00402000, 0x007ff000, 0x00000000 }, /* PCR_I2S_TX_CLKM_CONF */
++    { 0x074, 0x00000200, 0x0fffffff, 0x00000000 }, /* PCR_I2S_TX_CLKM_DIV_CONF */
++    { 0x078, 0x00402000, 0x00fff000, 0x00000000 }, /* PCR_I2S_RX_CLKM_CONF */
++    { 0x07c, 0x00000200, 0x0fffffff, 0x00000000 }, /* PCR_I2S_RX_CLKM_DIV_CONF */
++    { 0x080, 0x00000005, 0x0000000f, 0x00000000 }, /* PCR_SARADC_CONF */
++    { 0x084, 0x00404000, 0x007fffff, 0x00000000 }, /* PCR_SARADC_CLKM_CONF */
++    { 0x088, 0x00400000, 0x00d00000, 0x00000000 }, /* PCR_TSENS_CLK_CONF */
++    { 0x08c, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_USB_DEVICE_CONF */
++    { 0x090, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_INTMTX_CONF */
++    { 0x094, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_PCNT_CONF */
++    { 0x098, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_ETM_CONF */
++    { 0x09c, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_PWM_CONF */
++    { 0x0a0, 0x00404000, 0x007ff000, 0x00000000 }, /* PCR_PWM_CLK_CONF */
++    { 0x0a4, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_PARL_IO_CONF */
++    { 0x0a8, 0x00040000, 0x000fffff, 0x00000000 }, /* PCR_PARL_CLK_RX_CONF */
++    { 0x0ac, 0x00040000, 0x000fffff, 0x00000000 }, /* PCR_PARL_CLK_TX_CONF */
++    { 0x0b0, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_SDIO_SLAVE_CONF */
++    { 0x0b4, 0x0000001d, 0x0000001f, 0x00000000 }, /* PCR_PVT_MONITOR_CONF */
++    { 0x0b8, 0x00400000, 0x0050000f, 0x00000000 }, /* PCR_PVT_MONITOR_FUNC_CLK_CONF */
++    { 0x0bc, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_GDMA_CONF */
++    { 0x0c0, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_SPI2_CONF */
++    { 0x0c4, 0x00400000, 0x00700000, 0x00000000 }, /* PCR_SPI2_CLKM_CONF */
++    { 0x0c8, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_AES_CONF */
++    { 0x0cc, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_SHA_CONF */
++    { 0x0d0, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_RSA_CONF */
++    { 0x0d4, 0x00000002, 0x00000007, 0x00000000 }, /* PCR_RSA_PD_CTRL */
++    { 0x0d8, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_ECC_CONF */
++    { 0x0dc, 0x00000002, 0x00000007, 0x00000000 }, /* PCR_ECC_PD_CTRL */
++    { 0x0e0, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_DS_CONF */
++    { 0x0e4, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_HMAC_CONF */
++    { 0x0e8, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_IOMUX_CONF */
++    { 0x0ec, 0x00700000, 0x00700000, 0x00000000 }, /* PCR_IOMUX_CLK_CONF */
++    { 0x0f0, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_MEM_MONITOR_CONF */
++    { 0x0f4, 0x00000000, 0x00000003, 0x00000000 }, /* PCR_REGDMA_CONF */
++    { 0x0f8, 0x00000000, 0x00000003, 0x00000000 }, /* PCR_RETENTION_CONF */
++    { 0x0fc, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_TRACE_CONF */
++    { 0x100, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_ASSIST_CONF */
++    { 0x104, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_CACHE_CONF */
++    { 0x108, 0x00000001, 0x00000003, 0x00000000 }, /* PCR_MODEM_APB_CONF */
++    { 0x10c, 0x00000000, 0x00000006, 0x00000000 }, /* PCR_TIMEOUT_CONF */
++    { 0x110, 0x28000200, 0x00030000, 0x00000000 }, /* PCR_SYSCLK_CONF */
++    { 0x114, 0x0000000d, 0x000000f8, 0x00000000 }, /* PCR_CPU_WAITI_CONF */
++    { 0x118, 0x00000000, 0x0001ffff, 0x00000000 }, /* PCR_CPU_FREQ_CONF */
++    { 0x11c, 0x00000300, 0x0000ffff, 0x00000000 }, /* PCR_AHB_FREQ_CONF */
++    { 0x120, 0x00000000, 0x0000ffff, 0x00000000 }, /* PCR_APB_FREQ_CONF */
++    { 0x124, 0x0001e014, 0x00000000, 0x00000000 }, /* PCR_SYSCLK_FREQ_QUERY_0 */
++    { 0x128, 0x0000007f, 0x0000007f, 0x00000000 }, /* PCR_PLL_DIV_CLK_EN */
++    { 0x12c, 0x000007ff, 0x000007ff, 0x00000000 }, /* PCR_CTRL_CLK_OUT_EN */
++    { 0x130, 0x00010727, 0x0003ffff, 0x00000000 }, /* PCR_CTRL_TICK_CONF */
++    { 0x134, 0x00000000, 0x00000003, 0x00000000 }, /* PCR_CTRL_32K_CONF */
++    { 0x138, 0x0000700f, 0x001fffff, 0x00000000 }, /* PCR_SRAM_POWER_CONF */
++    { 0xff0, 0x00000002, 0x00000003, 0x00000000 }, /* PCR_RESET_EVENT_BYPASS */
++    { 0xff4, 0xffffffff, 0xffffffff, 0x00000000 }, /* PCR_FPGA_DEBUG */
++    { 0xff8, 0x00000000, 0x00000001, 0x00000000 }, /* PCR_CLOCK_GATE */
++    { 0xffc, 0x02206150, 0x0fffffff, 0x00000000 }, /* PCR_DATE */
++};
+diff --git a/hw/misc/esp32c6_rmt.c b/hw/misc/esp32c6_rmt.c
+index a04d9fc..c1ae386 100644
+--- a/hw/misc/esp32c6_rmt.c
++++ b/hw/misc/esp32c6_rmt.c
+@@ -14,8 +14,8 @@
+  * the start of a chunk its words go to the host, one
+  * picsimlab_rmt_event(channel, CONF0, word) each (the classic ESP32's
+  * shape); at its end, which comes after the real duration of its symbols
+- * (the DIV_CNT ticks of the clock in PCR_RMT_SCLK_CONF, which this device
+- * owns over the PCR), TX_THR is raised, or TX_END after the word with a zero
++ * (the DIV_CNT ticks of the clock PCR_RMT_SCLK_CONF selects and divides,
++ * asked of the PCR model), TX_THR is raised, or TX_END after the word with a zero
+  * duration that ends the data. That word is sent to the host as well, and an
+  * all-zero word follows when it is not one, so the host always sees the
+  * end. With MEM_TX_WRAP_EN the read pointer wraps in the channel's
+@@ -58,7 +58,6 @@
+ #define C6RMT_LIM_RESET         128
+ #define C6RMT_SYS_CONF_RESET    0x05000010
+ #define C6RMT_DATE_RESET        34636307
+-#define C6PCR_RMT_SCLK_RESET    0x00501000  /* DIV_NUM 1, SEL 1 (PLL_F80M), EN */
+ #define C6RMT_WT_BITS           (R_C6RMT_CH0CONF0_TX_START_MASK | R_C6RMT_CH0CONF0_MEM_RD_RST_MASK | \
+                                  R_C6RMT_CH0CONF0_APB_MEM_RST_MASK | R_C6RMT_CH0CONF0_TX_STOP_MASK | \
+                                  R_C6RMT_CH0CONF0_AFIFO_RST_MASK | R_C6RMT_CH0CONF0_CONF_UPDATE_MASK)
+@@ -91,30 +90,15 @@ static void esp32c6_rmt_raise(Esp32C6RmtState *s, uint32_t bits)
+ /* Duration of one clock tick of TX channel ch, in ns; 0 without a clock */
+ static double esp32c6_rmt_tick_ns(Esp32C6RmtState *s, int ch)
+ {
+-    double hz;
+-    switch (FIELD_EX32(s->sclk_conf, C6PCR_RMT_SCLK_CONF, SEL)) {
+-    case 2:
+-        hz = 17500000.0;    /* RC_FAST */
+-        break;
+-    case 3:
+-        hz = 40000000.0;    /* XTAL */
+-        break;
+-    case 1:
+-        hz = 80000000.0;    /* PLL_F80M */
+-        break;
+-    default:
+-        return 0;           /* SEL 0: no clock selected */
+-    }
+-    if (!FIELD_EX32(s->sclk_conf, C6PCR_RMT_SCLK_CONF, EN)) {
++    /* PCR_RMT_SCLK_CONF: SEL (1 PLL_F80M, 2 RC_FAST, 3 XTAL, 0 none), EN,
++     * DIV_NUM + DIV_A / DIV_B, asked of the PCR model */
++    double hz = s->pcr ? esp32c6_pcr_get_clock_hz(s->pcr, ESP32C6_PCR_CLK_RMT)
++                       : ESP32C6_CLK_PLL_F80M_HZ;
++    if (hz <= 0) {
+         return 0;
+     }
+-    double div = FIELD_EX32(s->sclk_conf, C6PCR_RMT_SCLK_CONF, DIV_NUM) + 1;
+-    uint32_t b = FIELD_EX32(s->sclk_conf, C6PCR_RMT_SCLK_CONF, DIV_B);
+-    if (b) {
+-        div += (double) FIELD_EX32(s->sclk_conf, C6PCR_RMT_SCLK_CONF, DIV_A) / b;
+-    }
+     uint32_t chdiv = FIELD_EX32(rmt_conf0(s, ch), C6RMT_CH0CONF0, DIV_CNT);
+-    return 1e9 * div * (chdiv ? chdiv : 256) / hz;
++    return 1e9 * (chdiv ? chdiv : 256) / hz;
+ }
+ 
+ static uint32_t esp32c6_rmt_block_words(Esp32C6RmtState *s, int ch)
+@@ -441,21 +425,11 @@ static void esp32c6_rmt_write(void *opaque, hwaddr addr, uint64_t value, unsigne
+     }
+ }
+ 
+-static uint64_t esp32c6_rmt_sclk_read(void *opaque, hwaddr addr, unsigned int size)
+-{
+-    Esp32C6RmtState *s = ESP32C6_RMT(opaque);
+-    return addr == 0 ? s->sclk_conf : 0;
+-}
+-
+-static void esp32c6_rmt_sclk_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++void esp32c6_rmt_clock_changed(Esp32C6RmtState *s)
+ {
+-    Esp32C6RmtState *s = ESP32C6_RMT(opaque);
+-    if (addr == 0) {
+-        s->sclk_conf = value;
+-        for (int ch = 0; ch < ESP32C6_RMT_TX_CHANNELS; ch++) {
+-            if (s->tx[ch].running && s->tx[ch].stalled) {
+-                esp32c6_rmt_send_chunk(s, ch);
+-            }
++    for (int ch = 0; ch < ESP32C6_RMT_TX_CHANNELS; ch++) {
++        if (s->tx[ch].running && s->tx[ch].stalled) {
++            esp32c6_rmt_send_chunk(s, ch);
+         }
+     }
+ }
+@@ -468,14 +442,6 @@ static const MemoryRegionOps esp32c6_rmt_ops = {
+     .impl.max_access_size = 4,
+ };
+ 
+-static const MemoryRegionOps esp32c6_rmt_sclk_ops = {
+-    .read = esp32c6_rmt_sclk_read,
+-    .write = esp32c6_rmt_sclk_write,
+-    .endianness = DEVICE_LITTLE_ENDIAN,
+-    .impl.min_access_size = 4,
+-    .impl.max_access_size = 4,
+-};
+-
+ static void esp32c6_rmt_reset_hold(Object *obj, ResetType type)
+ {
+     Esp32C6RmtState *s = ESP32C6_RMT(obj);
+@@ -501,7 +467,6 @@ static void esp32c6_rmt_reset_hold(Object *obj, ResetType type)
+     }
+     s->regs[A_C6RMT_SYS_CONF / 4] = C6RMT_SYS_CONF_RESET;
+     s->regs[A_C6RMT_DATE / 4] = C6RMT_DATE_RESET;
+-    s->sclk_conf = C6PCR_RMT_SCLK_RESET;
+     qemu_irq_lower(s->irq);
+ }
+ 
+@@ -513,9 +478,6 @@ static void esp32c6_rmt_init(Object *obj)
+     memory_region_init_io(&s->iomem, obj, &esp32c6_rmt_ops, s,
+                           TYPE_ESP32C6_RMT, ESP32C6_RMT_IO_SIZE);
+     sysbus_init_mmio(sbd, &s->iomem);
+-    memory_region_init_io(&s->sclk_iomem, obj, &esp32c6_rmt_sclk_ops, s,
+-                          TYPE_ESP32C6_RMT ".pcr_sclk", 4);
+-    sysbus_init_mmio(sbd, &s->sclk_iomem);
+     sysbus_init_irq(sbd, &s->irq);
+     timer_init_ns(&s->tx[0].timer, QEMU_CLOCK_VIRTUAL, esp32c6_rmt_timer0, s);
+     timer_init_ns(&s->tx[1].timer, QEMU_CLOCK_VIRTUAL, esp32c6_rmt_timer1, s);
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index fe0e70c..882b6fb 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -343,6 +343,33 @@ static void c6_spi_cs_irq_handler(void *opaque, int n, int level)
+     }
+ }
+ 
++/* A timer group's timer (which 0) or watchdog (which 1) clock, from the PCR.
++ * A gated clock counts at 1 Hz (stopped, in practice) rather than 0. */
++static uint64_t c6_timg_clk_hz(void *opaque, int which)
++{
++    static const Esp32c6PcrClock clk[2][2] = {
++        { ESP32C6_PCR_CLK_TG0_TIMER, ESP32C6_PCR_CLK_TG0_WDT },
++        { ESP32C6_PCR_CLK_TG1_TIMER, ESP32C6_PCR_CLK_TG1_WDT },
++    };
++    int tg = opaque == &c6_s->timg[1] ? 1 : 0;
++    uint32_t hz = esp32c6_pcr_get_clock_hz(&c6_s->pcr, clk[tg][which ? 1 : 0]);
++    return hz ? hz : 1;
++}
++
++/* A PCR write may have changed a clock: the peripherals that use one rescale */
++static void c6_pcr_clock_changed(void *opaque)
++{
++    Esp32C6PicsimlabState *ms = opaque;
++    for (int i = 0; i < ESP32C6_UART_COUNT; i++) {
++        esp32c6_uart_clock_changed(&ms->uart[i]);
++    }
++    esp32c6_ledc_clock_changed(&ms->ledc);
++    esp32c6_rmt_clock_changed(&ms->rmt);
++    for (int tg = 0; tg < 2; tg++) {
++        esp32c3_timg_clock_changed(&ms->timg[tg].parent);
++    }
++}
++
+ static void c6_usj_tx(void *opaque, uint8_t byte)
+ {
+     picsimlab_uart_tx_event(PICSIMLAB_UART_ID_USB_SERIAL_JTAG, byte);
+@@ -622,6 +649,9 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+     /* UARTs */
+     for (int i = 0; i < ESP32C6_UART_COUNT; ++i) {
+         const hwaddr uart_base[] = { DR_REG_UART_BASE, DR_REG_UART1_BASE };
++        /* Baud rate from the clock PCR_UARTn_SCLK_CONF selects and divides */
++        ms->uart[i].pcr = &ms->pcr;
++        ms->uart[i].pcr_clk = i ? ESP32C6_PCR_CLK_UART1 : ESP32C6_PCR_CLK_UART0;
+         sysbus_realize(SYS_BUS_DEVICE(&ms->uart[i]), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->uart[i]), 0);
+         memory_region_add_subregion_overlap(sys_mem, uart_base[i], mr, 0);
+@@ -664,16 +694,12 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+ 
+     /* LEDC (low-speed PWM, 6 channels): the effective duty goes to the host
+      * as on the C3 (0x5000 | ch << 8 | percent on the sync line, the exact
+-     * value in get_internals(6)). It also owns PCR_LEDC_SCLK_CONF, mapped
+-     * over the PCR, which drops writes. */
++     * value in get_internals(6)). Its function clock comes from the PCR. */
+     {
++        ms->ledc.pcr = &ms->pcr;
+         sysbus_realize(SYS_BUS_DEVICE(&ms->ledc), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->ledc), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_LEDC_BASE, mr, 0);
+-        mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->ledc), 1);
+-        memory_region_add_subregion_overlap(sys_mem,
+-                                            DR_REG_SYSCON_BASE + ESP32C6_PCR_LEDC_SCLK_CONF_OFFSET,
+-                                            mr, 1);
+         sysbus_connect_irq(SYS_BUS_DEVICE(&ms->ledc), 0,
+                            qdev_get_gpio_in(intmatrix_dev, C6_ETS_LEDC_INTR_SOURCE));
+     }
+@@ -711,16 +737,13 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+ 
+     /* RMT (TX channels 0-1): every word a channel sends goes to the host as
+      * picsimlab_rmt_event(channel, CONF0, word), a frame ending with an
+-     * all-zero word, as on the classic ESP32. It owns PCR_RMT_SCLK_CONF
+-     * (PCR + 0x30) for the transmit pacing. */
++     * all-zero word, as on the classic ESP32. The transmit pacing takes its
++     * clock from the PCR. */
+     {
++        ms->rmt.pcr = &ms->pcr;
+         sysbus_realize(SYS_BUS_DEVICE(&ms->rmt), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rmt), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_RMT_BASE, mr, 0);
+-        mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rmt), 1);
+-        memory_region_add_subregion_overlap(sys_mem,
+-                                            DR_REG_SYSCON_BASE + ESP32C6_PCR_RMT_SCLK_CONF_OFFSET,
+-                                            mr, 1);
+         sysbus_connect_irq(SYS_BUS_DEVICE(&ms->rmt), 0,
+                            qdev_get_gpio_in(intmatrix_dev, C6_ETS_RMT_INTR_SOURCE));
+     }
+@@ -755,8 +778,11 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+         }
+     }
+ 
+-    /* PCR (Peripheral Clock and Reset) */
++    /* PCR (Peripheral Clock and Reset): a register file; the UARTs, LEDC,
++     * RMT and timer groups take their function clocks from it */
+     {
++        ms->pcr.clock_changed = c6_pcr_clock_changed;
++        ms->pcr.clock_opaque = ms;
+         sysbus_realize(SYS_BUS_DEVICE(&ms->pcr), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->pcr), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSCON_BASE, mr, 0);
+@@ -870,6 +896,9 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+ 
+     /* Timer Groups */
+     for (int tg = 0; tg < 2; tg++) {
++        /* Timer and watchdog clocks from PCR_TIMERGROUPn_{TIMER,WDT}_CLK_CONF */
++        ms->timg[tg].parent.clk_hz = c6_timg_clk_hz;
++        ms->timg[tg].parent.clk_opaque = &ms->timg[tg];
+         sysbus_realize(SYS_BUS_DEVICE(&ms->timg[tg]), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->timg[tg]), 0);
+         const hwaddr timg_base[] = { DR_REG_TIMERGROUP0_BASE, DR_REG_TIMERGROUP1_BASE };
+diff --git a/hw/timer/esp32c3_timg.c b/hw/timer/esp32c3_timg.c
+index f451f2d..f90c456 100644
+--- a/hw/timer/esp32c3_timg.c
++++ b/hw/timer/esp32c3_timg.c
+@@ -149,6 +149,10 @@ static void esp32c3_timg_rtc_cali_check_timeout(ESP32C3TimgState *s, uint32_t va
+ 
+ static inline uint64_t esp32c3_wdt_ext_clk_frequency(ESP32C3WdtState* wdt)
+ {
++    ESP32C3TimgState* state = container_of(wdt, ESP32C3TimgState, wdt);
++    if (state->clk_hz) {
++        return state->clk_hz(state->clk_opaque, 1);
++    }
+     return FIELD_EX32(wdt->config0, TIMG_WDTCONFIG0, USE_XTAL) ? ESP32C3_XTAL_CLK : ESP32C3_APB_CLK;
+ }
+ 
+@@ -425,7 +429,9 @@ static void esp32c3_t0_config_update(ESP32C3T0State* t0, uint32_t value)
+ 
+     /* Calculate the new frequency */
+     const uint32_t new_divider = FIELD_EX32(value, TIMG_T0CONFIG, DIVIDER);
+-    const uint64_t new_clk = FIELD_EX32(value, TIMG_T0CONFIG, USE_XTAL) ? ESP32C3_XTAL_CLK : ESP32C3_APB_CLK;
++    ESP32C3TimgState* state = container_of(t0, ESP32C3TimgState, t0);
++    const uint64_t new_clk = state->clk_hz ? state->clk_hz(state->clk_opaque, 0) :
++        (FIELD_EX32(value, TIMG_T0CONFIG, USE_XTAL) ? ESP32C3_XTAL_CLK : ESP32C3_APB_CLK);
+     const uint64_t new_freq = new_clk / new_divider;
+     if (new_freq != t0->counter.frequency) {
+         t0->counter.frequency = new_freq;
+@@ -466,6 +472,31 @@ static void esp32c3_t0_config_update(ESP32C3T0State* t0, uint32_t value)
+     }
+ }
+ 
++/* The source clock changed (only with the clk_hz hook): the timer keeps its
++ * count and continues at the new rate; the watchdog takes the new rate for
++ * what it counts from now on. */
++void esp32c3_timg_clock_changed(ESP32C3TimgState *s)
++{
++    if (!s->clk_hz) {
++        return;
++    }
++    ESP32C3T0State *t0 = &s->t0;
++    const uint32_t divider = FIELD_EX32(t0->config, TIMG_T0CONFIG, DIVIDER);
++    const uint64_t t0_freq = s->clk_hz(s->clk_opaque, 0) / (divider ? divider : 1);
++    if (t0_freq != t0->counter.frequency) {
++        if (t0->config & R_TIMG_T0CONFIG_EN_MASK) {
++            esp32c3_t0_update_counter(t0);
++        }
++        t0->counter.frequency = t0_freq;
++        esp32c3_t0_alarm_update(t0);
++    }
++    ESP32C3WdtState *wdt = &s->wdt;
++    const uint64_t wdt_freq = esp32c3_wdt_ext_clk_frequency(wdt) / (wdt->prescaler ? wdt->prescaler : 1);
++    if (wdt_freq != wdt->counter.frequency) {
++        wdt->counter.frequency = wdt_freq;
++    }
++}
++
+ 
+ /**
+  * Functions related to the hardware registers
+diff --git a/include/hw/char/esp32c6_uart.h b/include/hw/char/esp32c6_uart.h
+index de60dfe..388f4e2 100644
+--- a/include/hw/char/esp32c6_uart.h
++++ b/include/hw/char/esp32c6_uart.h
+@@ -10,6 +10,7 @@
+ #pragma once
+ 
+ #include "esp32c3_uart.h"
++#include "hw/misc/esp32c6_pcr.h"
+ 
+ #define TYPE_ESP32C6_UART "esp32c6_soc.uart"
+ #define ESP32C6_UART(obj)           OBJECT_CHECK(ESP32C6UARTState, (obj), TYPE_ESP32C6_UART)
+@@ -18,8 +19,15 @@
+ 
+ typedef struct ESP32C6UARTState {
+     ESP32C3UARTState parent;
++    /* The PCR and this UART's clock in it (PCR_UARTn_SCLK_CONF: source and
++     * divider), for the baud rate. NULL: an 80 MHz source, as before. */
++    ESP32C6PcrState *pcr;
++    Esp32c6PcrClock pcr_clk;
+ } ESP32C6UARTState;
+ 
++/* Recompute the baud rate (CLKDIV or the PCR clock changed) */
++void esp32c6_uart_clock_changed(ESP32C6UARTState *s);
++
+ typedef struct ESP32C6UARTClass {
+     ESP32C3UARTClass parent_class;
+     /* The C3 layer's register access, which the C6 one wraps */
+diff --git a/include/hw/misc/esp32c6_ledc.h b/include/hw/misc/esp32c6_ledc.h
+index 121ae36..741cdb9 100644
+--- a/include/hw/misc/esp32c6_ledc.h
++++ b/include/hw/misc/esp32c6_ledc.h
+@@ -12,6 +12,7 @@
+ #include "hw/sysbus.h"
+ #include "hw/registerfields.h"
+ #include "qemu/timer.h"
++#include "hw/misc/esp32c6_pcr.h"
+ 
+ #define TYPE_ESP32C6_LEDC "misc.esp32c6.ledc"
+ #define ESP32C6_LEDC(obj) OBJECT_CHECK(Esp32C6LEDCState, (obj), TYPE_ESP32C6_LEDC)
+@@ -29,10 +30,6 @@
+ /* Same host line as the C3 model: 0x5000 | ch << 8 | percent */
+ #define ESP32C6_LEDC_SYNC "esp32c6_ledc_sync"
+ 
+-/* PCR_LEDC_SCLK_CONF_REG (PCR + 0x38): the LEDC function clock select. The
+- * PCR model ignores writes, so the LEDC owns this one register (mapped over
+- * the PCR at a higher priority by the machine). */
+-#define ESP32C6_PCR_LEDC_SCLK_CONF_OFFSET 0x38
+ 
+ /* Pad waveform (qemu_picsimlab_set_ledc_waveform_pads): the machine says
+  * which channels drive a pad that wants the waveform (wanted) and puts each
+@@ -53,13 +50,13 @@ typedef struct Esp32C6LedcWave {
+ typedef struct Esp32C6LEDCState {
+     SysBusDevice parent_obj;
+     MemoryRegion iomem;
+-    MemoryRegion sclk_iomem;
+     qemu_irq irq;
+     qemu_irq ledc_sync[1];
+ 
+     uint32_t regs[ESP32C6_LEDC_REGS_SIZE / 4];
+     uint32_t gamma_ram[ESP32C6_LEDC_CHANNEL_CNT][ESP32C6_LEDC_GAMMA_RANGES];
+-    uint32_t sclk_conf;
++    /* The PCR, for PCR_LEDC_SCLK_CONF (the function clock); NULL = 80 MHz */
++    ESP32C6PcrState *pcr;
+     /* The duty each channel runs with (DUTY_R, << 4): DUTY taken at
+      * DUTY_START, moved to the end of the programmed fade */
+     uint32_t cur_duty[ESP32C6_LEDC_CHANNEL_CNT];
+@@ -80,6 +77,9 @@ typedef struct Esp32C6LEDCState {
+  * GPIO matrix changed) */
+ void esp32c6_ledc_wave_update(Esp32C6LEDCState *s);
+ 
++/* The PCR changed the function clock: recompute the timers */
++void esp32c6_ledc_clock_changed(Esp32C6LEDCState *s);
++
+ /* Channel n: CONF0 0x00, HPOINT 0x04, DUTY 0x08, CONF1 0x0C, DUTY_R 0x10 */
+ #define ESP32C6_LEDC_CH_STRIDE      0x14
+ REG32(C6LEDC_CH0_CONF0, 0x00)
+@@ -130,6 +130,3 @@ REG32(C6LEDC_CH5_GAMMA_RD_DATA, 0x15C)
+ REG32(C6LEDC_CONF, 0x1F0)
+ REG32(C6LEDC_DATE, 0x1FC)
+ 
+-REG32(C6PCR_LEDC_SCLK_CONF, 0x00)
+-    FIELD(C6PCR_LEDC_SCLK_CONF, SCLK_SEL, 20, 2)
+-    FIELD(C6PCR_LEDC_SCLK_CONF, SCLK_EN, 22, 1)
+diff --git a/include/hw/misc/esp32c6_pcr.h b/include/hw/misc/esp32c6_pcr.h
+index 44c5e85..c3acdaf 100644
+--- a/include/hw/misc/esp32c6_pcr.h
++++ b/include/hw/misc/esp32c6_pcr.h
+@@ -2,6 +2,7 @@
+  * ESP32-C6 PCR (Peripheral Clock and Reset) controller
+  *
+  * Copyright (c) 2026 Espressif Systems (Shanghai) Co. Ltd.
++ * Copyright (c) 2026 Velxio local patch (register file, clock query)
+  *
+  * This program is free software; you can redistribute it and/or modify
+  * it under the terms of the GNU General Public License version 2 or
+@@ -16,7 +17,42 @@
+ 
+ #define ESP32C6_PCR_IO_SIZE 0x1000
+ 
++/* Peripheral function clocks the PCR selects and divides */
++typedef enum Esp32c6PcrClock {
++    ESP32C6_PCR_CLK_UART0,
++    ESP32C6_PCR_CLK_UART1,
++    ESP32C6_PCR_CLK_I2C0,
++    ESP32C6_PCR_CLK_RMT,
++    ESP32C6_PCR_CLK_LEDC,
++    ESP32C6_PCR_CLK_TG0_TIMER,
++    ESP32C6_PCR_CLK_TG0_WDT,
++    ESP32C6_PCR_CLK_TG1_TIMER,
++    ESP32C6_PCR_CLK_TG1_WDT,
++    ESP32C6_PCR_CLK_SPI2,
++    ESP32C6_PCR_CLK_COUNT
++} Esp32c6PcrClock;
++
++/* Clock sources (ESP-IDF soc/esp32c6 clk_tree_defs.h) */
++#define ESP32C6_CLK_XTAL_HZ     40000000u
++#define ESP32C6_CLK_PLL_F80M_HZ 80000000u
++#define ESP32C6_CLK_RC_FAST_HZ  17500000u
++
++typedef struct Esp32c6PcrRegInfo {
++    uint16_t offset;
++    uint32_t reset;
++    uint32_t wmask;     /* writable bits; the others read their reset value */
++    uint32_t scmask;    /* self-clearing bits (none on the C6 PCR) */
++} Esp32c6PcrRegInfo;
++
+ typedef struct {
+     SysBusDevice parent;
+     MemoryRegion iomem;
++    uint32_t regs[ESP32C6_PCR_IO_SIZE / 4];
++    /* Called after a write that may change a peripheral clock */
++    void (*clock_changed)(void *opaque);
++    void *clock_opaque;
+ } ESP32C6PcrState;
++
++/* The frequency, in Hz, of a peripheral's function clock after the PCR's
++ * source select, enable and divider; 0 when it has no clock. */
++uint32_t esp32c6_pcr_get_clock_hz(ESP32C6PcrState *s, Esp32c6PcrClock clk);
+diff --git a/include/hw/misc/esp32c6_rmt.h b/include/hw/misc/esp32c6_rmt.h
+index 4f55e02..84e4b77 100644
+--- a/include/hw/misc/esp32c6_rmt.h
++++ b/include/hw/misc/esp32c6_rmt.h
+@@ -12,6 +12,7 @@
+ #include "hw/sysbus.h"
+ #include "hw/registerfields.h"
+ #include "qemu/timer.h"
++#include "hw/misc/esp32c6_pcr.h"
+ 
+ #define TYPE_ESP32C6_RMT "misc.esp32c6.rmt"
+ #define ESP32C6_RMT(obj) OBJECT_CHECK(Esp32C6RmtState, (obj), TYPE_ESP32C6_RMT)
+@@ -24,9 +25,6 @@
+ #define ESP32C6_RMT_REGS_SIZE       0x100
+ #define ESP32C6_RMT_IO_SIZE         0x1000
+ 
+-/* PCR_RMT_SCLK_CONF_REG (PCR + 0x30), owned by this device: the PCR model
+- * drops writes, and the transmit pacing needs the clock */
+-#define ESP32C6_PCR_RMT_SCLK_CONF_OFFSET 0x30
+ 
+ typedef struct Esp32C6RmtTxChannel {
+     QEMUTimer timer;
+@@ -48,15 +46,18 @@ typedef struct Esp32C6RmtTxChannel {
+ typedef struct Esp32C6RmtState {
+     SysBusDevice parent_obj;
+     MemoryRegion iomem;
+-    MemoryRegion sclk_iomem;
+     qemu_irq irq;
+ 
+     uint32_t regs[ESP32C6_RMT_REGS_SIZE / 4];
+     uint32_t ram[ESP32C6_RMT_RAM_WORDS];
+-    uint32_t sclk_conf;
++    /* The PCR, for PCR_RMT_SCLK_CONF (the function clock); NULL = 80 MHz */
++    ESP32C6PcrState *pcr;
+     Esp32C6RmtTxChannel tx[ESP32C6_RMT_TX_CHANNELS];
+ } Esp32C6RmtState;
+ 
++/* The PCR changed the function clock: a channel waiting for one goes on */
++void esp32c6_rmt_clock_changed(Esp32C6RmtState *s);
++
+ REG32(C6RMT_CH0DATA, 0x00)
+ REG32(C6RMT_CH0CONF0, 0x10)
+     FIELD(C6RMT_CH0CONF0, TX_START, 0, 1)
+@@ -101,9 +102,3 @@ REG32(C6RMT_DATE, 0xCC)
+ #define C6RMT_INT_TX_LOOP(n)    (1u << (12 + (n)))
+ #define C6RMT_INT_MASK          0x3FFF
+ 
+-REG32(C6PCR_RMT_SCLK_CONF, 0x00)
+-    FIELD(C6PCR_RMT_SCLK_CONF, DIV_A, 0, 6)
+-    FIELD(C6PCR_RMT_SCLK_CONF, DIV_B, 6, 6)
+-    FIELD(C6PCR_RMT_SCLK_CONF, DIV_NUM, 12, 8)
+-    FIELD(C6PCR_RMT_SCLK_CONF, SEL, 20, 2)
+-    FIELD(C6PCR_RMT_SCLK_CONF, EN, 22, 1)
+diff --git a/include/hw/timer/esp32c3_timg.h b/include/hw/timer/esp32c3_timg.h
+index 2a238c2..e4c6e1c 100644
+--- a/include/hw/timer/esp32c3_timg.h
++++ b/include/hw/timer/esp32c3_timg.h
+@@ -145,8 +145,17 @@ typedef struct ESP32C3TimgState {
+ 
+     /* Property used to disable the watchdog from command line */
+     bool wdt_disable;
++
++    /* Optional source clock in Hz of the timer (which 0) and the watchdog
++     * (which 1), for a chip that selects them outside the timer group (the
++     * C6 does in PCR). NULL: the C3's USE_XTAL bit picks XTAL or APB. */
++    uint64_t (*clk_hz)(void *opaque, int which);
++    void *clk_opaque;
+ } ESP32C3TimgState;
+ 
++/* The source clock changed (clk_hz): rescale the timer and the watchdog */
++void esp32c3_timg_clock_changed(ESP32C3TimgState *s);
++
+ 
+ REG32(TIMG_T0CONFIG, 0x0000)
+     FIELD(TIMG_T0CONFIG, EN, 31, 1)
+-- 
+2.34.1
+

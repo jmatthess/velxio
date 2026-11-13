@@ -3,14 +3,14 @@ Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
 licensed under the GNU GPL version 2 or (at your option) any later version;
 see COPYING in the QEMU source tree.
 Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
-from 83a944ce + docs/qemu-patches (0001-0011, in order).
-Origin: Velxio
+from 83a944ce + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
 Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
 
-From 8c9a5a3cbf7acab37bf0f60f16bfc8ebff0e7b38 Mon Sep 17 00:00:00 2001
+From ede064941fef50ef79477b7887d695a68b8535b9 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 17:48:02 +0000
-Subject: [PATCH] hw/riscv/esp32c6_picsimlab: I2C_EXT0 with the host I2C shim
+Subject: [PATCH 12/20] hw/riscv/esp32c6_picsimlab: I2C_EXT0 with the host I2C shim
 
 I2C_EXT0 at 0x60004000 on interrupt source 50: the ESP32 I2C model
 (hw/i2c/esp32_i2c.c, unchanged) with I2C_MODEL_ESP32C3, whose register map
@@ -30,7 +30,7 @@ same error the C3 reports. The LP_I2C is not modelled.
  1 file changed, 21 insertions(+)
 
 diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
-index bc745ee..547bceb 100644
+index 0828300..5513bc1 100644
 --- a/hw/riscv/esp32c6_picsimlab.c
 +++ b/hw/riscv/esp32c6_picsimlab.c
 @@ -51,6 +51,7 @@
@@ -68,7 +68,7 @@ index bc745ee..547bceb 100644
      object_initialize_child(OBJECT(machine), "extmem", &ms->cache, TYPE_ESP32C6_CACHE);
      object_initialize_child(OBJECT(machine), "efuse", &ms->efuse, TYPE_ESP32C6_EFUSE);
      object_initialize_child(OBJECT(machine), "clock", &ms->clock, TYPE_ESP32C6_CLOCK);
-@@ -589,6 +596,20 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+@@ -590,6 +597,20 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
                             qdev_get_gpio_in(intmatrix_dev, C6_ETS_LEDC_INTR_SOURCE));
      }
  

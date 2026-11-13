@@ -3,48 +3,26 @@ Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
 licensed under the GNU GPL version 2 or (at your option) any later version;
 see COPYING in the QEMU source tree.
 Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
-from 83a944ce + docs/qemu-patches (0001-0009, in order).
-Origin: Velxio
+from 83a944ce + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
 Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
 
-From 995b16384b5659b4ee550097e4a4d068372f67ce Mon Sep 17 00:00:00 2001
+From 80b5de6cb30cf8b7271a23234bf0ab1521263356 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 13:58:24 +0000
-Subject: [PATCH 9/9] hw/riscv: esp32c6-picsimlab machine for PICSimLab / Velxio
+Subject: [PATCH 10/20] hw/riscv: esp32c6-picsimlab machine for PICSimLab / Velxio
 
-esp32c6-picsimlab: the esp32c6 machine with the host hooks esp32c3-picsimlab
-has, for PICSimLab / Velxio's worker:
- - GPIO (0002's model, 31 pads) at 0x60091000 on interrupt source 30, IO_MUX at
-   0x60090000 with pad pulls, the GPIO-matrix sync line, pin out/dir/in through
-   the host's pinmap;
- - UART0/1 on host uart ids 0/1, the USB-Serial-JTAG CDC port (0008) on id 0x10:
-   TX -> picsimlab_uart_tx_event(0x10, byte), qemu_picsimlab_uart_receive(0x10)
-   -> its RX FIFO; source 48 wired;
- - APB_SARADC (the C3 model, same one-shot registers) at 0x6000E000 on source
-   60, fed by qemu_picsimlab_set_apin; without it an IDF 5.5.1 app (MicroPython)
-   spun forever on APB_SARADC_INT_RAW in its first one-shot read;
- - without an eFuse file, DIS_USB_SERIAL_JTAG_ROM_PRINT is set, so the ROM and
-   the 2nd-stage bootloader print on UART0 only and the host, which shows UART0
-   and the USB port together, does not get them twice;
- - capability marker `velxio_cap_c6` (revision 1).
-
-The qemu_picsimlab_* exports and picsimlab_* callback pointers stay defined
-once, in hw/riscv/esp32c3_picsimlab.c: a machine registers its handlers with
-esp_picsimlab_set_machine_ops() (include/hw/riscv/esp_picsimlab.h) and the
-exports forward to them while it runs. The C3 path is unchanged, except that
-qemu_picsimlab_uart_receive() now ignores a uart id the C3 does not have
-(0x10 used to index past uart[1]).
 ---
  hw/riscv/esp32c3_picsimlab.c     |  42 +-
- hw/riscv/esp32c6_picsimlab.c     | 792 +++++++++++++++++++++++++++++++
+ hw/riscv/esp32c6_picsimlab.c     | 793 +++++++++++++++++++++++++++++++
  hw/riscv/meson.build             |   1 +
  include/hw/riscv/esp_picsimlab.h |  46 ++
- 4 files changed, 880 insertions(+), 1 deletion(-)
+ 4 files changed, 881 insertions(+), 1 deletion(-)
  create mode 100644 hw/riscv/esp32c6_picsimlab.c
  create mode 100644 include/hw/riscv/esp_picsimlab.h
 
 diff --git a/hw/riscv/esp32c3_picsimlab.c b/hw/riscv/esp32c3_picsimlab.c
-index 348c5c8..e3ef470 100644
+index f3fab5a..8d0a704 100644
 --- a/hw/riscv/esp32c3_picsimlab.c
 +++ b/hw/riscv/esp32c3_picsimlab.c
 @@ -57,6 +57,7 @@
@@ -149,10 +127,10 @@ index 348c5c8..e3ef470 100644
      }
 diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
 new file mode 100644
-index 0000000..7c1d4fe
+index 0000000..90fd74a
 --- /dev/null
 +++ b/hw/riscv/esp32c6_picsimlab.c
-@@ -0,0 +1,792 @@
+@@ -0,0 +1,793 @@
 +/*
 + * ESP32-C6 machine for PICSimLab / Velxio (esp32c6-picsimlab)
 + *
@@ -713,8 +691,9 @@ index 0000000..7c1d4fe
 +    /* APB_SARADC: the ESP32-C3 model (same ONETIME_SAMPLE / SAR1DATA / INT_*
 +     * registers). One-shot reads (analogRead, adc_oneshot, the RNG entropy
 +     * source) complete at once with the host's level (qemu_picsimlab_set_apin).
-+     * The C6's SAR2DATA_STATUS moved to 0x30 (0x3C on the C3): ADC2 one-shot
-+     * reads return the stored register there, which only the RNG uses. */
++     * IDF has SAR2DATA_STATUS at 0x30 on both chips, but the C3 model answers
++     * ADC2 data at 0x3C, so an ADC2 one-shot read here returns the stored
++     * 0x30 register; only the RNG entropy source reads ADC2. */
 +    {
 +        sysbus_realize(SYS_BUS_DEVICE(&ms->saradc), &error_fatal);
 +        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->saradc), 0);
@@ -1009,3 +988,6 @@ index 0000000..f12b2bb
 +
 +/* The host's pinmap (pinmap[0] = count, pinmap[i] = GPIO of host pin i), or NULL */
 +const short int *esp_picsimlab_pinmap(void);
+-- 
+2.34.1
+

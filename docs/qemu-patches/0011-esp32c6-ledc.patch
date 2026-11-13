@@ -3,14 +3,14 @@ Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
 licensed under the GNU GPL version 2 or (at your option) any later version;
 see COPYING in the QEMU source tree.
 Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
-from 83a944ce + docs/qemu-patches (0001-0010, in order).
-Origin: Velxio
+from 83a944ce + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
 Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
 
-From f642f210017e6ff3d715a01ffc13fb777b35e05b Mon Sep 17 00:00:00 2001
+From bb4e195b107b849239f36544859696317994dfa6 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 17:42:46 +0000
-Subject: [PATCH] hw/misc/esp32c6_ledc: LEDC for esp32c6-picsimlab
+Subject: [PATCH 11/20] hw/misc/esp32c6_ledc: LEDC for esp32c6-picsimlab
 
 The ESP32-C6 LEDC (low-speed, 6 channels, 4 timers) at 0x60007000 on
 interrupt source 45, per ESP-IDF v5.5 soc/esp32c6 ledc_reg.h. It is a new
@@ -429,7 +429,7 @@ index c773ee0..1526c70 100644
  
  system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
 diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
-index 7c1d4fe..bc745ee 100644
+index 90fd74a..0828300 100644
 --- a/hw/riscv/esp32c6_picsimlab.c
 +++ b/hw/riscv/esp32c6_picsimlab.c
 @@ -50,6 +50,7 @@
@@ -489,7 +489,7 @@ index 7c1d4fe..bc745ee 100644
      object_initialize_child(OBJECT(machine), "extmem", &ms->cache, TYPE_ESP32C6_CACHE);
      object_initialize_child(OBJECT(machine), "efuse", &ms->efuse, TYPE_ESP32C6_EFUSE);
      object_initialize_child(OBJECT(machine), "clock", &ms->clock, TYPE_ESP32C6_CLOCK);
-@@ -568,6 +573,22 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+@@ -569,6 +574,22 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
                             qdev_get_gpio_in(intmatrix_dev, C6_ETS_APB_ADC_INTR_SOURCE));
      }
  
@@ -512,7 +512,7 @@ index 7c1d4fe..bc745ee 100644
      /* Cache (EXTMEM) */
      {
          if (blk) {
-@@ -750,6 +771,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+@@ -751,6 +772,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
      qemu_irq *psync_irq = qemu_allocate_irqs(c6_psync_irq_handler, NULL, 1);
      qdev_connect_gpio_out_named(DEVICE(&ms->gpio), ESP32_GPIOS_SYNC, 0, psync_irq[0]);
      qdev_connect_gpio_out_named(DEVICE(&ms->iomux), ESP32_IOMUX_SYNC, 0, psync_irq[0]);

@@ -3,14 +3,14 @@ Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
 licensed under the GNU GPL version 2 or (at your option) any later version;
 see COPYING in the QEMU source tree.
 Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
-from 83a944ce + docs/qemu-patches (0001-0014, in order).
-Origin: Velxio
+from 83a944ce + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
 Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
 
-From 08ca86f6f0c1ddf0598e76d57f513fb552643a42 Mon Sep 17 00:00:00 2001
+From 1e0a69212042cd847d314e8fc5ea1791fc536bca Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 23:36:34 +0000
-Subject: [PATCH] hw/misc/esp32c6_ledc: PWM waveform on the pads for the host
+Subject: [PATCH 15/20] hw/misc/esp32c6_ledc: PWM waveform on the pads for the host
 
 New export qemu_picsimlab_set_ledc_waveform_pads(uint32_t mask), bit n =
 GPIOn, default 0. For a pad in the mask whose FUNC_OUT_SEL carries an LEDC
@@ -261,7 +261,7 @@ index 1e236cd..a627c00 100644
  
  static void esp32c6_ledc_class_init(ObjectClass *klass, void *data)
 diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
-index 89bf0ff..68d5587 100644
+index 9147b87..fe0e70c 100644
 --- a/hw/riscv/esp32c6_picsimlab.c
 +++ b/hw/riscv/esp32c6_picsimlab.c
 @@ -94,9 +94,10 @@
@@ -352,7 +352,7 @@ index 89bf0ff..68d5587 100644
      picsimlab_dir_pin(-1, dir);
  }
  
-@@ -845,6 +907,9 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+@@ -846,6 +908,9 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
      qdev_connect_gpio_out_named(DEVICE(&ms->gpio), ESP32_GPIOS_SYNC, 0, psync_irq[0]);
      qdev_connect_gpio_out_named(DEVICE(&ms->iomux), ESP32_IOMUX_SYNC, 0, psync_irq[0]);
      qdev_connect_gpio_out_named(DEVICE(&ms->ledc), ESP32C6_LEDC_SYNC, 0, psync_irq[0]);
@@ -362,7 +362,7 @@ index 89bf0ff..68d5587 100644
  
      const short int *pinmap = esp_picsimlab_pinmap();
      if (pinmap) {
-@@ -856,6 +921,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+@@ -857,6 +922,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
                  qdev_connect_gpio_out_named(DEVICE(&ms->gpio), ESP32_GPIOS, pinmap[pin], pout_irq[pin]);
                  qdev_connect_gpio_out_named(DEVICE(&ms->gpio), ESP32_GPIOS_DIR, pinmap[pin], pdir_irq[pin]);
                  c6_pin_irq[pin] = qdev_get_gpio_in_named(DEVICE(&ms->gpio), ESP32_GPIOS_IN, pinmap[pin]);

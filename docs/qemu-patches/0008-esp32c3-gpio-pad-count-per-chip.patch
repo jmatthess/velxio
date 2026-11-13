@@ -3,40 +3,29 @@ Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
 licensed under the GNU GPL version 2 or (at your option) any later version;
 see COPYING in the QEMU source tree.
 Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
-from 83a944ce + docs/qemu-patches (0001-0009, in order).
-Origin: Velxio
+from 83a944ce + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
 Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
 
-From 0b6add02e3d618f7bade7282b194903addab0a81 Mon Sep 17 00:00:00 2001
+From 4dc56fe3cf5bc46b2a0d5766f0cdaea5ef1b9e75 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 13:58:24 +0000
-Subject: [PATCH 7/9] hw/gpio/esp32c3: pad count and matrix reset values per chip
+Subject: [PATCH 8/20] hw/gpio/esp32c3: pad count and matrix reset values per chip
  (C6: 31 pads)
 
-The ESP32-C3 GPIO model of 0002 (pin interrupts, STATUS latch, pad pulls) and
-the C3 IO_MUX, for chips with more pads. ESP32C3GPIOClass.npins is the pad
-count (22 on the C3, 31 on the C6; same GPIO_PINn / FUNCn_OUT_SEL layout per
-IDF soc/esp32c6/register/soc/gpio_reg.h), and out_sel_reset / in_sel_reset
-the FUNCn_OUT_SEL / FUNCn_IN_SEL reset values when non-zero (C6: 128 =
-SIG_GPIO_OUT_IDX, 60 = constant low; the C3 keeps not resetting them).
-Esp32C3IomuxState.npins is the IO_MUX pad count (0 = 22). The C6 GPIO
-subclass sets 31 pads and those reset values.
-
-Also stops the C3 IO_MUX from reading and writing muxgpios[-1] on an access
-to IO_MUX_PIN_CTRL (offset 0): (addr - 4) / 4 wrapped to -1 there.
 ---
- hw/gpio/esp32c3_gpio.c          | 28 ++++++++++++++++++++++------
+ hw/gpio/esp32c3_gpio.c          | 36 ++++++++++++++++++++++++---------
  hw/gpio/esp32c6_gpio.c          |  6 ++++++
  hw/misc/esp32c3_iomux.c         |  6 ++++--
- include/hw/gpio/esp32c3_gpio.h  | 12 +++++++++++-
+ include/hw/gpio/esp32c3_gpio.h  | 12 ++++++++++-
  include/hw/misc/esp32c3_iomux.h |  3 +++
- 5 files changed, 46 insertions(+), 9 deletions(-)
+ 5 files changed, 50 insertions(+), 13 deletions(-)
 
 diff --git a/hw/gpio/esp32c3_gpio.c b/hw/gpio/esp32c3_gpio.c
-index cdcdeef..6c18e1a 100644
+index 7b2b77e..4592e2f 100644
 --- a/hw/gpio/esp32c3_gpio.c
 +++ b/hw/gpio/esp32c3_gpio.c
-@@ -48,8 +48,9 @@ extern void (*picsimlab_gpio_matrix_cb)(int gpio, int signal_id);
+@@ -50,8 +50,9 @@ extern void (*picsimlab_gpio_matrix_cb)(int gpio, int signal_id);
   * INT_ENA and leaves the status bit for is_interrupt_set(), and
   * clear_interrupt() writes STATUS_W1TC.
   */
@@ -48,7 +37,7 @@ index cdcdeef..6c18e1a 100644
  #define ESP32C3_PIN_INT_TYPE(v) (((v) >> 7) & 7)
  #define ESP32C3_PIN_INT_CPU     (1u << 13)
  #define ESP32C3_PIN_INT_NMI     (1u << 14)
-@@ -153,6 +154,8 @@ static void esp32c3_gpio_set_input(Esp32GpioState *s, int n, int val)
+@@ -155,6 +156,8 @@ static void esp32c3_gpio_set_input(Esp32GpioState *s, int n, int val)
  /* Called by the C3 IO_MUX on every IO_MUX_GPIOn_REG write. */
  void esp32c3_gpio_pad_config(ESP32C3GPIOState *c, int n, uint32_t iomux_reg)
  {
@@ -57,7 +46,7 @@ index cdcdeef..6c18e1a 100644
      if (n < 0 || n >= ESP32C3_GPIO_PINS) {
          return;
      }
-@@ -191,7 +194,7 @@ static uint64_t esp32c3_gpio_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -193,7 +196,7 @@ static uint64_t esp32c3_gpio_read(void *opaque, hwaddr addr, unsigned int size)
          default:
              break;
      }
@@ -66,7 +55,7 @@ index cdcdeef..6c18e1a 100644
          int n = (addr - 0x74) / 4;
          r = s->gpio_pin[n];
      }
-@@ -199,7 +202,7 @@ static uint64_t esp32c3_gpio_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -201,7 +204,7 @@ static uint64_t esp32c3_gpio_read(void *opaque, hwaddr addr, unsigned int size)
          int n = (addr - 0x154) / 4;
          r = s->gpio_in_sel[n];
      }
@@ -75,7 +64,7 @@ index cdcdeef..6c18e1a 100644
          int n = (addr - 0x554) / 4;
          r = s->gpio_out_sel[n];
      }
-@@ -251,7 +254,7 @@ static void esp32c3_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -253,7 +256,7 @@ static void esp32c3_gpio_write(void *opaque, hwaddr addr, uint64_t value,
              esp32c3_gpio_update_irq(s);
              break;
      }
@@ -84,7 +73,7 @@ index cdcdeef..6c18e1a 100644
          int n = (addr - 0x74) / 4;
          s->gpio_pin[n] = value;
          /* INT_TYPE or INT_ENA may have changed: a level type latches at once,
-@@ -265,7 +268,7 @@ static void esp32c3_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -267,7 +270,7 @@ static void esp32c3_gpio_write(void *opaque, hwaddr addr, uint64_t value,
          s->gpio_in_sel[n] = value;
          qemu_set_irq(s->gpios_sync[0], (0x1000 | n)); //report in sel cfg change
      }
@@ -93,7 +82,29 @@ index cdcdeef..6c18e1a 100644
          int n = (addr - 0x554) / 4;
          s->gpio_out_sel[n] = value;
          /* Legacy gpios_sync IRQ drops signal_id entirely (just reports
-@@ -315,6 +318,8 @@ static void esp32c3_gpio_init(Object *obj)
+@@ -283,8 +286,8 @@ static void esp32c3_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+     if ((s->gpio_out != oldvalue)||(s->gpio_enable != oldenable)) {
+         uint32_t diff = (s->gpio_out ^ oldvalue) | (s->gpio_enable ^ oldenable);
+         for (int i = 0; i < 32; i++) {
+-            if (((1 << i) & diff)&&((1 << i) & s->gpio_enable)){
+-                qemu_set_irq(s->gpios[i], (s->gpio_out & (1 << i)) ? 1 : 0);
++            if (((1u << i) & diff)&&((1u << i) & s->gpio_enable)){
++                qemu_set_irq(s->gpios[i], (s->gpio_out & (1u << i)) ? 1 : 0);
+                 /* The pad's input reads the driven level, edges included. */
+                 if (i < ESP32C3_GPIO_PINS) {
+                     esp32c3_gpio_input_changed(s, i, (s->gpio_out >> i) & 1);
+@@ -295,8 +298,8 @@ static void esp32c3_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+     if (s->gpio_enable != oldenable) {
+         uint32_t diff =(s->gpio_enable ^ oldenable);
+         for (int i = 0; i < 32; i++) {
+-            if ((1 << i) & diff){
+-                qemu_set_irq(s->gpios_dir[i], (s->gpio_enable & (1 << i)) ? 1 : 0);
++            if ((1u << i) & diff){
++                qemu_set_irq(s->gpios_dir[i], (s->gpio_enable & (1u << i)) ? 1 : 0);
+                 /* Back to input: an undriven pad follows its pull again. */
+                 if (i < ESP32C3_GPIO_PINS && !(s->gpio_enable & (1u << i))) {
+                     esp32c3_gpio_apply_pull(s, i);
+@@ -317,6 +320,8 @@ static void esp32c3_gpio_init(Object *obj)
      ESP32C3GPIOState *s = ESP32C3_GPIO(obj);
      /* Set the default value for the property */
      object_property_set_int(obj, "strap_mode", ESP32C3_STRAP_MODE_FLASH_BOOT, &error_fatal);
@@ -102,9 +113,9 @@ index cdcdeef..6c18e1a 100644
  
      memory_region_init_io(&s->parent.iomem, obj, &gpio_ops, s, TYPE_ESP32C3_GPIO,
                            0x1000);
-@@ -332,6 +337,16 @@ static void esp32c3_gpio_reset_hold(Object *obj, ResetType type)
-      * levels (gpio_in, host_driven) and the IO_MUX pulls are the board's. */
+@@ -340,6 +345,16 @@ static void esp32c3_gpio_reset_hold(Object *obj, ResetType type)
      memset(s->gpio_pin, 0, sizeof(s->gpio_pin));
+     memset(c->pad_pull, 0, sizeof(c->pad_pull));
      s->gpio_status = 0;
 +    if (ESP32C3_GPIO_GET_CLASS(obj)->out_sel_reset) {
 +        for (int i = 0; i < c->npins; i++) {
@@ -119,10 +130,10 @@ index cdcdeef..6c18e1a 100644
      c->pcpu_int = 0;
      c->pcpu_nmi_int = 0;
      qemu_irq_lower(s->irq);
-@@ -344,6 +359,7 @@ static void esp32c3_gpio_class_init(ObjectClass *klass, void *data)
- 
+@@ -353,6 +368,7 @@ static void esp32c3_gpio_class_init(ObjectClass *klass, void *data)
      gc->set_input = esp32c3_gpio_set_input;
-     rc->phases.hold = esp32c3_gpio_reset_hold;
+     resettable_class_set_parent_phases(rc, NULL, esp32c3_gpio_reset_hold, NULL,
+                                        &ESP32C3_GPIO_CLASS(klass)->parent_phases);
 +    ESP32C3_GPIO_CLASS(klass)->npins = 22;
  }
  
@@ -169,10 +180,10 @@ index 21dee1c..86b4d63 100644
          s->muxgpios[n]= value;
          if (c->pad_written) {
 diff --git a/include/hw/gpio/esp32c3_gpio.h b/include/hw/gpio/esp32c3_gpio.h
-index db2da85..04d469e 100644
+index 5f0616f..af193d2 100644
 --- a/include/hw/gpio/esp32c3_gpio.h
 +++ b/include/hw/gpio/esp32c3_gpio.h
-@@ -23,11 +23,21 @@ typedef struct ESP32C3State {
+@@ -23,13 +23,23 @@ typedef struct ESP32C3State {
      /* Pins the host has set a level on (qemu_picsimlab_set_pin) */
      uint32_t host_driven;
      /* IO_MUX pull per pad: 0 none, 1 up (FUN_WPU), 2 down (FUN_WPD) */
@@ -184,6 +195,8 @@ index db2da85..04d469e 100644
  
  typedef struct ESP32C3GPIOClass {
      Esp32GpioClass parent;
+     /* The ESP32 GPIO class's reset phases, chained from ours */
+     ResettablePhases parent_phases;
 +    /* Number of GPIO pads (GPIO_PINn_REG / FUNCn_OUT_SEL_CFG_REG count):
 +     * 22 on the ESP32-C3, 31 on the ESP32-C6 (same register layout). */
 +    int npins;
@@ -209,3 +222,6 @@ index 73646f8..0be3611 100644
  } Esp32C3IomuxState;
  
  typedef struct Esp32C3IomuxClass {
+-- 
+2.34.1
+
