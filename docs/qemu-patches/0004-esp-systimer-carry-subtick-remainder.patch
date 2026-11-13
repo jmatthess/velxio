@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 8cd62853154eb345e1e2b0ea2da5110345580261 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 10:49:35 +0000
-Subject: [PATCH 4/31] hw/timer/esp_systimer: carry the sub-tick remainder between
+Subject: [PATCH 4/33] hw/timer/esp_systimer: carry the sub-tick remainder between
  counter updates
 
 Backport of the same change in Velxio qemu-source-98580369. One SYSTIMER

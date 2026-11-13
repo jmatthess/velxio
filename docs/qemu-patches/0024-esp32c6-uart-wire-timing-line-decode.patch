@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 49cc752c42b8c79152d180225d1ba965a0b3cee2 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <velxio@localhost>
 Date: Fri, 13 Nov 2026 02:52:10 +0000
-Subject: [PATCH 24/31] esp32c6: UART frames at the wire rate, TX_DONE / break, RX
+Subject: [PATCH 24/33] esp32c6: UART frames at the wire rate, TX_DONE / break, RX
  decoded from the line
 
 From the real XIAO ESP32-C6 measurements (characterise/uart):

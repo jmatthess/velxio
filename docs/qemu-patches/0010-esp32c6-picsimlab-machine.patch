@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 80b5de6cb30cf8b7271a23234bf0ab1521263356 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 13:58:24 +0000
-Subject: [PATCH 10/31] hw/riscv: esp32c6-picsimlab machine for PICSimLab / Velxio
+Subject: [PATCH 10/33] hw/riscv: esp32c6-picsimlab machine for PICSimLab / Velxio
 
 ---
  hw/riscv/esp32c3_picsimlab.c     |  42 +-

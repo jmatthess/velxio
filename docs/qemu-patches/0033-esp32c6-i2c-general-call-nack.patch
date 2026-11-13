@@ -1,0 +1,86 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
+from 83a944ce + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From bb048be052ee86d399cbb8cc236796124e7000f3 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <velxio@localhost>
+Date: Fri, 13 Nov 2026 13:54:43 +0000
+Subject: [PATCH 33/33] esp32c6: I2C general call (address 0) is NACKed when nobody
+ answers
+
+QEMU's I2C core takes address 0 as a broadcast whose start always succeeds,
+so Wire.beginTransmission(0); write(0); endTransmission() returned 0 on the
+C6 where the XIAO, with no device, returns 4 (address NACK). The shared
+ESP32 I2C model gains general_call_nack (off by default: every other
+machine and the Xtensa library keep the old behaviour); esp32c6-picsimlab
+sets it, as its devices are the host's, which answer by address.
+
+Bus timing (SCL on the pads, the 100 / 400 kHz periods, the driver's ~9.4 ms
+on a NACK with data) is not modelled yet.
+---
+ hw/i2c/esp32_i2c.c           | 6 ++++--
+ hw/riscv/esp32c6_picsimlab.c | 1 +
+ include/hw/i2c/esp32_i2c.h   | 6 ++++++
+ 3 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/hw/i2c/esp32_i2c.c b/hw/i2c/esp32_i2c.c
+index 7cfaec5..24e14c0 100644
+--- a/hw/i2c/esp32_i2c.c
++++ b/hw/i2c/esp32_i2c.c
+@@ -196,7 +196,8 @@ static void esp32_i2c_do_transaction(Esp32I2CState * s)
+                     uint8_t data = fifo8_pop(&s->tx_fifo);
+                     uint8_t addr = data >> 1;
+                     uint8_t is_read = data & 0x1;
+-                    if (i2c_start_transfer(s->bus, addr, is_read) != 0) {
++                    if ((s->general_call_nack && addr == 0) ||
++                        i2c_start_transfer(s->bus, addr, is_read) != 0) {
+                         /* NACK */
+                         if (FIELD_EX32(cmd, I2C_CMD, ACK_CHECK_EN)
+                             && FIELD_EX32(cmd, I2C_CMD, ACK_EXP) == 0) {
+@@ -264,7 +265,8 @@ static void esp32c3_i2c_do_transaction(Esp32I2CState * s)
+                     uint8_t data = fifo8_pop(&s->tx_fifo);
+                     uint8_t addr = data >> 1;
+                     uint8_t is_read = data & 0x1;
+-                    if (i2c_start_transfer(s->bus, addr, is_read) != 0) {
++                    if ((s->general_call_nack && addr == 0) ||
++                        i2c_start_transfer(s->bus, addr, is_read) != 0) {
+                         /* NACK */
+                         if (FIELD_EX32(cmd, I2C_CMD, ACK_CHECK_EN)
+                             && FIELD_EX32(cmd, I2C_CMD, ACK_EXP) == 0) {
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 5679043..1eaa855 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -1056,6 +1056,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+     object_initialize_child(OBJECT(machine), "i2c0", &ms->i2c, TYPE_ESP32_I2C);
+     /* I2C_EXT0 has the C3 register map and command opcodes */
+     ms->i2c.model = I2C_MODEL_ESP32C3;
++    ms->i2c.general_call_nack = true;
+     object_initialize_child(OBJECT(machine), "spi2", &ms->spi2, TYPE_ESP32C6_GPSPI);
+     object_initialize_child(OBJECT(machine), "rmt", &ms->rmt, TYPE_ESP32C6_RMT);
+     object_initialize_child(OBJECT(machine), "pcnt", &ms->pcnt, TYPE_ESP32C6_PCNT);
+diff --git a/include/hw/i2c/esp32_i2c.h b/include/hw/i2c/esp32_i2c.h
+index eb17254..fc5c9d4 100644
+--- a/include/hw/i2c/esp32_i2c.h
++++ b/include/hw/i2c/esp32_i2c.h
+@@ -39,6 +39,12 @@ typedef struct Esp32I2CState {
+     uint32_t stop_setup_reg;
+     uint32_t cmd_reg[ESP32_I2C_CMD_COUNT];
+     uint32_t model;
++    /* Address 0 (general call) is not acknowledged: QEMU's I2C core takes it
++     * as a broadcast that always succeeds, while on the bus a general call
++     * nobody answers is a NACK. Off by default (old behaviour); set by the
++     * esp32c6-picsimlab machine, whose host devices answer by address.
++     * (Velxio local patch) */
++    bool general_call_nack;
+ } Esp32I2CState;
+ 
+ 
+-- 
+2.34.1
+

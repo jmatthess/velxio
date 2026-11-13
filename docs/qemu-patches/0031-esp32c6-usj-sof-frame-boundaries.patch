@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From c8d78df501a3adf6770aafba57468dc9541aa147 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <velxio@localhost>
 Date: Fri, 13 Nov 2026 13:28:37 +0000
-Subject: [PATCH 31/31] esp32c6: USB-Serial-JTAG SOF on fixed 1 ms frame boundaries
+Subject: [PATCH 31/33] esp32c6: USB-Serial-JTAG SOF on fixed 1 ms frame boundaries
 
 SOF_INT_RAW came back 1 ms after the guest cleared it. ESP-IDF's
 connection monitor (usb_serial_jtag_is_connected, from the 1 kHz FreeRTOS

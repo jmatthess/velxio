@@ -287,6 +287,8 @@ the C3 does not use.
 | `0029-esp32c6-gpspi2-wire-time-pads-gdma.patch` | C6 GPSPI2 wire time from the PCR SPI2 clock (reproduces silicon's doubled Arduino SPI clock after an IDF `spi_bus_initialize`/`free`), SCLK and CS0 played on the pads while watched, GDMA transfers. spi-c6.bin: 211 results, 0 FAIL against the board. | Velxio |
 | `0030-esp32c6-adc-attenuation-calibration.patch` | C6 ADC attenuation and saturation when the voltage is known (`qemu_picsimlab_set_apin_mv(ch, mV)`, or an ADC1 pad's level on an internal net); a raw `set_apin` code is returned unchanged; eFuse block version 2 calibration (no IDF warnings); 21 µs conversion (`analogRead` 36.5 µs as on the board). adc-c6.bin: 69 results, 0 FAIL. | Velxio |
 | `0031-esp32c6-usj-sof-frame-boundaries.patch` | USB-Serial-JTAG SOF on fixed 1 ms frame boundaries, so IDF's connection check sees the host connected and HWCDC no longer truncates long lines to 256 bytes. | Velxio |
+| `0032-esp32c6-rmt-loop-stop-no-tx-end.patch` | C6 RMT loop stop (`LOOP_STOP_EN`) raises `TX_LOOP` only, not also `TX_END`: IDF finishes on `TX_LOOP` and never clears `TX_END`, so the stale raw bit fired the next run's interrupt before its channel was registered (NULL dereference, the characterise rmt run-2 panic). | Velxio |
+| `0033-esp32c6-i2c-general-call-nack.patch` | I2C general call (address 0) is NACKed on the C6 (default-off flag in the shared `esp32_i2c.c`, set by the C6 machine; C3 and Xtensa unchanged); NACK-with-data and `requestFrom`-to-nobody timings match the board within ~5 %. SCL/SDA on the pads and bus timing are not modelled yet. | Velxio |
 
 What the ESP32-C6 machine does not model yet: the RMT receive channels,
 carrier and `TX_SIM`; GPSPI2 GDMA transfers (IDF `spi_master` above 64 bytes;
@@ -373,6 +375,7 @@ rebuilding the image: `docker cp build/libqemu-riscv32.so velxio-dev:/app/lib/`
 | 83a944ce + docs/qemu-patches 0001-0025 (adds C6 UART wire timing/break/line decode and GPIO glitch filters) | `7cc062a9af03b319e354b373bec14f15b3b18172be6cf087c5fb3d96167e7643` |
 | 83a944ce + docs/qemu-patches 0001-0027 (adds C6 PCNT, RMT RX and internal nets; Fable-reviewed) | `528ee5f9c33e542dd291541ef6814aaecd0c09aff4dda828ca8459fb7e39e4d0` |
 | 83a944ce + docs/qemu-patches 0001-0031 (adds C6 SPI wire time/GDMA, ADC attenuation/calibration, USJ SOF cadence) | `a97b3b3d813276394550b42bb39cb0a511cabb089fe916f187f55ed8bc1aa3bb` |
+| 83a944ce + docs/qemu-patches 0001-0033 (RMT loop-stop fix, I2C general-call NACK) | `58c5d5729d1d4c66eee9ebbdf4d7a4b6e27bd144fa4581ea5249e21fd39650cb` |
 
 These hashes do not reproduce on another machine: the library embeds build
 paths and debug info, and links static glib/slirp from the build host. The

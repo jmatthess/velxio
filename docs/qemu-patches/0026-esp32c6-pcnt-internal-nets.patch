@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 70b3d23a823d463c55d8b1e602e6c17ce37d6faf Mon Sep 17 00:00:00 2001
 From: Velxio local patch <velxio@localhost>
 Date: Fri, 13 Nov 2026 11:06:25 +0000
-Subject: [PATCH 26/31] esp32c6: PCNT, internal same-board nets for peripheral pad
+Subject: [PATCH 26/33] esp32c6: PCNT, internal same-board nets for peripheral pad
  waveforms
 
 From the real XIAO ESP32-C6 measurements (characterise/pcnt). Espressif's

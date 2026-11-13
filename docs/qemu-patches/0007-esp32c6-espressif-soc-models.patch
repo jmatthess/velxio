@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 1794e007d7271af1cbbd07dff8b694c0b1f7ab2b Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Fri, 13 Nov 2026 00:11:23 +0000
-Subject: [PATCH 7/31] hw/riscv: ESP32-C6 machine from Espressif esp-develop
+Subject: [PATCH 7/33] hw/riscv: ESP32-C6 machine from Espressif esp-develop
  (7411393), adapted
 
 Builds the ESP32-C6 files imported from esp-develop 7411393 in the previous

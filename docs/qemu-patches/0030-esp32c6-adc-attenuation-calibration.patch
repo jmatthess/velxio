@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From da68d06c74cf7c23b3487269ce0eb5d47ec4ef97 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <velxio@localhost>
 Date: Fri, 13 Nov 2026 12:07:34 +0000
-Subject: [PATCH 30/31] esp32c6: ADC1 one-shot attenuation and conversion time, eFuse
+Subject: [PATCH 30/33] esp32c6: ADC1 one-shot attenuation and conversion time, eFuse
  ADC calibration
 
 From the real XIAO ESP32-C6 measurements (characterise/adc):

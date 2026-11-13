@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From f06143d18ce11036b1c21b677a20aa73f4fae0d7 Mon Sep 17 00:00:00 2001
 From: "Ivan Grokhotkov (bot)" <ivan+devbot@espressif.com>
 Date: Fri, 6 Nov 2026 10:26:03 +0100
-Subject: [PATCH 1/31] hw/riscv/esp32c3: implement the interrupt matrix status
+Subject: [PATCH 1/33] hw/riscv/esp32c3: implement the interrupt matrix status
  registers
 
 INTR_STATUS_0..1 read 0, so a guest cannot see which sources are

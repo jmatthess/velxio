@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 4dc56fe3cf5bc46b2a0d5766f0cdaea5ef1b9e75 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 13:58:24 +0000
-Subject: [PATCH 8/31] hw/gpio/esp32c3: pad count and matrix reset values per chip
+Subject: [PATCH 8/33] hw/gpio/esp32c3: pad count and matrix reset values per chip
  (C6: 31 pads)
 
 ---

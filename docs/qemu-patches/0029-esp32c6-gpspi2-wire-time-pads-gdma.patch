@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From ee81815773cb12ae2c9e9db1cc0d58f73bb3826e Mon Sep 17 00:00:00 2001
 From: Velxio local patch <velxio@localhost>
 Date: Fri, 13 Nov 2026 12:03:02 +0000
-Subject: [PATCH 29/31] esp32c6: GPSPI2 wire time on the PCR clock, SCLK/CS0 on the
+Subject: [PATCH 29/33] esp32c6: GPSPI2 wire time on the PCR clock, SCLK/CS0 on the
  pads, GDMA
 
 From the real XIAO ESP32-C6 measurements (characterise/spi):

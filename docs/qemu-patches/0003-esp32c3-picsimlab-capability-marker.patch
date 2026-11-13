@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From cbac58ab0b5f8799b25f3478d75f8bfde1ae5e65 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 10:48:42 +0000
-Subject: [PATCH 3/31] hw/riscv/esp32c3_picsimlab: export velxio_cap_c3_intr_status
+Subject: [PATCH 3/33] hw/riscv/esp32c3_picsimlab: export velxio_cap_c3_intr_status
  capability marker
 
 ---
