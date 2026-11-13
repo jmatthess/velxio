@@ -83,6 +83,7 @@ import {
   unbindBoard as icUnbindBoard,
   updateWires as icUpdateWires,
   setInterconnectRuntime,
+  getSameBoardNets,
 } from '../simulation/Interconnect';
 import {
   SENSOR_CONTROLS,
@@ -336,6 +337,8 @@ export class Esp32BridgeShim {
       i2c: this.i2cLane.poll().i2c,
       uart: this.uartLane.poll(this.sensorOwners.values()).uart,
       pulls: this.pullLane.poll().pulls,
+      // The wires between pads of this board alone: the worker relays them.
+      board_nets: getSameBoardNets(bridge.boardId),
     });
   }
 

@@ -50,10 +50,28 @@ class TestChipFamily(unittest.TestCase):
             self.assertEqual(chip_family(name), 'esp32c3', name)
         self.assertEqual(chip_family('esp32-s3'), 'esp32s3')
 
-    def test_unknown_and_empty_are_the_classic_esp32(self):
+    def test_empty_and_the_classic_board_kinds_are_the_classic_esp32(self):
         self.assertEqual(chip_family(''), 'esp32')
         self.assertEqual(chip_family(None), 'esp32')
-        self.assertEqual(chip_family('esp32-devkit-c-v4'), 'esp32')
+        for name in ('esp32-devkit-c-v4', 'esp32-cam', 'wemos-lolin32-lite', 'esp32:esp32:esp32'):
+            self.assertEqual(chip_family(name), 'esp32', name)
+        for name in ('xiao-esp32-s3', 'arduino-nano-esp32', 'esp32:esp32:XIAO_ESP32S3',
+                     'esp32:esp32:esp32s3'):
+            self.assertEqual(chip_family(name), 'esp32s3', name)
+        self.assertEqual(chip_family('esp32:esp32:XIAO_ESP32C6:CDCOnBoot=cdc'), 'esp32c6')
+
+    def test_chips_velxio_does_not_emulate_are_refused(self):
+        """A C61 is not a C6 and an H2/C5/P4 is not a classic ESP32: the old
+        substring match answered 'esp32c6' for 'esp32c61' and 'esp32' for the rest."""
+        for name in ('esp32c61', 'esp32-c61', 'esp32h2', 'esp32-h2', 'esp32c5',
+                     'esp32p4-picsimlab', 'esp32:esp32:esp32h2', 'esp32s2'):
+            with self.assertRaises(sig.UnknownChipError, msg=name):
+                chip_family(name)
+
+    def test_other_unknown_names_are_logged_and_taken_as_classic(self):
+        with self.assertLogs('app.services.esp32_signals', level='WARNING') as cm:
+            self.assertEqual(chip_family('some-overlay-esp32-board'), 'esp32')
+        self.assertIn('some-overlay-esp32-board', cm.output[0])
 
     def test_worker_has_no_substring_chip_tests_left(self):
         src = Path(w.__file__).read_text(encoding='utf-8')
@@ -181,9 +199,23 @@ class TestC6Capability(unittest.TestCase):
         self.assertIn('velxio_cap_c3_intr_status', w.rust_capability_warning(C3, True, _LibWithC6()))
         self.assertIsNone(w.rust_capability_warning('esp32-picsimlab', True, object()))
 
+    def test_revision_of_the_marker(self):
+        class _Rev:
+            def __init__(self, v):
+                self.velxio_cap_c6 = type('Sym', (), {'value': v})()
+        self.assertEqual(w.lib_c6_revision(_LibWithC3Only()), 0)
+        self.assertEqual(w.lib_c6_revision(_LibWithC6()), 1)
+        self.assertEqual(w.lib_c6_revision(_Rev(2)), 2)
+        self.assertEqual(w.C6_BUS_REVISION, 2)
+        note = w.c6_library_warning(C6, _Rev(1))
+        self.assertIn('revision 1', note)
+        self.assertIn('LEDC, I2C, SPI or RMT', note)
+        self.assertIsNone(w.c6_library_warning(C6, _Rev(2)))
+        self.assertIsNone(w.c6_library_warning(C3, _Rev(1)))
+
     def test_any_c6_run_warns_on_a_library_without_the_marker(self):
         self.assertIn('esp32c6-picsimlab', w.c6_library_warning(C6, object()))
-        self.assertIsNone(w.c6_library_warning(C6, _LibWithC6()))
+        self.assertIn('revision 1', w.c6_library_warning(C6, _LibWithC6()))
         self.assertIsNone(w.c6_library_warning(C3, object()))
 
 
@@ -334,7 +366,7 @@ class TestC6Signals(unittest.TestCase):
         self.assertEqual(sig.UART_RX_IN_IDX_BY_CHIP['esp32-c6'], {6: 0, 9: 1})
         # I2CEXT0_SDA_OUT_IDX 46, I2CEXT0_SCL_OUT_IDX 45
         self.assertEqual(sig.i2c_sda_signals(C6), {46: 0})
-        self.assertEqual(sig.i2c_scl_signals(C6), {45: 0})
+        self.assertEqual(sig.uart_rx_signals(C6), {6: 0, 9: 1})
         # RMT_SIG_OUT0_IDX 71
         self.assertEqual(sig.rmt_signal_base(C6), 71)
         # FSPICS0_OUT_IDX 68, FSPICS1..5_OUT_IDX 101..105
@@ -387,8 +419,33 @@ class TestC6Signals(unittest.TestCase):
     def test_worker_masks_every_out_sel_read(self):
         src = inspect.getsource(w.main)
         self.assertNotIn('& 0x1FF', src)
-        self.assertIn("(signal_id & _sel_mask) == 0x80", src)
+        self.assertIn("(signal_id & _sel_mask) == _sig_gpio_out", src)
         self.assertNotIn("signal_id == 0x80", src)
+        self.assertNotIn("signal_id == 0x100", src)
+
+    def test_plain_gpio_sentinel_per_chip(self):
+        """m2: SIG_GPIO_OUT_IDX on the masked field for every chip. On the C6 a
+        raw 0x100 is LEDC channel 0 with OUT_INV set, not a plain pad."""
+        for machine, mask, plain in (('esp32-picsimlab', 0x1FF, 256), ('esp32s3-picsimlab', 0x1FF, 256),
+                                     (C3, 0x1FF, 128), (C6, 0xFF, 128)):
+            self.assertEqual(sig.sig_gpio_out_idx(machine), plain)
+            self.assertEqual(sig.out_sel_mask(machine), mask)
+        self.assertNotEqual(0x100 & sig.out_sel_mask(C6), sig.sig_gpio_out_idx(C6))
+        self.assertEqual(0x280 & sig.out_sel_mask(C6), sig.sig_gpio_out_idx(C6))
+
+    def test_no_family_branches_left_in_the_worker_main(self):
+        src = inspect.getsource(w.main)
+        self.assertNotIn("family == 'esp32c6'", src)
+        self.assertNotIn("family != 'esp32c6'", src)
+        self.assertIn('_route_scan_count = _GPIO_COUNT', src)
+        self.assertEqual(w.RTC_PULL_MAP_BY_FAMILY['esp32c6'], {})
+        self.assertEqual(len(w.RTC_PULL_MAP_BY_FAMILY['esp32']), 12)
+
+    def test_one_usj_uart_id(self):
+        self.assertIs(m.USJ_UART_ID, sig.USJ_UART_ID)
+        self.assertIs(w.USJ_UART_ID, sig.USJ_UART_ID)
+        for mod in (w, m):
+            self.assertNotIn('USJ_UART_ID = 0x10', Path(mod.__file__).read_text(encoding='utf-8'))
 
     def test_ledc_routing_on_the_classic_esp32_keeps_its_window(self):
         machine = 'esp32-picsimlab'

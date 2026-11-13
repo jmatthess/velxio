@@ -1058,8 +1058,14 @@ export class Esp32Bridge {
    * overlay's delegating bridge forwards every `on*` field to the bridge it
    * builds per Run, so the question reaches the one that opens the socket.
    */
-  onBusMapRequest: (() => { i2c?: unknown[]; uart?: unknown[]; pulls?: unknown[] } | null) | null =
-    null;
+  onBusMapRequest:
+    | (() => {
+        i2c?: unknown[];
+        uart?: unknown[];
+        pulls?: unknown[];
+        board_nets?: number[][];
+      } | null)
+    | null = null;
 
   /** The last map, replayed after a reconnect: the worker starts empty. */
   private _busMap: unknown[] = [];
@@ -1072,6 +1078,21 @@ export class Esp32Bridge {
 
   /** The last pulls half, or null when none was ever given. */
   private _busMapPulls: unknown[] | null = null;
+
+  /** The last same-board nets, or null when none was ever given. */
+  private _boardNets: number[][] | null = null;
+
+  /**
+   * The wires that join pads of this board and nothing else, as GPIO lists
+   * (simulation/sameBoardNets.ts). The worker relays them itself, in guest
+   * time: a jumper from D0 to D1 is seen by the guest's next digitalRead, and
+   * a UART TX jumpered to an RX pad feeds that UART. The Interconnect stops
+   * relaying those wires. Sent when the nets changed; replayed at start.
+   */
+  sendBoardNets(nets: number[][]): void {
+    this._boardNets = nets.map((n) => [...n]);
+    if (this._connected) this._send({ type: 'esp32_bus_map', data: { board_nets: this._boardNets } });
+  }
 
   /**
    * The module pulls on the board's pins alone (buses/remotePulls.ts): which
@@ -1091,12 +1112,14 @@ export class Esp32Bridge {
     i2c?: unknown[];
     uart?: unknown[];
     pulls?: unknown[];
+    board_nets?: number[][];
   } {
     try {
       const fresh = this.onBusMapRequest?.();
       if (fresh?.i2c) this._busMapI2c = fresh.i2c;
       if (fresh?.uart) this._busMapUart = fresh.uart;
       if (fresh?.pulls) this._busMapPulls = fresh.pulls;
+      if (fresh?.board_nets) this._boardNets = fresh.board_nets;
     } catch (e) {
       console.warn(`[Esp32Bridge:${this.boardId}] the I2C and UART maps could not be built`, e);
     }
@@ -1105,6 +1128,7 @@ export class Esp32Bridge {
       ...(this._busMapI2c ? { i2c: this._busMapI2c } : {}),
       ...(this._busMapUart ? { uart: this._busMapUart } : {}),
       ...(this._busMapPulls ? { pulls: this._busMapPulls } : {}),
+      ...(this._boardNets ? { board_nets: this._boardNets } : {}),
     };
   }
 

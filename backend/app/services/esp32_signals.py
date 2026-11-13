@@ -27,13 +27,120 @@ from __future__ import annotations
 CHIP_FAMILIES = ('esp32', 'esp32s3', 'esp32c3', 'esp32c6')
 
 
+class UnknownChipError(ValueError):
+    """A name that is an ESP chip Velxio does not emulate (an H2, a C5, a P4,
+    a C61, an S2...). Raised rather than answered with the nearest family:
+    an ESP32-C61 is not a C6 and an H2 is not a classic ESP32."""
+
+
+# Every spelling the backend is handed, after lower-casing and dropping '-'
+# and '_': the QEMU machine names, the chip names, Velxio's board kinds (the
+# frontend's BoardKind for every QEMU-backed ESP32 board) and the board ids of
+# the FQBNs those boards compile with (esp32:esp32:<id>). Exact keys: a
+# substring test is how 'esp32c61' read as a C6 and 'esp32h2' as the classic.
+_FAMILY_BY_NAME = {
+    # QEMU machines (esp32_lib_manager._MACHINE)
+    'esp32picsimlab': 'esp32',
+    'esp32s3picsimlab': 'esp32s3',
+    'esp32c3picsimlab': 'esp32c3',
+    'esp32c6picsimlab': 'esp32c6',
+    # chip names / toQemuBoardType
+    'esp32': 'esp32',
+    'esp32s3': 'esp32s3',
+    'esp32c3': 'esp32c3',
+    'esp32c6': 'esp32c6',
+    # board kinds (frontend/src/types/board.ts)
+    'esp32devkitcv4': 'esp32',
+    'esp32cam': 'esp32',
+    'wemoslolin32lite': 'esp32',
+    'xiaoesp32s3': 'esp32s3',
+    'arduinonanoesp32': 'esp32s3',
+    'xiaoesp32c3': 'esp32c3',
+    'aitewinrobotesp32c3supermini': 'esp32c3',
+    'xiaoc3': 'esp32c3',
+    'c3supermini': 'esp32c3',
+    'xiaoesp32c6': 'esp32c6',
+    # FQBN board ids (esp32:esp32:<id>)
+    'esp32dev': 'esp32',
+    'esp32wrover': 'esp32',
+    'nanonora': 'esp32s3',
+    'esp32s3devkitc1': 'esp32s3',
+    'esp32c3devkitm1': 'esp32c3',
+    'esp32c6devkitc1': 'esp32c6',
+}
+
+# ESP chips that exist but are not emulated: a name carrying one of these is
+# refused, never mapped to a neighbour.
+_UNSUPPORTED_CHIPS = ('esp32c61', 'esp32c5', 'esp32c2', 'esp32h2', 'esp32h4', 'esp32p4',
+                      'esp32s2', 'esp8266')
+
+_warned_unknown: set = set()
+
+
+def _family_key(name: str) -> str:
+    key = name.strip().lower()
+    if key.count(':') >= 2:            # an FQBN: vendor:arch:board[:options]
+        key = key.split(':')[2]
+    return key.replace('-', '').replace('_', '')
+
+
 def chip_family(machine: str | None) -> str:
-    """'esp32' | 'esp32s3' | 'esp32c3' | 'esp32c6' for a machine or board type."""
-    key = (machine or '').lower().replace('-', '').replace('_', '')
-    for fam in ('esp32c6', 'esp32c3', 'esp32s3'):
-        if fam in key:
-            return fam
+    """'esp32' | 'esp32s3' | 'esp32c3' | 'esp32c6' for a machine name, a board
+    kind, a chip name or an FQBN.
+
+    Empty or None is the classic ESP32 (the backend's default board). A name
+    naming an ESP chip Velxio does not emulate raises UnknownChipError. Any
+    other unknown name (an overlay's own board kind) is logged once and taken
+    as the classic ESP32, which is what such a board ran as before.
+    """
+    if not machine:
+        return 'esp32'
+    key = _family_key(machine)
+    fam = _FAMILY_BY_NAME.get(key)
+    if fam is not None:
+        return fam
+    for chip in _UNSUPPORTED_CHIPS:
+        if chip in key:
+            raise UnknownChipError(f'{machine!r} is an {chip.upper()}, which Velxio does not emulate')
+    if key not in _warned_unknown:
+        _warned_unknown.add(key)
+        import logging
+        logging.getLogger(__name__).warning(
+            'chip_family: unknown machine/board %r, taken as the classic ESP32', machine)
     return 'esp32'
+
+
+# The UART id QEMU's C6 machine reports for the USB Serial/JTAG controller:
+# picsimlab_uart_tx_event(0x10, byte) for TX, qemu_picsimlab_uart_receive(0x10,
+# ...) for RX. It is the board's main console when the sketch prints through
+# HWCDC (`Serial` on an XIAO_ESP32C6) but it has no pad: its bytes go to the
+# serial monitor only, never to the UART0 TX pad or a chip on the UART table.
+# The one backend definition (the worker and the lib manager import it).
+USJ_UART_ID = 0x10
+
+# GPIO pads per family: the identity pinmap's length (what picsimlab_wire_gpio
+# iterates) and the length of the GPIO matrix's FUNC_OUT_SEL table. Classic
+# ESP32 GPIO0-39, S3 GPIO0-48 (bank-1 named outputs in the widened esp32_gpio
+# model), C3 GPIO0-21, C6 GPIO0-30.
+GPIO_COUNT_BY_FAMILY = {'esp32': 40, 'esp32s3': 49, 'esp32c3': 22, 'esp32c6': 31}
+
+# RTC-capable pads whose pull lives in the RTC_IO block rather than IO_MUX, per
+# family: GPIO -> (rtcio word index, RUE bit, RDE bit), from the classic ESP32's
+# rtc_gpio_desc table (TOUCH_PADn / PDAC / XTAL_32K pads). Only the classic
+# machine exposes RTC_IO (get_internals(10)); the S3, C3 and C6 machines model
+# no RTC_IO block of that shape (the C6's LP IO pulls are not modelled), so
+# their rows are empty and the worker does not ask.
+RTC_PULL_MAP_BY_FAMILY = {
+    'esp32': {
+        0: (0x98 >> 2, 27, 28), 2: (0x9c >> 2, 27, 28), 4: (0x94 >> 2, 27, 28),
+        12: (0xa8 >> 2, 27, 28), 13: (0xa4 >> 2, 27, 28), 14: (0xac >> 2, 27, 28),
+        15: (0xa0 >> 2, 27, 28), 25: (0x84 >> 2, 27, 28), 26: (0x88 >> 2, 27, 28),
+        27: (0xb0 >> 2, 27, 28), 32: (0x8c >> 2, 22, 23), 33: (0x8c >> 2, 27, 28),
+    },
+    'esp32s3': {},
+    'esp32c3': {},
+    'esp32c6': {},
+}
 
 
 # The *_BY_CHIP tables below are keyed by the board-type spelling.
@@ -107,29 +214,11 @@ I2C_SDA_OUT_IDX_BY_CHIP = {
     'esp32-c6': {46: 0},
 }
 
-# I2CEXTn_SCL_OUT_IDX, same headers. Not read by the worker today (the
-# controller is resolved from SDA alone); kept beside SDA so a chip row is
-# complete when a SCL-side use appears.
-I2C_SCL_OUT_IDX_BY_CHIP = {
-    'esp32': {29: 0, 95: 1},
-    'esp32-s3': {89: 0, 91: 1},
-    'esp32-c3': {53: 0},
-    'esp32-c6': {45: 0},
-}
-
-
 def i2c_sda_signals(machine: str) -> dict[int, int]:
     """Matrix signal id -> I2C controller, for the chip a machine string names."""
     if not machine:
         return {}
     return I2C_SDA_OUT_IDX_BY_CHIP[_chip_of(machine)]
-
-
-def i2c_scl_signals(machine: str) -> dict[int, int]:
-    """Matrix SCL output signal id -> I2C controller, for a machine string."""
-    if not machine:
-        return {}
-    return I2C_SCL_OUT_IDX_BY_CHIP[_chip_of(machine)]
 
 
 def ledc_signal_for_channel(channel: int) -> int:
@@ -168,6 +257,9 @@ def channel_for_ledc_signal(signal_id: int) -> int | None:
 # LEDC_LS_SIG_OUT0-5 = 45-50; C6 LEDC_LS_SIG_OUT0-5 = 0-5.
 LEDC_SIG_OUT_IDX_BY_CHIP = {
     'esp32': {**{71 + n: n for n in range(8)}, **{79 + n: 8 + n for n in range(8)}},
+    # The S3 has 8 LS channels (73-80), but its QEMU machine instantiates the
+    # C3 LEDC model, which has 6: channels 6-7 (signals 79-80) are mapped for
+    # completeness and never receive a duty.
     'esp32-s3': {73 + n: n for n in range(8)},
     'esp32-c3': {45 + n: n for n in range(6)},
     'esp32-c6': {n: n for n in range(6)},
@@ -245,6 +337,11 @@ SIG_GPIO_OUT_IDX_BY_CHIP = {
 }
 
 
+def sig_gpio_out_idx(machine: str) -> int:
+    """SIG_GPIO_OUT_IDX ("plain GPIO") of a masked FUNC_OUT_SEL on this chip."""
+    return SIG_GPIO_OUT_IDX_BY_CHIP[_chip_of(machine or '')]
+
+
 def out_sel_mask(machine: str) -> int:
     """The FUNC_OUT_SEL mask for a raw gpio_out_sel value on this chip."""
     return OUT_SEL_MASK_BY_CHIP[_chip_of(machine or '')]
@@ -265,6 +362,7 @@ __all__ = [
     "SIG_GPIO_DIRECT_OUT_IDX",
     "CHIP_FAMILIES",
     "chip_family",
+    "UnknownChipError",
     "RMT_SIG_OUT0_IDX_BY_CHIP",
     "LEDC_SIG_OUT_IDX_BY_CHIP",
     "ledc_route_signal",
@@ -303,6 +401,31 @@ UART_RX_IN_IDX_BY_CHIP = {
     'esp32-c3': {6: 0, 9: 1},
     'esp32-c6': {6: 0, 9: 1},
 }
+
+
+def uart_rx_signals(machine: str) -> dict[int, int]:
+    """Matrix RX input signal id -> UART controller, for a machine string."""
+    if not machine:
+        return {}
+    return UART_RX_IN_IDX_BY_CHIP[_chip_of(machine)]
+
+
+# GPIO_FUNCn_IN_SEL_CFG_REG per chip, the word get_internals(1) holds per input
+# signal: (pad field mask, SIG_IN_SEL bit). SIG_IN_SEL set = the signal comes
+# through the GPIO matrix from the pad in the field; clear = from its IO_MUX
+# pad (or a constant), which the worker does not resolve. Classic ESP32 and S3:
+# IN_SEL [5:0], IN_INV_SEL 6, SIG_IN_SEL 7. C3: [4:0], 5, 6. C6: [5:0], 6, 7.
+IN_SEL_FIELD_BY_CHIP = {
+    'esp32': (0x3F, 0x80),
+    'esp32-s3': (0x3F, 0x80),
+    'esp32-c3': (0x1F, 0x40),
+    'esp32-c6': (0x3F, 0x80),
+}
+
+
+def in_sel_field(machine: str) -> tuple[int, int]:
+    """(pad mask, SIG_IN_SEL bit) of an input-select word on this chip."""
+    return IN_SEL_FIELD_BY_CHIP[_chip_of(machine or '')]
 
 
 def uart_tx_signals(machine: str) -> dict[int, int]:

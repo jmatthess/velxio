@@ -81,6 +81,12 @@ _I2C_EVENT = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint8, ctypes.c_uint8, ctyp
 _SPI_EVENT = ctypes.CFUNCTYPE(ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint16)
 _UART_TX   = ctypes.CFUNCTYPE(None, ctypes.c_uint8, ctypes.c_uint8)
 _RMT_EVENT = ctypes.CFUNCTYPE(None, ctypes.c_uint8, ctypes.c_uint32, ctypes.c_uint32)
+# The two trailing fields the library reads since libqemu 1.1.0 / the C6 SPI
+# patch (same layout as esp32_worker._CallbacksT). This bridge does not use
+# them; they are left NULL, which the C side takes as "not registered". With a
+# seven-field struct the library read two words past its end.
+_GPIO_MATRIX_CB = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_int)
+_SPI_BATCH = ctypes.CFUNCTYPE(None, ctypes.c_uint8, ctypes.POINTER(ctypes.c_uint8), ctypes.c_int)
 
 
 class _CallbacksT(ctypes.Structure):
@@ -92,6 +98,8 @@ class _CallbacksT(ctypes.Structure):
         ('picsimlab_uart_tx_event', _UART_TX),
         ('pinmap',                  ctypes.c_void_p),
         ('picsimlab_rmt_event',     _RMT_EVENT),
+        ('picsimlab_gpio_matrix_cb', _GPIO_MATRIX_CB),
+        ('picsimlab_spi_event_batch', _SPI_BATCH),
     ]
 
 

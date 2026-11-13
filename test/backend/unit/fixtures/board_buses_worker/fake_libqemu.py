@@ -14,7 +14,8 @@ the worker's registered callbacks the way the C side does:
   bulk SPI       picsimlab_spi_event_batch(0, buf, len), write-only (hw/ssi/esp32_spi.c)
   GPIO output    picsimlab_write_pin(slot, level), slot = gpio + 1 on ESP32
   I2C            picsimlab_i2c_event(bus, addr, op | data << 8) -> ack / data
-  GPIO matrix    qemu_picsimlab_get_internals(2) -> the pads' OUT_SEL words
+  GPIO matrix    qemu_picsimlab_get_internals(2) -> the pads' OUT_SEL words,
+                 (1) -> the input signals' IN_SEL words
   RMT TX item    picsimlab_rmt_event(channel, conf0, item)      (hw/misc/esp32_rmt.c)
   LEDC duty      picsimlab_dir_pin(-1, 0x5000 | ch << 8 | pct)  (the `dir` op, slot -1)
 
@@ -66,7 +67,15 @@ class FakeLibQemu:
         # pad. None until a test routes a signal (op 'matrix'): until then the
         # worker reads what an older libqemu gives it, a null pointer.
         self._out_sel = None
+        # The GPIO matrix's input selects (index 1), one word per input
+        # signal; None until a test routes one (op 'in_sel').
+        self._in_sel = None
         self.qemu_picsimlab_get_internals = _Fn(self._internals)
+        # The C6 LEDC waveform pad mask (velxio_cap_c6 3): exported only when
+        # the test sets BB_FAKE_LEDC_WAVE, like a library that has it.
+        if os.environ.get('BB_FAKE_LEDC_WAVE'):
+            self.qemu_picsimlab_set_ledc_waveform_pads = _Fn(
+                lambda mask: self._record('ledc_wave_pads', int(mask)))
         self.qemu_picsimlab_set_pin = _Fn(lambda slot, v: self._record('set_pin', slot, v))
         self.qemu_picsimlab_set_apin = _Fn(lambda ch, v: self._record('set_apin', ch, v))
         self.qemu_picsimlab_enable_spi_cs_events = _Fn(
@@ -109,6 +118,8 @@ class FakeLibQemu:
     def _internals(self, idx: int) -> int:
         if idx == 2 and self._out_sel is not None:
             return ctypes.addressof(self._out_sel)
+        if idx == 1 and self._in_sel is not None:
+            return ctypes.addressof(self._in_sel)
         return 0
 
     # ── the guest ───────────────────────────────────────────────────────────
@@ -184,6 +195,13 @@ class FakeLibQemu:
                     self._out_sel[i] = int(op['fill'])
             for gpio, sig in op['out_sel'].items():
                 self._out_sel[int(gpio)] = int(sig)
+            return {}
+        if kind == 'in_sel':
+            # GPIO_FUNCn_IN_SEL_CFG: {signal: word}; every other signal unrouted.
+            if self._in_sel is None:
+                self._in_sel = (ctypes.c_uint32 * 256)()
+            for sig, word in op['in_sel'].items():
+                self._in_sel[int(sig)] = int(word)
             return {}
         if kind == 'rmt':
             # RMT items one TX channel shifted out, as picsimlab_rmt_event

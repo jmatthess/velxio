@@ -43,6 +43,20 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
+@router.get('/capabilities')
+async def simulation_capabilities() -> dict:
+    """Which QEMU machines this server can run, with the C6 revision, so the
+    tab can badge or gate a board before the user presses Run (review M5).
+    Read from the libraries in a child process (qemu_capabilities.py)."""
+    import asyncio
+
+    from app.services import esp32_lib_manager as _lm
+    from app.services.qemu_capabilities import capabilities
+
+    paths = {'xtensa': _lm.lib_xtensa_path(), 'riscv32': _lm.lib_riscv_path()}
+    return await asyncio.to_thread(capabilities, paths, dict(_lm._MACHINE))
+
+
 @router.websocket('/ws/{client_id}')
 async def simulation_websocket(websocket: WebSocket, client_id: str):
     await manager.connect(websocket, client_id)
@@ -234,14 +248,17 @@ async def simulation_websocket(websocket: WebSocket, client_id: str):
                 # byte the guest had already clocked.
                 # F5 adds `i2c`: which controller each I2C target is on; F6
                 # `uart`, the UART each endpoint's legs reach; and `pulls`,
-                # the module resistors on the board pins (pad_model.py).
+                # the module resistors on the board pins (pad_model.py); and
+                # `board_nets`, wires between two pads of this board, which
+                # the worker relays itself in guest time (board_nets.py).
                 # A half that is absent is left as the worker has it.
                 if _use_lib():
                     def _half(key: str) -> list | None:
                         v = msg_data.get(key)
                         return v if isinstance(v, list) else None
                     esp_lib_manager.set_bus_map(client_id, _half('spi'), _half('i2c'),
-                                                uart=_half('uart'), pulls=_half('pulls'))
+                                                uart=_half('uart'), pulls=_half('pulls'),
+                                                board_nets=_half('board_nets'))
 
             elif msg_type == 'esp32_bus_attrs':
                 # {owner, attrs}: one hosted responder's live inputs between

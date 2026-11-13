@@ -41,6 +41,7 @@ import { getProBoard } from '../lib/proBoardRegistry';
 import { boardPinToNumber } from '../utils/boardPinMapping';
 import { isUartWire } from '../utils/boardProtocols';
 import { busRegistry } from './buses/registry';
+import { inSameNet, netsSignature, sameBoardNets } from './sameBoardNets';
 import {
   resolveCrossBoardChipNets,
   type ChipNetState,
@@ -98,6 +99,42 @@ interface RouteHandle {
 const boards = new Map<string, BoardEntry>();
 const routes = new Map<string, RouteHandle>();
 const propagatingPins = new Set<string>(); // re-entrancy guard
+
+// Same-board nets of each worker-backed ESP32 board (sameBoardNets.ts): wires
+// that join pads of that board and nothing else. The worker relays them in
+// guest time, so no route is built for those wires here, and the bridge is
+// told the nets (`board_nets`) whenever they change.
+const sameBoardNetsByBoard = new Map<string, number[][]>();
+const sentBoardNets = new Map<string, string>();
+
+/** The same-board nets of a board as the worker was (or will be) told them. */
+export function getSameBoardNets(boardId: string): number[][] {
+  return sameBoardNetsByBoard.get(boardId) ?? [];
+}
+
+function refreshSameBoardNets(wires: readonly Wire[]): void {
+  sameBoardNetsByBoard.clear();
+  const state = runtime?.getChipNetState?.() ?? null;
+  const meta = new Map<string, string>();
+  for (const c of state?.components ?? []) meta.set(c.id, c.metadataId);
+  for (const entry of boards.values()) {
+    if (!isEsp32Bridge(entry.kind)) continue;
+    const nets = sameBoardNets({
+      boardId: entry.id,
+      wires,
+      partOf: (id) => meta.get(id),
+      pinToNumber: (pinName) => boardPinToNumber(entry.kind, pinName),
+    });
+    sameBoardNetsByBoard.set(entry.id, nets);
+    const sig = netsSignature(nets);
+    if (sentBoardNets.get(entry.id) === sig) continue;
+    const bridge = runtime?.getEsp32Bridge(entry.id);
+    if (typeof bridge?.sendBoardNets === 'function') {
+      bridge.sendBoardNets(nets);
+      sentBoardNets.set(entry.id, sig);
+    }
+  }
+}
 
 // ── Cross-board chip nets ────────────────────────────────────────────────────
 //
@@ -652,6 +689,17 @@ function buildRouteForWire(wire: Wire): RouteHandle | null {
   const bRes = resolveEndpoint(wire.end.componentId, wire.end.pinName);
   if (!aRes || !bRes) return null;
 
+  // A jumper between two pads of one worker-backed ESP32 that is part of a
+  // same-board net: the worker relays it (pins and UART bytes alike), in
+  // guest time. Relaying it here too would drive the pad twice.
+  if (
+    aEntry.id === bEntry.id &&
+    isEsp32Bridge(aEntry.kind) &&
+    inSameNet(getSameBoardNets(aEntry.id), aRes.pin, bRes.pin)
+  ) {
+    return null;
+  }
+
   // Power pins / GND short-circuit (already filtered to >= 0 by resolveEndpoint).
 
   const teardowns: Array<() => void> = [];
@@ -755,6 +803,10 @@ export function updateWires(wires: readonly Wire[]): void {
   for (const r of routes.values()) r.teardown();
   routes.clear();
 
+  // Which wires the ESP32 workers relay themselves (before the routes, which
+  // leave those wires out).
+  refreshSameBoardNets(wires);
+
   // Build fresh routes for each wire whose endpoints both resolve.
   for (const w of wires) {
     const r = buildRouteForWire(w);
@@ -804,6 +856,8 @@ export function resetInterconnect(): void {
   }
   boards.clear();
   propagatingPins.clear();
+  sameBoardNetsByBoard.clear();
+  sentBoardNets.clear();
   for (const u of chipNetUnsubs) u();
   chipNetUnsubs = [];
   chipNetLinks.clear();

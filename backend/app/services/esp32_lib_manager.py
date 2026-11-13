@@ -149,7 +149,10 @@ _RISCV_BOARDS = {'esp32-c3', 'xiao-esp32-c3', 'aitewinrobot-esp32c3-supermini',
 # but no pad, so the tab must not draw it on UART0's TX pin or deliver it to
 # parts on UART0. Input reaches it only when the tab sends to uart 16 (the
 # serial monitor does, on a C6); a uart-0 send is never copied to it.
-USJ_UART_ID = 0x10
+try:
+    from app.services.esp32_signals import USJ_UART_ID
+except ImportError:  # run as a script beside the module
+    from esp32_signals import USJ_UART_ID  # type: ignore[no-redef]
 _USJ_MACHINES = {'esp32c6-picsimlab'}
 
 
@@ -499,7 +502,8 @@ class EspLibManager:
                                    'response': response_byte & 0xFF})
 
     def set_bus_map(self, client_id: str, spi: list | None, i2c: list | None = None,
-                    uart: list | None = None, pulls: list | None = None) -> None:
+                    uart: list | None = None, pulls: list | None = None,
+                    board_nets: list | None = None) -> None:
         """Replace the worker's view of who is on the board's SPI bus, and,
         when the tab sends them, which I2C controller each target is on, which
         UART each endpoint's legs reach, and which module pulls sit on the
@@ -509,8 +513,10 @@ class EspLibManager:
         the user deleted is gone by being absent. It replaced
         set_spi_response, which sent one MISO byte for a byte the guest had
         already clocked (project board-buses-2026-09, F4). `i2c` is F5's half,
-        `uart` F6's and `pulls` the module resistors (pad_model.py); None (a
-        tab that predates one) leaves the worker's copy of that half alone,
+        `uart` F6's, `pulls` the module resistors (pad_model.py) and
+        `board_nets` the wires between two pads of this board, which the
+        worker relays itself (board_nets.py). None (a tab that predates one)
+        leaves the worker's copy of that half alone,
         and so does a None `spi` for the SPI half: an I2C membership change
         does not re-ship every SPI model's artifact and card image."""
         with self._instances_lock:
@@ -525,6 +531,8 @@ class EspLibManager:
                 cmd['uart'] = uart
             if pulls is not None:
                 cmd['pulls'] = pulls
+            if board_nets is not None:
+                cmd['board_nets'] = board_nets
             self._write_cmd(inst, cmd)
 
     def set_bus_attrs(self, client_id: str, owner: str, attrs: dict) -> None:

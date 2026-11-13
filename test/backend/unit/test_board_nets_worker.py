@@ -1,0 +1,190 @@
+"""
+test_board_nets_worker.py: same-board nets in the ESP32 worker (c6-loopback
+contract items 1-3), on the board-buses rig (libqemu replaced at the ctypes
+boundary, fixtures/board_buses_worker/fake_libqemu.py).
+
+  1. `board_nets` in the start config, the bus map's `board_nets` half and
+     `set_board_nets`: the guest's pin-out callback for one pad of a net puts
+     the level on the other pads (qemu_picsimlab_set_pin, slot = gpio + 1)
+     before the callback returns, so in guest time.
+  2. A byte UART1 transmits on the pad its TX is routed to (FUNC_OUT_SEL =
+     U1TXD) reaches qemu_picsimlab_uart_receive(1) when that pad is netted to
+     the pad UART1's RX reads (FUNC_IN_SEL[U1RXD] = pad | SIG_IN_SEL), with the
+     chip's own IN_SEL layout (C6 [5:0] + bit 7, C3 [4:0] + bit 6).
+  3. The LEDC waveform pad mask goes to qemu_picsimlab_set_ledc_waveform_pads
+     when the library has it; an edge on a masked pad that the matrix routes
+     to LEDC is relayed but not sent to the tab.
+
+Without nets nothing changes: no set_pin, no uart_receive, every edge reported.
+POSIX only (the rig passes fds to the child).
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+import pytest
+
+if sys.platform == 'win32':  # pragma: no cover
+    pytest.skip('the board-buses worker rig needs POSIX pass_fds', allow_module_level=True)
+
+try:
+    from .test_board_buses_repro_worker import Worker
+except pytest.skip.Exception as _no_rig:
+    pytest.skip(str(_no_rig), allow_module_level=True)
+
+C6 = 'esp32c6-picsimlab'
+C3 = 'esp32c3-picsimlab'
+CLASSIC = 'esp32-picsimlab'
+PLAIN = {C6: 0x80, C3: 0x80, CLASSIC: 0x100}
+# U1TXD / U1RXD signal ids and the IN_SEL "through the matrix" bit + pad field.
+U1 = {C6: (9, 9, 0x80), C3: (9, 9, 0x40), CLASSIC: (17, 17, 0x80)}
+
+
+@pytest.fixture
+def make(tmp_path, monkeypatch):
+    made: list[Worker] = []
+
+    def _make(machine: str = C6, ledc_wave: bool = False, **kw) -> Worker:
+        if ledc_wave:
+            monkeypatch.setenv('BB_FAKE_LEDC_WAVE', '1')
+        else:
+            monkeypatch.delenv('BB_FAKE_LEDC_WAVE', raising=False)
+        w = Worker(tmp_path, machine=machine, **kw)
+        made.append(w)
+        w.boot()
+        w.guest('matrix', fill=PLAIN[machine], out_sel={})
+        return w
+
+    yield _make
+    for w in made:
+        w.close()
+
+
+def calls(w: Worker, name: str) -> list[list]:
+    return [c[1:] for c in w.guest('calls')['calls'] if c[0] == name]
+
+
+def drive(w: Worker, gpio: int, level: int, output: bool = True) -> None:
+    """The guest makes `gpio` an output (once) and writes `level`."""
+    if output:
+        w.guest('dir', slot=gpio + 1, value=1)
+    w.guest('pin', slot=gpio + 1, value=level)
+
+
+# ── 1. GPIO over a net ───────────────────────────────────────────────────────
+
+def test_start_config_net_relays_inside_the_pin_callback(make):
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[0, 1]]})
+    drive(w, 0, 1)
+    # The `pin` op returns after the callback did; the write is already there.
+    assert [1 + 1, 1] in calls(w, 'set_pin')
+    w.guest('pin', slot=1, value=0)
+    assert calls(w, 'set_pin')[-1] == [2, 0]
+
+
+def test_set_board_nets_command_and_clearing(make):
+    w = make(C6)
+    drive(w, 2, 1)
+    assert calls(w, 'set_pin') == []          # no nets: nothing relayed
+    w.send({'cmd': 'set_board_nets', 'nets': [[2, 3]]})
+    assert w.guest('wait', call=['set_pin', 4, 1])['ok']   # settled at once
+    w.guest('pin', slot=3, value=0)
+    assert calls(w, 'set_pin')[-1] == [4, 0]
+    w.send({'cmd': 'set_board_nets', 'nets': []})
+    w.sync()
+    before = [c for c in calls(w, 'set_pin') if c[0] == 4]
+    w.guest('pin', slot=3, value=1)
+    assert [c for c in calls(w, 'set_pin') if c[0] == 4] == before
+
+
+def test_bus_map_half(make):
+    w = make(CLASSIC)
+    w.send({'cmd': 'bus_map', 'board_nets': [[4, 5]]})
+    w.sync()
+    drive(w, 4, 1)
+    assert [6, 1] in calls(w, 'set_pin')
+
+
+def test_netted_input_still_reported_and_output_edges_reach_the_tab(make):
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[0, 1]]})
+    drive(w, 0, 1)
+    assert w.wait_for(lambda: any(e['pin'] == 0 and e['state'] == 1
+                                  for e in w.events('gpio_change')))
+
+
+# ── 2. UART over a net ───────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('machine', [C6, C3, CLASSIC])
+def test_uart1_tx_pad_netted_to_its_rx_pad_feeds_uart1(make, machine):
+    tx_sig, rx_sig, via_matrix = U1[machine]
+    w = make(machine, bus_map={'spi': [], 'board_nets': [[16, 17]]})
+    w.guest('matrix', out_sel={'16': tx_sig})
+    w.guest('in_sel', in_sel={str(rx_sig): via_matrix | 17})
+    for b in b'OK':
+        w.guest('uart', uart=1, byte=b)
+    assert calls(w, 'uart_receive') == [[1, [ord('O')]], [1, [ord('K')]]]
+
+
+def test_uart_without_a_net_or_matrix_route_feeds_nothing(make):
+    w = make(C6)
+    w.guest('matrix', out_sel={'16': 9})
+    w.guest('in_sel', in_sel={'9': 0x80 | 17})
+    w.guest('uart', uart=1, byte=0x41)
+    assert calls(w, 'uart_receive') == []
+    # Netted, but RX taken from its IO_MUX pad (SIG_IN_SEL clear): not resolvable.
+    w.send({'cmd': 'set_board_nets', 'nets': [[16, 17]]})
+    w.sync()
+    w.guest('in_sel', in_sel={'9': 17})
+    w.guest('uart', uart=1, byte=0x41)
+    assert calls(w, 'uart_receive') == []
+
+
+def test_c3_in_sel_layout_is_five_bits(make):
+    """On the C3 bit 5 is IN_INV and bit 6 SIG_IN_SEL; the C6 word 0x80|17
+    means nothing there."""
+    w = make(C3, bus_map={'spi': [], 'board_nets': [[6, 7]]})
+    w.guest('matrix', out_sel={'6': 9})
+    w.guest('in_sel', in_sel={'9': 0x80 | 7})
+    w.guest('uart', uart=1, byte=0x41)
+    assert calls(w, 'uart_receive') == []
+    w.guest('in_sel', in_sel={'9': 0x40 | 7})
+    w.guest('uart', uart=1, byte=0x42)
+    assert calls(w, 'uart_receive') == [[1, [0x42]]]
+
+
+def test_usj_bytes_never_go_over_a_net(make):
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[16, 17]]})
+    w.guest('matrix', out_sel={'16': 6})
+    w.guest('in_sel', in_sel={'6': 0x80 | 17})
+    w.guest('uart', uart=0x10, byte=0x41)
+    assert calls(w, 'uart_receive') == []
+    w.guest('uart', uart=0, byte=0x41)
+    assert calls(w, 'uart_receive') == [[0, [0x41]]]
+
+
+# ── 3. LEDC waveform pads ────────────────────────────────────────────────────
+
+def test_mask_is_the_netted_pads_when_the_library_has_it(make):
+    w = make(C6, ledc_wave=True, bus_map={'spi': [], 'board_nets': [[2, 3], [16, 17]]})
+    assert calls(w, 'ledc_wave_pads')[-1] == [(1 << 2) | (1 << 3) | (1 << 16) | (1 << 17)]
+    w.send({'cmd': 'set_board_nets', 'nets': []})
+    assert w.guest('wait', call=['ledc_wave_pads', 0])['ok']
+
+
+def test_ledc_edges_on_a_masked_pad_are_relayed_not_reported(make):
+    w = make(C6, ledc_wave=True, bus_map={'spi': [], 'board_nets': [[2, 3]]})
+    w.guest('matrix', out_sel={'2': 0x200 | 0})       # LEDC channel 0 on GPIO2
+    w.guest('dir', slot=3, value=1)
+    for level in (1, 0, 1, 0):
+        w.guest('pin', slot=3, value=level)
+    assert [c for c in calls(w, 'set_pin') if c[0] == 4] == [[4, 1], [4, 0], [4, 1], [4, 0]]
+    w.guest('matrix', out_sel={'2': 0x80})            # back to a plain GPIO
+    w.guest('pin', slot=3, value=1)
+    assert w.wait_for(lambda: any(e['pin'] == 2 for e in w.events('gpio_change')))
+    assert [e['state'] for e in w.events('gpio_change') if e['pin'] == 2] == [1]
+
+
+def test_no_mask_call_without_the_export(make):
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[2, 3]]})
+    assert calls(w, 'ledc_wave_pads') == []

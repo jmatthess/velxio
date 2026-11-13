@@ -185,6 +185,7 @@ except ImportError:
 # 'esp32c6'. Every chip switch in this worker goes through it.
 try:
     from app.services.esp32_signals import chip_family
+    import app.services.esp32_signals as _sigmod
 except ImportError:
     import importlib.util, pathlib, sys as _sys
     _here = pathlib.Path(__file__).parent
@@ -193,21 +194,16 @@ except ImportError:
     _sys.modules['esp32_signals'] = _mod
     _spec.loader.exec_module(_mod)  # type: ignore[union-attr]
     chip_family = _mod.chip_family         # type: ignore[assignment]
+    _sigmod = _mod                         # type: ignore[assignment]
 
 # The RISC-V families (libqemu-riscv32).
 RISCV_FAMILIES = frozenset({'esp32c3', 'esp32c6'})
 
-# GPIO count per family: the identity pinmap's length, which is what
-# picsimlab_wire_gpio iterates. Classic ESP32 GPIO0-39, S3 GPIO0-48 (bank-1
-# named outputs in the widened esp32_gpio model), C3 GPIO0-21, C6 GPIO0-30.
-GPIO_COUNT_BY_FAMILY = {'esp32': 40, 'esp32s3': 49, 'esp32c3': 22, 'esp32c6': 31}
-
-# The UART id QEMU's C6 machine reports for the USB Serial/JTAG controller:
-# picsimlab_uart_tx_event(0x10, byte) for TX, qemu_picsimlab_uart_receive(0x10,
-# ...) for RX. It is the board's main console when the sketch prints through
-# HWCDC (`Serial` on an XIAO_ESP32C6) but it has no pad: its bytes go to the
-# serial monitor only, never to the UART0 TX pad or a chip on the UART table.
-USJ_UART_ID = 0x10
+# Per-family tables and the USB Serial/JTAG uart id live in esp32_signals.py
+# (GPIO_COUNT_BY_FAMILY, RTC_PULL_MAP_BY_FAMILY, USJ_UART_ID).
+GPIO_COUNT_BY_FAMILY = _sigmod.GPIO_COUNT_BY_FAMILY
+RTC_PULL_MAP_BY_FAMILY = _sigmod.RTC_PULL_MAP_BY_FAMILY
+USJ_UART_ID = _sigmod.USJ_UART_ID
 
 # The level of the pads a module's pull resistor is on (board-buses.md, "Pull
 # resistors on a line"): QEMU's injection keeps the last level written, and a
@@ -223,6 +219,19 @@ except ImportError:
     _sys.modules['pad_model'] = _mod
     _spec.loader.exec_module(_mod)  # type: ignore[union-attr]
     _PadModel = _mod.PadModel              # type: ignore[assignment]
+
+# Wires between two pads of this board, relayed here in guest time
+# (board_nets.py, c6-loopback contract item 1).
+try:
+    from app.services.board_nets import BoardNets as _BoardNets
+except ImportError:
+    import importlib.util, pathlib, sys as _sys
+    _here = pathlib.Path(__file__).parent
+    _spec = importlib.util.spec_from_file_location('board_nets', _here / 'board_nets.py')
+    _mod = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
+    _sys.modules['board_nets'] = _mod
+    _spec.loader.exec_module(_mod)  # type: ignore[union-attr]
+    _BoardNets = _mod.BoardNets            # type: ignore[assignment]
 
 # The microSD has no slave of its own here any more (project
 # board-buses-2026-09, F4). It used to be `esp32_sd_slave.SdSpiSlave`, a third
@@ -295,6 +304,40 @@ def _emit(obj: dict) -> None:
             sys.stderr.write(f'[esp32_worker] WARNING: stdout backpressure, '
                              f'{_emit_dropped} events dropped\n')
             sys.stderr.flush()
+
+
+def _notice(code: str, message: str) -> None:
+    """A notice the user must see: a `system` event the tab can badge the
+    board with, and the same text as a serial-monitor line. A capability the
+    library lacks, or a radio the chip has no model of, used to reach the
+    worker's stderr only and the tab showed a silent board."""
+    _emit({'type': 'system', 'event': 'notice', 'code': code, 'message': message})
+    _emit({'type': 'serial_output', 'data': f'[Velxio] {message}\n', 'uart': 0})
+
+
+def c6_capability_notice(machine: str, lib) -> tuple[str, str] | None:
+    """(code, text) for a C6 run on a library that cannot run it fully, else None."""
+    if chip_family(machine) != 'esp32c6':
+        return None
+    rev = lib_c6_revision(lib)
+    if rev == 0:
+        return ('c6-no-machine',
+                'This server\'s QEMU library has no ESP32-C6 machine (velxio_cap_c6 missing): '
+                'the board cannot run here. Rebuild libqemu-riscv32 per docs/BUILD-QEMU.md.')
+    if rev < C6_BUS_REVISION:
+        return ('c6-no-buses',
+                f'This server\'s QEMU library is ESP32-C6 revision {rev}: PWM (LEDC), I2C, SPI and '
+                'RMT/NeoPixel are not modelled, so those parts stay still.')
+    return None
+
+
+def c6_radio_notice(machine: str, wifi_enabled: bool) -> tuple[str, str] | None:
+    """(code, text) when a WiFi/BLE sketch runs on the C6, which has no radio model."""
+    if not wifi_enabled or chip_family(machine) != 'esp32c6':
+        return None
+    return ('c6-no-radio',
+            'No radio model on the ESP32-C6: WiFi and BLE are not emulated, so WiFi.begin() '
+            'and BLE calls will not connect.')
 
 
 def _emit_writer_loop() -> None:
@@ -729,7 +772,13 @@ class RiscvIcountPolicy:
 
 
 # One entry per RISC-V family. The C6 runs the C3's SYSTIMER model, so it
-# starts from the C3 numbers; re-measured values go here and nowhere else.
+# started from the C3 numbers; re-measured values go here and nowhere else.
+# C6 measured 2026-11-13 (libqemu-riscv32 72183438, component-matrix rows,
+# VELXIO_ICOUNT_SHIFT): Arduino DHT22 (Adafruit DHT, 23.4 C / 56.7 %) decodes
+# every frame at off, 2, 3, 4, 5 and 6; Arduino HC-SR04 at 40 cm reads exactly
+# 2320 us at 2-6 and jitters 2440-2550 us (42-43 cm, 26/30 in tolerance) with
+# -icount off; boot to setup() ~0.5 s at every shift. Default 3 kept. The Rust
+# values (off, 6 with a line sensor) are agent Q's earlier C6 measurement.
 RISCV_ICOUNT_POLICY: dict[str, RiscvIcountPolicy] = {
     'esp32c3': RiscvIcountPolicy('C3', ICOUNT_SHIFT_C3, None, ICOUNT_SHIFT_RUST_LINE_SENSORS),
     'esp32c6': RiscvIcountPolicy('C6', ICOUNT_SHIFT_C3, None, ICOUNT_SHIFT_RUST_LINE_SENSORS),
@@ -842,6 +891,27 @@ def lib_has_c6(lib) -> bool:
     return True
 
 
+# The value of `velxio_cap_c6` is the library's C6 revision: 1 = the machine,
+# its interrupts and the USB Serial/JTAG (docs/qemu-patches 0006-0009); 2 = also
+# the LEDC, I2C_EXT0, GPSPI2 and RMT models (0010-0013), so PWM, Wire, SPI and
+# WS2812 reach the tab. The component matrix reads the same number.
+C6_BUS_REVISION = 2
+
+
+def lib_c6_revision(lib) -> int:
+    """`velxio_cap_c6` as an int: 0 when absent, 1 when present but unreadable
+    (a stand-in object rather than a loaded library)."""
+    try:
+        sym = getattr(lib, C6_CAP)
+    except AttributeError:
+        return 0
+    try:
+        return int(ctypes.c_int.in_dll(lib, C6_CAP).value)
+    except (TypeError, ValueError, AttributeError):
+        value = getattr(sym, 'value', 1)
+        return value if isinstance(value, int) and value > 0 else 1
+
+
 def c6_rust_capability_warning(machine: str, firmware_is_rust: bool, lib) -> str | None:
     """The C6 twin of c3_rust_capability_warning: a Rust run on a library
     without `velxio_cap_c6`."""
@@ -856,11 +926,20 @@ def c6_library_warning(machine: str, lib) -> str | None:
     """Any C6 run on a library without `velxio_cap_c6`: it either has no
     esp32c6-picsimlab machine at all (QEMU refuses -M) or predates the
     patches the worker relies on (USB Serial/JTAG output, interrupts)."""
-    if chip_family(machine) != 'esp32c6' or lib_has_c6(lib):
+    if chip_family(machine) != 'esp32c6':
         return None
-    return ('warning: this libqemu-riscv32 lacks ' + C6_CAP + ': it may not carry the '
-            'esp32c6-picsimlab machine, or predates the C6 patches (no USB '
-            'Serial/JTAG output, no interrupts); rebuild it per docs/BUILD-QEMU.md')
+    rev = lib_c6_revision(lib)
+    if rev == 0:
+        return ('warning: this libqemu-riscv32 lacks ' + C6_CAP + ': it may not carry the '
+                'esp32c6-picsimlab machine, or predates the C6 patches (no USB '
+                'Serial/JTAG output, no interrupts); rebuild it per docs/BUILD-QEMU.md')
+    if rev < C6_BUS_REVISION:
+        # Worded without the marker's name: the C6 gate tests read a line naming
+        # it as "the worker warned about the library".
+        return (f'note: this libqemu-riscv32 is C6 revision {rev} (bus models need '
+                f'revision {C6_BUS_REVISION}): no LEDC, I2C, SPI or RMT models, so PWM, Wire, SPI '
+                'and WS2812 on the C6 stay silent; rebuild it with docs/qemu-patches 0010-0013')
+    return None
 
 
 def rust_capability_warning(machine: str, firmware_is_rust: bool, lib) -> str | None:
@@ -1046,6 +1125,10 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         _c6_warning = c6_library_warning(machine, lib)
         if _c6_warning and not _cap_warning:
             _log(_c6_warning)
+        # ... and on the tab, where the user is (review M5/M6).
+        for _n in (c6_capability_notice(machine, lib), c6_radio_notice(machine, wifi_enabled)):
+            if _n:
+                _notice(*_n)
         tmp = tempfile.NamedTemporaryFile(suffix='.bin', delete=False)
         tmp.write(fw_bytes)
         tmp.close()
@@ -1085,7 +1168,13 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
     # machines only for a MicroPython run with a line sensor.
     icount_shift = icount_shift_for_run(machine, wifi_enabled, initial_sensors, firmware_is_upy,
                                         firmware_is_rust)
-    if family in RISCV_FAMILIES:
+    # Measurement override (review m8: the C6 table was measured with it):
+    # VELXIO_ICOUNT_SHIFT=<n> or =off replaces the policy for this run.
+    _forced_shift = os.environ.get('VELXIO_ICOUNT_SHIFT', '').strip().lower()
+    if _forced_shift:
+        icount_shift = None if _forced_shift == 'off' else int(_forced_shift)
+        _log(f'-icount {_forced_shift}: forced by VELXIO_ICOUNT_SHIFT')
+    elif family in RISCV_FAMILIES:
         _log(icount_reason(machine, icount_shift, firmware_is_rust, rust_rule, initial_sensors))
     if icount_shift is not None:
         args_list.extend([b'-icount', str(icount_shift).encode()])
@@ -1238,6 +1327,8 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             ledc_route_signal,
             ledc_duty_slots,
             out_sel_mask,
+            uart_rx_signals,
+            in_sel_field,
         )
     except ImportError:
         import importlib.util as _ilu, pathlib as _pl
@@ -1259,6 +1350,8 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         spi_cs_signals = sys.modules['esp32_signals'].spi_cs_signals
         ledc_route_signal = sys.modules['esp32_signals'].ledc_route_signal
         ledc_duty_slots = sys.modules['esp32_signals'].ledc_duty_slots
+        uart_rx_signals = sys.modules['esp32_signals'].uart_rx_signals
+        in_sel_field = sys.modules['esp32_signals'].in_sel_field
         out_sel_mask = sys.modules['esp32_signals'].out_sel_mask
     _signal_router = SignalRouter()
     # Floats of the LEDC duty table (get_internals(6)) that belong to it: 16 on
@@ -1278,10 +1371,11 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
     # every chip but the C6, whose OEN_SEL bit 9 and OUT_INV_SEL bit 8 sit
     # right above an 8-bit field).
     _sel_mask = out_sel_mask(machine)
+    _sig_gpio_out = _sigmod.sig_gpio_out_idx(machine)  # SIG_GPIO_OUT_IDX, per chip
     # Pads the LEDC routing scan reads. 40 on every chip but the C6, as it has
     # always been; the C6's gpio_out_sel has 31 entries and a read past it
     # would be another block's memory.
-    _route_scan_count = _GPIO_COUNT if family == 'esp32c6' else 40
+    _route_scan_count = _GPIO_COUNT
 
     def _resolve_uart_tx_pad(pad: int) -> int | None:
         """Which UART the guest transmits on through pad `pad` right now.
@@ -1306,6 +1400,60 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         except Exception:  # noqa: BLE001 - an iothread callback never raises
             return None
         return _UART_NOT_ROUTED if unit is None else unit
+
+    def _pad_is_ledc(pad: int) -> bool:
+        """Does the matrix route an LEDC channel to `pad` right now?"""
+        out_sel = _read_out_sel()
+        if out_sel is None or pad < 0 or pad >= _GPIO_COUNT:
+            return False
+        return ledc_route_signal(machine, int(out_sel[pad]) & 0xFF) is not None
+
+    _uart_rx_sig = uart_rx_signals(machine)
+    _in_sel_pad_mask, _in_sel_matrix_bit = in_sel_field(machine)
+    _in_sel_view: list = [None]
+
+    def _uart_rx_unit_on(pad: int) -> int | None:
+        """The UART whose RX the GPIO matrix takes from `pad`, or None."""
+        view = _in_sel_view[0]
+        if view is None:
+            try:
+                ptr = lib.qemu_picsimlab_get_internals(1)   # GPIO_IN_SEL, per signal
+                if not ptr:
+                    return None
+                view = (ctypes.c_uint32 * 256).from_address(ptr)
+            except Exception:  # noqa: BLE001 - called from QEMU callbacks
+                return None
+            _in_sel_view[0] = view
+        for sig, unit in _uart_rx_sig.items():
+            if sig >= 256:
+                continue
+            v = int(view[sig])
+            if v & _in_sel_matrix_bit and (v & _in_sel_pad_mask) == pad:
+                return unit
+        return None
+
+    def _uart_net_feed(uart_id: int, byte_val: int) -> None:
+        """Feed a byte UART `uart_id` transmitted into the UART whose RX pad
+        is wired (same-board net) to the pad its TX leaves on."""
+        out_sel = _read_out_sel()
+        if out_sel is None:
+            return
+        done: set = set()
+        for tx_pad in _board_nets.pads():
+            if tx_pad >= _GPIO_COUNT:
+                continue
+            if _uart_tx_sig.get(int(out_sel[tx_pad]) & _sel_mask) != uart_id:
+                continue
+            for rx_pad in _board_nets.peers(tx_pad):
+                unit = _uart_rx_unit_on(rx_pad)
+                if unit is None or unit in done:
+                    continue
+                done.add(unit)
+                # Called only from the guest's UART TX callback, on QEMU's
+                # thread with the BQL held: uart_receive is safe there and the
+                # lock must never be taken (c6-loopback contract, Q2 answers).
+                buf = (ctypes.c_uint8 * 1)(byte_val & 0xFF)
+                lib.qemu_picsimlab_uart_receive(int(unit), buf, 1)
 
     def _resolve_i2c_bus(sda: int) -> int | None:
         """Which I2C controller the guest routed to pad `sda` right now.
@@ -1422,12 +1570,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         # with INPUT_PULLUP is invisible in muxgpios. Read both and let RTC win
         # for its pads. Map: GPIO -> (rtcio word index, RUE bit, RDE bit), from
         # the esp32 rtc_gpio_desc table (TOUCH_PADn / PDAC / XTAL_32K pads).
-        rtc_map = {
-            0: (0x98 >> 2, 27, 28), 2: (0x9c >> 2, 27, 28), 4: (0x94 >> 2, 27, 28),
-            12: (0xa8 >> 2, 27, 28), 13: (0xa4 >> 2, 27, 28), 14: (0xac >> 2, 27, 28),
-            15: (0xa0 >> 2, 27, 28), 25: (0x84 >> 2, 27, 28), 26: (0x88 >> 2, 27, 28),
-            27: (0xb0 >> 2, 27, 28), 32: (0x8c >> 2, 22, 23), 33: (0x8c >> 2, 27, 28),
-        }
+        rtc_map = RTC_PULL_MAP_BY_FAMILY[family]
         try:
             pulls: dict[int, int] = {}
             iomux_ptr = lib.qemu_picsimlab_get_internals(3)  # QEMU_INTERNAL_IOMUX_GPIOS
@@ -1440,10 +1583,9 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                 for gpio_pin in range(n_gpio):
                     reg = int(mux[gpio_pin])
                     pulls[gpio_pin] = 1 if (reg >> 8) & 1 else (2 if (reg >> 7) & 1 else 0)
-            # The RTC pad map above is the classic ESP32's; the C6 has no
-            # RTC_IO block of that shape (its LP IO pulls are not modelled).
-            rtcio_ptr = (lib.qemu_picsimlab_get_internals(10)  # QEMU_INTERNAL_RTCIO
-                         if family != 'esp32c6' else None)
+            # Only a family with RTC pads in the table asks (only the classic
+            # machine exposes RTC_IO; the others print "Invalid internal").
+            rtcio_ptr = lib.qemu_picsimlab_get_internals(10) if rtc_map else None  # RTCIO
             if rtcio_ptr:
                 rtc = (ctypes.c_uint32 * 256).from_address(rtcio_ptr)
                 for gpio_pin, (idx, ub, db) in rtc_map.items():
@@ -1514,6 +1656,49 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
 
     _pads = _PadModel(_pad_write, on_level=_pad_level_moved,
                       skip=_pad_owned_elsewhere, log=_log)
+
+    # ── Same-board nets (board_nets.py) ──────────────────────────────────────
+    # Pads of this board joined by wires and nothing else, as the tab computes
+    # them (`board_nets`). The guest's pin-out callback relays a level to the
+    # other pads of its net synchronously; the tab no longer relays them.
+    def _net_write(gpio: int, level: int) -> None:
+        lib.qemu_picsimlab_set_pin(gpio + 1, level)
+        _pads.inject(gpio, level)
+        _pad_level_moved(gpio, level)
+
+    _board_nets = _BoardNets(_net_write, _GPIO_COUNT, log=_log)
+
+    # The C6 LEDC can drive its pad in virtual time (velxio_cap_c6 >= 3,
+    # contract item 3), so a pulseIn() on a netted input sees the waveform.
+    # Asked only for the pads of a same-board net; 0 is today's behaviour.
+    _set_ledc_wave_pads = getattr(lib, 'qemu_picsimlab_set_ledc_waveform_pads', None)
+    if _set_ledc_wave_pads is not None:
+        _set_ledc_wave_pads.restype = None
+        _set_ledc_wave_pads.argtypes = [ctypes.c_uint32]
+    _ledc_wave_mask = [0]
+
+    def _apply_board_nets(nets) -> None:
+        """Replace the same-board nets (None leaves them). From the start
+        config or the command loop: under the IO-thread lock, like set_pin (a
+        relayed level can raise a GPIO interrupt into the guest)."""
+        if nets is None:
+            return
+        if _lock_iothread:
+            _lock_iothread(b'esp32_worker.py:board_nets', 0)
+        try:
+            fresh = _board_nets.set_nets(nets)
+            mask = 0
+            for pad in _board_nets.pads():
+                if pad < 32:
+                    mask |= 1 << pad
+            if _set_ledc_wave_pads is not None:
+                if mask != _ledc_wave_mask[0]:
+                    _set_ledc_wave_pads(mask)
+                _ledc_wave_mask[0] = mask
+        finally:
+            if _unlock_iothread:
+                _unlock_iothread()
+        _log(f'[board-nets] {fresh} ledc-waveform-pads=0x{_ledc_wave_mask[0]:x}')
 
     def _apply_pull_map(entries) -> None:
         # From the command loop or the start: under the IO-thread lock, like
@@ -1928,6 +2113,17 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         gpio = int(_PINMAP[slot]) if 1 <= slot <= _GPIO_COUNT else slot
         _pin_state[gpio] = value & 1
         _pads.guest_level(gpio, value)
+        # A wire to another pad of this board: that pad sees the level before
+        # the guest's next instruction (board_nets.py). Called without nets
+        # too: the model keeps every pad's latch, so a net added later is
+        # settled from the level its driver already has.
+        _board_nets.on_output(gpio, value)
+        if _board_nets:
+            # An LEDC waveform edge on a netted pad (contract item 3): relayed
+            # above, but not sent to the tab, which draws the PWM from
+            # `ledc_duty` (1 kHz would be 2000 events a second).
+            if (_ledc_wave_mask[0] >> gpio) & 1 and _pad_is_ledc(gpio):
+                return
         # Matrix keypad: the output latch of one of its wires moved.
         _kp = _keypad_by_gpio.get(gpio)
         if _kp is not None:
@@ -2069,6 +2265,9 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         gpio = int(_PINMAP[slot]) if 1 <= slot <= _GPIO_COUNT else slot
         if direction in (0, 1):
             _pin_dir[gpio] = direction
+            # A pad released to an input takes its net's driver; one that
+            # became an output drives its net (board_nets.py).
+            _board_nets.on_dir(gpio, direction == 1)
             # A released pad goes where a module's pull takes it, before the
             # guest's next read; one the guest drives stops being the host's.
             _pads.guest_dir(gpio, direction == 1)
@@ -2087,6 +2286,11 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         # stays on UART0 (the ROM may print its banner on both).
         if uart_id == USJ_UART_ID:
             return
+        # A TX pad wired to another pad of this board that a UART's RX reads
+        # (Serial1.begin(..., RX=D7, TX=D6) with a D6-D7 jumper): the byte
+        # goes into that RX now, in guest time (contract item 2).
+        if _board_nets:
+            _uart_net_feed(uart_id, byte_val)
         # The custom chips whose RX leg is on the pad THIS controller drives,
         # asked per byte because the guest can move a port to other pads at
         # any time (F6). A chip on no controller hears nothing, as its silicon
@@ -2177,10 +2381,11 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         try:
             sid_lo = signal_id & 0xFF
             routed = ledc_route_signal(machine, sid_lo)
-            # "Plain GPIO" is 0x100 on the classic matrix, SIG_GPIO_OUT_IDX
-            # 128 on the C6, compared on the masked field: IDF sets OEN_SEL
-            # (bit 9), so the C6 reports a plain pad as 0x280.
-            if signal_id == 0x100 or (family == 'esp32c6' and (signal_id & _sel_mask) == 0x80):
+            # "Plain GPIO" is SIG_GPIO_OUT_IDX on the masked field, per chip
+            # (256 on the classic/S3 9-bit field, 128 on the C3/C6): IDF sets
+            # OEN_SEL (bit 9), so the C6 reports a plain pad as 0x280, and a
+            # raw 0x100 there is LEDC channel 0 inverted, not a plain pad.
+            if (signal_id & _sel_mask) == _sig_gpio_out:
                 _signal_router.clear_routing(gpio)
             elif routed is not None:
                 _signal_router.update_routing(gpio, routed)
@@ -3439,6 +3644,8 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
     # And the module pulls, so a pad the guest reads before it ever drives it
     # (a released line from reset) already reads its resistor.
     _apply_pull_map((cfg.get('bus_map') or {}).get('pulls'))
+    # Same-board nets: the contract's top-level key, or the bus map's half.
+    _apply_board_nets(cfg.get('board_nets', (cfg.get('bus_map') or {}).get('board_nets')))
     _emit({'type': 'system', 'event': 'booted'})
     _log(f'QEMU started: machine={machine} firmware={firmware_path}')
     _log(f'QEMU args: {[a.decode() for a in args_list]}')
@@ -3693,6 +3900,12 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             # them as they were.
             if 'pulls' in cmd:
                 _apply_pull_map(cmd.get('pulls') or [])
+            # And the same-board nets. No `board_nets` key leaves them.
+            if 'board_nets' in cmd:
+                _apply_board_nets(cmd.get('board_nets') or [])
+
+        elif c == 'set_board_nets':
+            _apply_board_nets(cmd.get('nets') or [])
 
         elif c == 'bus_attrs':
             # Live inputs of one responder the map put here, between two maps.
