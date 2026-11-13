@@ -36,6 +36,7 @@
  */
 
 import { isPiBoardKind, isStm32BoardKind, type BoardKind } from '../types/board';
+import { isOssEsp32Board } from '../types/esp32Chips';
 import type { Wire } from '../types/wire';
 import { getProBoard } from '../lib/proBoardRegistry';
 import { boardPinToNumber } from '../utils/boardPinMapping';
@@ -227,19 +228,10 @@ function isBrowserSim(boardKind: string): boolean {
 
 function isEsp32Bridge(boardKind: string): boolean {
   return (
-    boardKind === 'esp32' ||
-    boardKind === 'esp32-s3' ||
-    boardKind === 'esp32-devkit-c-v4' ||
-    boardKind === 'esp32-cam' ||
-    boardKind === 'wemos-lolin32-lite' ||
-    boardKind === 'xiao-esp32-s3' ||
-    boardKind === 'arduino-nano-esp32' ||
-    // RISC-V ESP32-C3 family — same Esp32Bridge plumbing, just a
-    // different QEMU binary on the backend (libqemu-riscv32).
-    boardKind === 'esp32-c3' ||
-    boardKind === 'xiao-esp32-c3' ||
-    boardKind === 'xiao-esp32c6' ||
-    boardKind === 'aitewinrobot-esp32c3-supermini' ||
+    // Every OSS ESP32 board, Xtensa or RISC-V — same Esp32Bridge plumbing,
+    // the backend just loads a different QEMU library (types/esp32Chips.ts).
+    isOssEsp32Board(boardKind) ||
+    // Legacy C3 kind aliases from old projects.
     boardKind === 'xiao-c3' ||
     boardKind === 'c3-supermini' ||
     // An overlay ESP32 board (esp32Family) runs through the same bridge,

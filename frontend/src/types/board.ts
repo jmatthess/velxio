@@ -1,4 +1,5 @@
 import { getProBoard } from '../lib/proBoardRegistry';
+import { esp32BoardKindsWhere } from './esp32Chips';
 
 export type BoardKind =
   | 'arduino-uno'
@@ -64,53 +65,23 @@ export function isStm32BoardKind(kind: BoardKind | string): boolean {
 export const BOARD_SUPPORTS_MICROPYTHON = new Set<BoardKind>([
   'raspberry-pi-pico',
   'pi-pico-w',
-  // ESP32 Xtensa (QEMU bridge)
-  'esp32',
-  'esp32-devkit-c-v4',
-  'esp32-cam',
-  'wemos-lolin32-lite',
-  // ESP32-S3 Xtensa (QEMU bridge)
-  'esp32-s3',
-  'xiao-esp32-s3',
-  'arduino-nano-esp32',
-  // ESP32-C3 RISC-V (QEMU bridge)
-  'esp32-c3',
-  'xiao-esp32-c3',
-  'aitewinrobot-esp32c3-supermini',
-  'xiao-esp32c6',
+  // ESP32 family (QEMU bridge): per chip, from types/esp32Chips.ts
+  ...esp32BoardKindsWhere((f) => f.languages.micropython),
 ]);
 
 /** Boards that can run pure ESP-IDF projects (app_main entry point, IDF
  *  APIs only — no Arduino core). The backend compiles them through the same
  *  ESP-IDF toolchain it already uses for ESP32 Arduino sketches, just
  *  without the arduino-esp32 component. ESP32 family only (issue #139). */
-export const BOARD_SUPPORTS_ESPIDF = new Set<BoardKind>([
-  // ESP32 Xtensa (QEMU bridge)
-  'esp32',
-  'esp32-devkit-c-v4',
-  'esp32-cam',
-  'wemos-lolin32-lite',
-  // ESP32-S3 Xtensa (QEMU bridge)
-  'esp32-s3',
-  'xiao-esp32-s3',
-  'arduino-nano-esp32',
-  // ESP32-C3 RISC-V (QEMU bridge)
-  'esp32-c3',
-  'xiao-esp32-c3',
-  'aitewinrobot-esp32c3-supermini',
-  'xiao-esp32c6',
-]);
+export const BOARD_SUPPORTS_ESPIDF = new Set<BoardKind>(
+  esp32BoardKindsWhere((f) => f.languages.espidf),
+);
 
-/** Boards that can build Rust (esp-hal, no_std) projects. Only the simulated
- *  ESP32-C3 family for now: the image is built for the C3 that Velxio emulates
- *  (the same source also targets an ESP32-C6 via a cargo feature, but that chip
- *  is not emulated locally). */
-export const BOARD_SUPPORTS_RUST = new Set<BoardKind>([
-  'esp32-c3',
-  'xiao-esp32-c3',
-  'aitewinrobot-esp32c3-supermini',
-  'xiao-esp32c6',
-]);
+/** Boards that can build Rust (esp-hal, no_std) projects: the RISC-V chips
+ *  whose family entry says so (ESP32-C3, ESP32-C6). */
+export const BOARD_SUPPORTS_RUST = new Set<BoardKind>(
+  esp32BoardKindsWhere((f) => f.languages.rust),
+);
 
 /**
  * True when `kind` can run `mode`. Arduino is the baseline (a board with no

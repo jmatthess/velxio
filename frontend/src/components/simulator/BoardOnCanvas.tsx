@@ -17,6 +17,7 @@ import { RaspberryPi3 } from '../velxio-components/RaspberryPi3';
 import { RaspberryPi4 } from '../velxio-components/RaspberryPi4';
 import { RaspberryPi5 } from '../velxio-components/RaspberryPi5';
 import { Esp32 } from '../velxio-components/Esp32';
+import { isOssEsp32Board } from '../../types/esp32Chips';
 import { Attiny85 } from '../velxio-components/Attiny85';
 import { PiPicoW } from '../velxio-components/PiPicoW';
 import {
@@ -120,6 +121,11 @@ export const BoardOnCanvas = ({
         style: { position: 'absolute', left: x, top: y },
       });
     }
+    // Every OSS ESP32 board is one Web Component (velxio-esp32) that picks its
+    // art and pinout by kind (types/esp32Chips.ts lists the kinds).
+    if (isOssEsp32Board(boardKind)) {
+      return <Esp32 id={id} x={x} y={y} boardKind={boardKind} onboardLeds={onboardLeds} />;
+    }
     switch (boardKind) {
       case 'arduino-uno':
         return <ArduinoUno id={id} x={x} y={y} led13={led13} />;
@@ -154,18 +160,6 @@ export const BoardOnCanvas = ({
         return <RaspberryPi4 id={id} x={x} y={y} />;
       case 'raspberry-pi-5':
         return <RaspberryPi5 id={id} x={x} y={y} />;
-      case 'esp32':
-      case 'esp32-devkit-c-v4':
-      case 'esp32-cam':
-      case 'wemos-lolin32-lite':
-      case 'esp32-s3':
-      case 'xiao-esp32-s3':
-      case 'arduino-nano-esp32':
-      case 'esp32-c3':
-      case 'xiao-esp32-c3':
-      case 'aitewinrobot-esp32c3-supermini':
-      case 'xiao-esp32c6':
-        return <Esp32 id={id} x={x} y={y} boardKind={boardKind} onboardLeds={onboardLeds} />;
       case 'stm32-bluepill':
         return <Stm32BluePill id={id} x={x} y={y} />;
       case 'stm32-blackpill':

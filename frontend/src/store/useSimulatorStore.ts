@@ -95,6 +95,13 @@ import { SINGLE_WIRE_SENSOR_MODELS } from '../simulation/sensorModels';
 import type { LineSupport } from '../simulation/line/LineHost';
 import { traceBoardGpio } from '../simulation/PinTrace';
 import {
+  ESP32_FAMILY,
+  esp32FamilySpec,
+  esp32SpecForBoard,
+  isMonitorUart,
+  isOssEsp32Board,
+} from '../types/esp32Chips';
+import {
   attachSpiDevice,
   busRegistry,
   createStoreNetResolver,
@@ -125,9 +132,6 @@ import {
 // the host must not touch. Used here to pre-register them in the start_esp32
 // payload so the worker has them before the firmware runs.
 const SENSOR_COMPONENT_MAP = SINGLE_WIRE_SENSOR_MODELS;
-
-/** Classic ESP32 ADC2 channel → GPIO (soc/adc_channel.h): ch0..9. */
-const ESP32_ADC2_GPIO = [4, 0, 2, 15, 13, 12, 14, 27, 25, 26];
 
 // ── I2C sensor pre-registration ───────────────────────────────────────────────
 // An I2C sensor's worker record is keyed by a slot of its own component
@@ -698,30 +702,14 @@ export class Esp32BridgeShim {
   private adcChannelForPin(pin: number): number {
     const b = this.bridge as unknown as { adcChannelForGpio?: (gpio: number) => number };
     if (typeof b.adcChannelForGpio === 'function') return b.adcChannelForGpio(pin);
-    const kind = this.bridge.boardKind as string;
-    if (kind === 'esp32-s3' || kind === 'xiao-esp32-s3' || kind === 'arduino-nano-esp32') {
-      if (pin >= 1 && pin <= 10) return pin - 1;
-      if (pin >= 11 && pin <= 20) return 10 + (pin - 11);
-      return -1;
-    }
-    if (
-      kind === 'esp32-c3' ||
-      kind === 'xiao-esp32-c3' ||
-      kind === 'aitewinrobot-esp32c3-supermini'
-    ) {
-      return pin >= 0 && pin <= 5 ? pin : -1;
-    }
-    if (kind === 'xiao-esp32c6') return pin >= 0 && pin <= 6 ? pin : -1; // ADC1 CH0-6 on GPIO0-6
-    if (pin >= 36 && pin <= 39) return pin - 36; // GPIO 36→CH0 … 39→CH3
-    if (pin >= 32 && pin <= 35) return pin - 28; // GPIO 32→CH4 … 35→CH7
-    // Classic ESP32 ADC2: GPIO4/0/2/15/13/12/14/27/25/26 → ch0..9, answered as
-    // 10 + ch (channels ≥ 10 are the second unit, the same convention the S3
-    // map above uses for GPIO11-20). Until 2026-10-29 these pins answered -1,
-    // so setAdcVoltage dropped the value and analogRead() read 0 on every
-    // engine: a pH probe on GPIO27 and an NTC on GPIO26 printed pH 0.0 / -90 C.
-    const adc2 = ESP32_ADC2_GPIO.indexOf(pin);
-    if (adc2 >= 0) return 10 + adc2;
-    return -1;
+    // Per chip (types/esp32Chips.ts). The classic ESP32's ADC2 pads
+    // (GPIO4/0/2/15/13/12/14/27/25/26) answer 10 + ch, the same convention the
+    // S3 map uses for GPIO11-20. Until 2026-10-29 they answered -1, so
+    // setAdcVoltage dropped the value and analogRead() read 0 on every engine:
+    // a pH probe on GPIO27 and an NTC on GPIO26 printed pH 0.0 / -90 C.
+    // A kind with no table entry (overlay board) keeps the classic map.
+    const spec = esp32SpecForBoard(this.bridge.boardKind) ?? ESP32_FAMILY.esp32;
+    return spec.adcChannelForGpio(pin);
   }
 
   setAdcVoltage(pin: number, voltage: number): boolean {
@@ -1517,28 +1505,12 @@ export const setBoardWifiStatus = (id: string, ws: WifiStatus) =>
     boards: s.boards.map((b) => (b.id === id ? { ...b, wifiStatus: ws } : b)),
   }));
 
-// Xtensa-based ESP32 boards — use QEMU bridge (backend)
-const ESP32_KINDS = new Set<BoardKind>([
-  'esp32',
-  'esp32-devkit-c-v4',
-  'esp32-cam',
-  'wemos-lolin32-lite',
-  'esp32-s3',
-  'xiao-esp32-s3',
-  'arduino-nano-esp32',
-]);
-
-// RISC-V ESP32 boards — also use QEMU bridge (qemu-system-riscv32 -M esp32c3)
-// The browser-side Esp32C3Simulator cannot handle the 150+ ROM functions ESP-IDF needs.
-const ESP32_RISCV_KINDS = new Set<BoardKind>([
-  'esp32-c3',
-  'xiao-esp32-c3',
-  'aitewinrobot-esp32c3-supermini',
-  'xiao-esp32c6',
-]);
-
+// ESP32 boards (Xtensa and RISC-V) all use the QEMU bridge (backend); the
+// RISC-V ones run qemu-system-riscv32. The browser-side Esp32C3Simulator
+// cannot handle the 150+ ROM functions ESP-IDF needs. Which kinds, and which
+// chip each carries, is the table in types/esp32Chips.ts.
 function isEsp32Kind(kind: BoardKind): boolean {
-  if (ESP32_KINDS.has(kind) || ESP32_RISCV_KINDS.has(kind)) return true;
+  if (isOssEsp32Board(kind)) return true;
   // Overlay-registered ESP32-class boards route through the same bridge path.
   return getProBoard(kind)?.esp32Family !== undefined;
 }
@@ -1572,8 +1544,8 @@ export function sketchUsesWifi(files: Array<{ content: string }>): boolean {
 }
 
 function isRiscVEsp32Kind(kind: BoardKind): boolean {
-  const fam = getProBoard(kind)?.esp32Family;
-  return ESP32_RISCV_KINDS.has(kind) || fam === 'esp32-c3' || fam === 'esp32-c6';
+  if (esp32SpecForBoard(kind)?.riscv) return true;
+  return esp32FamilySpec(getProBoard(kind)?.esp32Family)?.riscv ?? false;
 }
 
 // ── Component type ────────────────────────────────────────────────────────
@@ -2169,7 +2141,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
     // UART0 only, as in setBoardType: a bridge that names another UART is
     // talking to a peripheral on the header, not to the console.
     const serialCallback = (ch: string, uart?: number) => {
-      if (!uart || uart === 0x10) appendSerial(id, ch); // 0x10 = ESP32-C6 USB-Serial-JTAG
+      if (isMonitorUart(uart)) appendSerial(id, ch); // UART0, or a console uart (C6 USJ)
     };
 
     if (isPiBoardKind(boardKind)) {
@@ -2430,10 +2402,13 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
     // UART0 only, as in setBoardType: a bridge that names another UART is
     // talking to a peripheral on the header, not to the console.
     const serialCallback = (ch: string, uart?: number) => {
-      if (!uart || uart === 0x10) appendSerial(id, ch); // 0x10 = ESP32-C6 USB-Serial-JTAG
+      if (isMonitorUart(uart)) appendSerial(id, ch); // UART0, or a console uart (C6 USJ)
     };
     const bridge = createEsp32Bridge(id, boardKind);
     bridge.onSerialData = serialCallback;
+    // A capability notice (e.g. no C6 machine in this server's QEMU): the
+    // bridge printed it on the monitor; make sure the monitor is open.
+    bridge.onNotice = () => set({ serialMonitorOpen: true });
     bridge.onError = (message: string) => {
       // Surface backend/worker errors in the Serial Monitor so the user sees
       // a clear reason instead of a board that silently never boots. The
@@ -3972,13 +3947,14 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       // Interconnect still sees every byte with its UART number and routes
       // it to a wired board; parts listen on the UART TX bus.
       const serialCallback = (ch: string, uart?: number) => {
-        if (!uart || uart === 0x10) appendSerial(boardId, ch); // 0x10 = ESP32-C6 USB-Serial-JTAG
+        if (isMonitorUart(uart)) appendSerial(boardId, ch); // UART0, or a console uart (C6 USJ)
       };
 
       if (isEsp32Kind(type as BoardKind)) {
         // ESP32: use bridge, not AVR simulator
         const bridge = createEsp32Bridge(boardId, type as BoardKind);
         bridge.onSerialData = serialCallback;
+        bridge.onNotice = () => set({ serialMonitorOpen: true });
         bridge.onPinChange = (gpioPin, state) => {
           const boardPm = pinManagerMap.get(boardId);
           if (boardPm) boardPm.triggerPinChange(gpioPin, state, 'mcu');
@@ -4119,13 +4095,14 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       // Interconnect still sees every byte with its UART number and routes
       // it to a wired board; parts listen on the UART TX bus.
       const serialCallback = (ch: string, uart?: number) => {
-        if (!uart || uart === 0x10) appendSerial(boardId, ch); // 0x10 = ESP32-C6 USB-Serial-JTAG
+        if (isMonitorUart(uart)) appendSerial(boardId, ch); // UART0, or a console uart (C6 USJ)
       };
 
       if (isEsp32Kind(boardType as BoardKind)) {
         // ESP32: create bridge + shim (same as setBoardType)
         const bridge = createEsp32Bridge(boardId, boardType as BoardKind);
         bridge.onSerialData = serialCallback;
+        bridge.onNotice = () => set({ serialMonitorOpen: true });
         bridge.onPinChange = (gpioPin, state) => {
           const boardPm = pinManagerMap.get(boardId);
           if (boardPm) boardPm.triggerPinChange(gpioPin, state, 'mcu');

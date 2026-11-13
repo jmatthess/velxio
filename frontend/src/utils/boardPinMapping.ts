@@ -1,4 +1,5 @@
 import { getProBoard } from '../lib/proBoardRegistry';
+import { ESP32_BOARD_KINDS, esp32BoardSpec } from '../types/esp32Chips';
 /**
  * Board Pin Mapping Utility
  *
@@ -286,17 +287,7 @@ export const BOARD_COMPONENT_IDS = [
   'raspberry-pi-5',
   'raspberry-pi-pico',
   'pi-pico-w',
-  'esp32',
-  'esp32-devkit-c-v4',
-  'esp32-cam',
-  'wemos-lolin32-lite',
-  'esp32-s3',
-  'xiao-esp32-s3',
-  'arduino-nano-esp32',
-  'esp32-c3',
-  'xiao-esp32-c3',
-  'xiao-esp32c6',
-  'aitewinrobot-esp32c3-supermini',
+  ...ESP32_BOARD_KINDS,
   'stm32-bluepill',
   'stm32-blackpill',
   'stm32-bluepill-f103cb',
@@ -546,43 +537,12 @@ export function boardPinToNumber(boardId: string, pinName: string): number | nul
     return null;
   }
 
-  if (boardId === 'xiao-esp32c6') {
+  // ESP32 boards whose header is a plain silkscreen → GPIO table
+  // (XIAO ESP32-C3, XIAO ESP32-C6): types/esp32Chips.ts pinAliases.
+  const esp32Aliases = esp32BoardSpec(boardId)?.pinAliases;
+  if (esp32Aliases) {
     if (POWER_PAD_RE.test(pinName)) return -1;
-    const XIAO_C6_MAP: Record<string, number> = {
-      D0: 0,
-      D1: 1,
-      D2: 2,
-      D3: 21,
-      D4: 22,
-      D5: 23,
-      D6: 16,
-      D7: 17,
-      D8: 19,
-      D9: 20,
-      D10: 18,
-    };
-    if (pinName in XIAO_C6_MAP) return XIAO_C6_MAP[pinName];
-    const num = parseInt(pinName, 10);
-    if (!isNaN(num)) return num;
-    return null;
-  }
-
-  if (boardId === 'xiao-esp32-c3') {
-    if (POWER_PAD_RE.test(pinName)) return -1;
-    const XIAO_C3_MAP: Record<string, number> = {
-      D0: 2,
-      D1: 3,
-      D2: 4,
-      D3: 5,
-      D4: 6,
-      D5: 7,
-      D6: 21,
-      D7: 20,
-      D8: 8,
-      D9: 9,
-      D10: 10,
-    };
-    if (pinName in XIAO_C3_MAP) return XIAO_C3_MAP[pinName];
+    if (pinName in esp32Aliases) return esp32Aliases[pinName];
     const num = parseInt(pinName, 10);
     if (!isNaN(num)) return num;
     return null;

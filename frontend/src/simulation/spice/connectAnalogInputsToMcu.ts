@@ -42,6 +42,7 @@ import type { BoardKind } from '../../types/board';
 import { interpolateAt } from './waveformStats';
 import { boardPinToNumber } from '../../utils/boardPinMapping';
 import { getProBoard } from '../../lib/proBoardRegistry';
+import { isOssEsp32Board } from '../../types/esp32Chips';
 
 // Which Arduino-style pin name maps to which ADC channel, per board.
 function adcRange(
@@ -182,9 +183,7 @@ function adcPinsFor(kind: BoardKind): Array<{ pinName: string; channel: number }
  * legacy per-kind converters (their sims expect Arduino pin numbers, not
  * GPIOs — e.g. uno 'A0' -> 14). */
 function gpioForBoardPin(kind: BoardKind, pinName: string, channel: number): number {
-  if (kind === 'esp32' || kind.startsWith('esp32') || kind.startsWith('xiao-esp32')
-      || kind === 'arduino-nano-esp32' || kind === 'wemos-lolin32-lite'
-      || kind === 'aitewinrobot-esp32c3-supermini') {
+  if (isOssEsp32Board(kind) || kind.startsWith('esp32') || kind.startsWith('xiao-esp32')) {
     const n = boardPinToNumber(kind, pinName);
     if (n != null && n >= 0) return n;
   }

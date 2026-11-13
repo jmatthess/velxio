@@ -35,6 +35,7 @@ import { loadExample } from '../../utils/loadExample';
 import type { ExampleProject } from '../../data/examples';
 import { ExampleThumbnail } from '../examples/ExampleThumbnail';
 import { trackSelectBoard } from '../../utils/analytics';
+import { boardMachineIssue, useQemuCapabilities } from '../../services/qemuCapabilities';
 import './NewProjectDialog.css';
 
 interface NewProjectDialogProps {
@@ -52,7 +53,7 @@ const BOARD_BLURBS: Record<string, string> = {
   'esp32-cam': 'ESP32 + OV2640 camera, streams to LCD (QEMU)',
   'xiao-esp32-s3': 'Seeed XIAO tiny form, 8MB flash+PSRAM (QEMU)',
   'xiao-esp32-c3': 'Seeed XIAO ESP32-C3 mini board (QEMU)',
-  'xiao-esp32c6': 'Seeed XIAO ESP32-C6, RISC-V, WiFi 6+BLE (QEMU)',
+  'xiao-esp32c6': 'Seeed XIAO ESP32-C6, RISC-V; radio not simulated (QEMU)',
   'stm32-bluepill': 'STM32F103C8 Cortex-M3, 64KB flash, 37 GPIO (QEMU)',
   'stm32-blackpill': 'STM32F411CE Cortex-M4, 512KB flash, 50 GPIO (QEMU)',
   'stm32-bluepill-f103cb': 'STM32F103CB Cortex-M3, 128KB flash, 37 GPIO (QEMU)',
@@ -326,6 +327,9 @@ export const NewProjectDialog: React.FC<NewProjectDialogProps> = ({ isOpen, onCl
     getProBoardsVersion,
   );
 
+  // Boards this server's QEMU cannot run get a badge (review M5).
+  const qemuCaps = useQemuCapabilities();
+
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const sections = useMemo(() => buildStarterSections(listProBoards()), [proBoardsVersion]);
 
@@ -396,10 +400,12 @@ export const NewProjectDialog: React.FC<NewProjectDialogProps> = ({ isOpen, onCl
                 <div className="new-project-grid">
                   {section.entries.map(({ kind, blurb }) => {
                     const label = BOARD_KIND_LABELS[kind as BoardKind] ?? kind;
+                    const machineIssue = boardMachineIssue(qemuCaps, kind);
                     return (
                       <button
                         key={kind}
-                        className="new-project-card"
+                        className={`new-project-card${machineIssue ? ' new-project-card-unavailable' : ''}`}
+                        title={machineIssue ?? undefined}
                         onClick={() => handleSelect(kind)}
                       >
                         <span className="new-project-card-thumb">
@@ -410,6 +416,11 @@ export const NewProjectDialog: React.FC<NewProjectDialogProps> = ({ isOpen, onCl
                           />
                         </span>
                         {isProBoardKind(kind) && <ProPill />}
+                        {machineIssue && (
+                          <span className="new-project-noqemu" title={machineIssue}>
+                            NO QEMU
+                          </span>
+                        )}
                         <span className="new-project-card-info">
                           <span className="new-project-card-name">{label}</span>
                           <span className="new-project-card-desc">{blurb}</span>

@@ -185,3 +185,22 @@
   color: var(--wb-12);
   border-color: var(--wb-9);
 }
+
+/* A board this server's QEMU cannot run (GET /api/simulation/capabilities). */
+.new-project-card-unavailable {
+  opacity: 0.6;
+}
+
+.new-project-noqemu {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 1;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  color: var(--wb-12);
+  background: var(--wb-7);
+}

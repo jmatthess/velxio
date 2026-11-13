@@ -50,30 +50,32 @@ import { withHostClock } from './parts/hostClock';
 import type { LineSupport } from './line/LineHost';
 import { recordPartGap } from './line/requestLine';
 import { generateUUID } from '../utils/uuid';
+import {
+  ESP32_FAMILY,
+  USJ_UART_ID,
+  isEsp32FamilyName,
+  ossEsp32Family,
+  type Esp32Family,
+} from '../types/esp32Chips';
 
 /**
- * Map any ESP32-family board kind to the 3 base QEMU machine types understood
- * by the backend esp_qemu_manager.
+ * Map any ESP32-family board kind to the base QEMU board type understood by
+ * the backend esp_qemu_manager (ESP32_FAMILY[family].qemuBoardType).
  */
-export function toQemuBoardType(kind: BoardKind): 'esp32' | 'esp32-s3' | 'esp32-c3' | 'esp32-c6' {
+export function toQemuBoardType(kind: BoardKind): Esp32Family {
   // Overlay-registered boards carry their base chip in the registry.
   const proFam = getProBoard(kind)?.esp32Family;
-  // Chips with NO QEMU machine anywhere (backend esp_qemu_manager knows
-  // esp32/s3/c3 only; c6 is at least mapped): reaching this bridge means the
-  // JS engine was skipped for a chip that has no other path — fail loudly
-  // instead of booting the wrong machine and wedging on the first register.
+  // Chips with NO QEMU machine anywhere (no ESP32_FAMILY entry): reaching
+  // this bridge means the JS engine was skipped for a chip that has no other
+  // path — fail loudly instead of booting the wrong machine and wedging on
+  // the first register.
   if (proFam === 'esp32-p4' || proFam === 'esp32-c5') {
     throw new Error(
       `${kind}: the ${proFam} has no QEMU machine - it runs only on its in-browser engine`,
     );
   }
   if (proFam) return proFam;
-  if (kind === 'esp32-s3' || kind === 'xiao-esp32-s3' || kind === 'arduino-nano-esp32')
-    return 'esp32-s3';
-  if (kind === 'xiao-esp32c6') return 'esp32-c6';
-  if (kind === 'esp32-c3' || kind === 'xiao-esp32-c3' || kind === 'aitewinrobot-esp32c3-supermini')
-    return 'esp32-c3';
-  return 'esp32'; // esp32, esp32-devkit-c-v4, esp32-cam, wemos-lolin32-lite
+  return ESP32_FAMILY[ossEsp32Family(kind) ?? 'esp32'].qemuBoardType;
 }
 
 /**
@@ -202,7 +204,7 @@ export interface ChipFramebufferFrame {
 
 export class Esp32Bridge {
   /** Backend uart id for the USB-Serial-JTAG console (ESP32-C6). */
-  static readonly USB_SERIAL_JTAG_UART = 0x10;
+  static readonly USB_SERIAL_JTAG_UART = USJ_UART_ID;
   readonly boardId: string;
   readonly boardKind: BoardKind;
 
@@ -335,6 +337,10 @@ export class Esp32Bridge {
   onDisconnected: (() => void) | null = null;
   onError: ((msg: string) => void) | null = null;
   onSystemEvent: ((event: string, data: Record<string, unknown>) => void) | null = null;
+  /** A worker `system` notice (code, message) the user must see (review M5/M6). */
+  onNotice: ((code: string, message: string) => void) | null = null;
+  /** Serial copies of notices still to arrive (dropped, already shown). */
+  private _pendingNoticeEchoes = new Set<string>();
   onCrash: ((data: Record<string, unknown>) => void) | null = null;
   onWifiStatus: ((status: WifiStatus) => void) | null = null;
   onBleStatus: ((status: BleStatus) => void) | null = null;
@@ -377,22 +383,12 @@ export class Esp32Bridge {
    * explicitly remaps via `Serial.setPins()`.
    */
   private uart0TxPin(): number {
-    switch (this.boardKind) {
-      case 'esp32-s3':
-      case 'xiao-esp32-s3':
-      case 'arduino-nano-esp32':
-        return 43;
-      case 'esp32-c6':
-      case 'xiao-esp32c6':
-        return 16; // U0TXD default on the C6 (silkscreen TX on the DevKitC-1)
-      case 'esp32-c3':
-      case 'xiao-esp32-c3':
-      case 'aitewinrobot-esp32c3-supermini':
-        return 21;
-      default:
-        // esp32, esp32-devkit-c-v4, esp32-cam, wemos-lolin32-lite, …
-        return 1;
-    }
+    // The board's chip; a bridge built for a bare family name ('esp32-c6')
+    // answers for that family. Overlay kinds default to the classic ESP32.
+    const family =
+      ossEsp32Family(this.boardKind) ??
+      (isEsp32FamilyName(this.boardKind) ? this.boardKind : 'esp32');
+    return ESP32_FAMILY[family].uart0TxGpio;
   }
 
   /**
@@ -514,6 +510,9 @@ export class Esp32Bridge {
         case 'serial_output': {
           const text = (msg.data.data as string) ?? '';
           const uart = msg.data.uart as number | undefined;
+          // The worker's serial copy of a notice already shown above: not
+          // guest output, so no monitor echo, waveform or part feed.
+          if (!uart && this._pendingNoticeEchoes.delete(text)) break;
           // What the console shows can be narrower than what the wire carried:
           // a MicroPython upload filters its own protocol out (see below). The
           // waveform below still gets every byte — they really were on the pin.
@@ -700,6 +699,19 @@ export class Esp32Bridge {
         }
         case 'system': {
           const evt = msg.data.event as string;
+          // A capability notice from the worker (no C6 machine in the
+          // library, C6 without buses, no radio model): shown on the monitor
+          // whatever the console filter (a MicroPython run on a C6 drops
+          // UART0, where the worker's own copy of the line arrives).
+          if (evt === 'notice') {
+            const message = String(msg.data.message ?? '');
+            if (message) {
+              this._pendingNoticeEchoes.add(`[Velxio] ${message}\n`);
+              if (this.onSerialData) for (const ch of `[Velxio] ${message}\r\n`) this.onSerialData(ch, 0);
+              this.onNotice?.(String(msg.data.code ?? ''), message);
+            }
+            break;
+          }
           // Before the log line: a card write is a sector of base64 per event.
           if (evt === 'bus_blob') {
             const b64 = typeof msg.data.data === 'string' ? msg.data.data : '';
@@ -870,7 +882,7 @@ export class Esp32Bridge {
   /** True when the emulated chip has a USB-Serial-JTAG console (the C6). */
   hasUsbSerialJtag(): boolean {
     try {
-      return toQemuBoardType(this.boardKind) === 'esp32-c6';
+      return ESP32_FAMILY[toQemuBoardType(this.boardKind)]?.hasUsbSerialJtag ?? false;
     } catch {
       return false;
     }
@@ -954,8 +966,8 @@ export class Esp32Bridge {
    * number is translated at the one place it leaves the tab.
    */
   private workerAdcSlot(channel: number): number {
-    if (toQemuBoardType(this.boardKind) !== 'esp32') return channel; // the S3 stub takes 10-19 as is
-    return channel >= 10 ? 8 + (channel - 10) : channel;
+    const spec = ESP32_FAMILY[toQemuBoardType(this.boardKind)];
+    return spec ? spec.workerAdcSlot(channel) : channel;
   }
 
   /** Set an ADC channel voltage (millivolts, 0–3300) */

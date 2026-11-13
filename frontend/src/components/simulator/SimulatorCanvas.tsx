@@ -8,6 +8,7 @@ import {
 } from '../../store/useSimulatorStore';
 import { attachOnboardLeds, sameLedVisual } from '../../simulation/onboardLeds';
 import type { BoardLedVisuals } from '../../types/board';
+import { isOssEsp32Board } from '../../types/esp32Chips';
 import {
   getBoardBuiltins,
   getProBoard,
@@ -164,19 +165,9 @@ function carrySeatedBoards(
   }
 }
 
-/** Check if a board kind is an ESP32-family board. */
+/** Check if a board kind is an ESP32-family board (types/esp32Chips.ts). */
 function isEsp32Kind(kind: BoardKind): boolean {
-  return (
-    kind.startsWith('esp32') ||
-    kind === 'xiao-esp32-s3' ||
-    kind === 'xiao-esp32-c3' ||
-    kind === 'xiao-esp32c6' ||
-    kind === 'arduino-nano-esp32' ||
-    kind === 'aitewinrobot-esp32c3-supermini' ||
-    kind === 'esp32-cam' ||
-    kind === 'wemos-lolin32-lite' ||
-    kind === 'esp32-devkit-c-v4'
-  );
+  return kind.startsWith('esp32') || isOssEsp32Board(kind);
 }
 
 interface SimulatorCanvasProps {

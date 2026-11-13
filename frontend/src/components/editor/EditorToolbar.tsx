@@ -14,6 +14,7 @@ import { type VerificationResult } from '../../simulation/verify/circuitVerifier
 import { verifyCircuitFromStore } from '../../simulation/verify/verifyFromStore';
 import { CircuitVerificationModal } from '../simulator/CircuitVerificationModal';
 import type { BoardKind, LanguageMode } from '../../types/board';
+import { isOssEsp32Board } from '../../types/esp32Chips';
 import { BOARD_KIND_FQBN, BOARD_SUPPORTS_ESPIDF, BOARD_SUPPORTS_MICROPYTHON, BOARD_SUPPORTS_RUST, fqbnForLanguage, isKnownBoardKind, isPiBoardKind, boardDisplayName } from '../../types/board';
 import { compileCode } from '../../services/compilation';
 import { compileOptionsForBoard } from '../../utils/boardCompile';
@@ -92,20 +93,7 @@ function clearAllChipDrives(): void {
  */
 function isQemuBoardKind(kind: BoardKind | undefined): boolean {
   if (!kind) return false;
-  return (
-    isPiBoardKind(kind) ||
-    kind === 'esp32' ||
-    kind === 'esp32-s3' ||
-    kind === 'esp32-cam' ||
-    kind === 'esp32-c3' ||
-    kind === 'esp32-devkit-c-v4' ||
-    kind === 'wemos-lolin32-lite' ||
-    kind === 'xiao-esp32-s3' ||
-    kind === 'arduino-nano-esp32' ||
-    kind === 'xiao-esp32-c3' ||
-    kind === 'xiao-esp32c6' ||
-    kind === 'aitewinrobot-esp32c3-supermini'
-  );
+  return isPiBoardKind(kind) || isOssEsp32Board(kind);
 }
 
 interface EditorToolbarProps {
