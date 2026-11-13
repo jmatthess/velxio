@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From bb4e195b107b849239f36544859696317994dfa6 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 17:42:46 +0000
-Subject: [PATCH 11/23] hw/misc/esp32c6_ledc: LEDC for esp32c6-picsimlab
+Subject: [PATCH 11/25] hw/misc/esp32c6_ledc: LEDC for esp32c6-picsimlab
 
 The ESP32-C6 LEDC (low-speed, 6 channels, 4 timers) at 0x60007000 on
 interrupt source 45, per ESP-IDF v5.5 soc/esp32c6 ledc_reg.h. It is a new

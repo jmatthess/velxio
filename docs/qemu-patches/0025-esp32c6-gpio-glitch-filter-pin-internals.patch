@@ -1,0 +1,230 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
+from 83a944ce + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From d64c4f2e1eefa5dc8711cf8681ff8995eeaf75f6 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <velxio@localhost>
+Date: Fri, 13 Nov 2026 10:31:50 +0000
+Subject: [PATCH 25/25] esp32c6: GPIO_EXT flex glitch filters on host input, GPIO_PIN
+ internals
+
+From the real XIAO ESP32-C6 measurements (characterise/gpio_electrical):
+
+ - GPIO_EXT GLITCH_FILTER_CH0..7 (0x60091F30), which IDF's
+   gpio_new_flex_glitch_filter() programs, were not modelled, so every
+   pulse passed. A channel now filters the input of its INPUT_IO_NUM pad: a
+   level the host drives (set_pin) reaches the pad's input (matrix, GPIO
+   interrupts) only once it has lasted WINDOW_THRES + 1 IO_MUX clock cycles
+   (80 MHz); a shorter pulse is dropped. WINDOW_WIDTH is stored, not
+   modelled (for an isolated pulse the threshold decides). Measured with
+   LEDC pulses on a D2-D3 jumper, 1000 pulses each, as on the chip:
+   97 ns passes a 50 ns threshold and is blocked by 150 / 300 ns; 195 ns
+   passes 150 ns and is blocked by 300 ns; 488 ns and longer pass all.
+   The IO_MUX pin filter (FILTER_EN, 2 clocks) passes these on the chip and
+   is left unmodelled.
+ - get_internals(9) returns the GPIO_PINn registers (uint32_t[31]), so the
+   host can read PAD_DRIVER (bit 2, open drain) and treat an open-drain 1 as
+   released: a wired-AND across a jumper is resolved by the host's nets.
+ - velxio_cap_c6 = 4: the UART line decode (previous patch), these filters
+   and get_internals(9).
+---
+ hw/riscv/esp32c6_picsimlab.c | 134 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 131 insertions(+), 3 deletions(-)
+
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 6eaba89..8567981 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -33,6 +33,7 @@
+ #include "hw/riscv/boot.h"
+ #include "sysemu/sysemu.h"
+ #include "sysemu/cpu-timers.h"
++#include "hw/core/cpu.h"
+ #include "sysemu/runstate.h"
+ #include "sysemu/reset.h"
+ #include "sysemu/block-backend.h"
+@@ -96,9 +97,12 @@
+  * machine (GPIO with interrupts and pad pulls, INTR_STATUS, the USB-Serial-
+  * JTAG CDC port on uart id 0x10). The value is the marker's revision:
+  * 2 adds LEDC, I2C_EXT0, GPSPI2 and the RMT transmit channels; 3 adds
+- * qemu_picsimlab_set_ledc_waveform_pads (LEDC PWM on the pads). */
++ * qemu_picsimlab_set_ledc_waveform_pads (LEDC PWM on the pads); 4 adds
++ * the UART line decode of same-board relays, the GPIO_EXT flex glitch
++ * filters on host input and get_internals(9) = GPIO_PINn registers (PAD_DRIVER
++ * bit 2: open drain). */
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_c6 = 3;
++const int velxio_cap_c6 = 4;
+ 
+ struct Esp32C6PicsimlabState {
+     MachineState parent;
+@@ -172,6 +176,9 @@ static qemu_irq c6_pin_irq[ESP32C6_GPIO_COUNT + 1];
+ #define QEMU_INTERNAL_LEDC_CHANNEL_DUTY 6
+ #define QEMU_INTERNAL_UART0_BAUD 7
+ #define QEMU_INTERNAL_UART1_BAUD 8
++/* C6 only: GPIO_PIN0..30_REG (uint32_t[31]); bit 2 PAD_DRIVER = open drain,
++ * so the host can treat an open-drain 1 as released (wired-AND) */
++#define QEMU_INTERNAL_GPIO_PIN 9
+ 
+ static uint32_t *c6_get_internals(int cfg)
+ {
+@@ -195,6 +202,8 @@ static uint32_t *c6_get_internals(int cfg)
+         return &c6_s->uart[0].parent.parent.baud_rate;
+     case QEMU_INTERNAL_UART1_BAUD:
+         return &c6_s->uart[1].parent.parent.baud_rate;
++    case QEMU_INTERNAL_GPIO_PIN:
++        return c6_s->gpio.parent.parent.gpio_pin;
+     default:
+         printf("Invalid internal request\n");
+         return NULL;
+@@ -283,12 +292,120 @@ static uint32_t c6_get_tiocm(void)
+     return state;
+ }
+ 
++/* ------------------------------------------------------------------ */
++/*  GPIO_EXT flex glitch filters (GLITCH_FILTER_CH0..7, 0x60091F30)     */
++/* ------------------------------------------------------------------ */
++/*
++ * A channel filters the input of pad INPUT_IO_NUM: a new level reaches the
++ * pad's input (matrix, GPIO interrupts) only once it has lasted
++ * WINDOW_THRES + 1 IO_MUX clock cycles; a shorter pulse is dropped. The
++ * IO_MUX clock is 80 MHz (PLL_F80M, the IDF default: a 1000 ns window is
++ * out of range, 600 ns is not, as on the chip). WINDOW_WIDTH is stored, not
++ * modelled: for an isolated pulse the threshold decides. Applies to levels
++ * the host drives (set_pin). On a XIAO C6, LEDC pulses of 97 / 195 ns pass
++ * a 50 ns filter, 97 ns are blocked by 150 ns, 97 and 195 ns by 300 ns.
++ * (Velxio local patch)
++ */
++#define C6_GLITCH_CHANNELS 8
++#define C6_GLITCH_BASE     (DR_REG_GPIO_BASE + 0xF30)
++#define C6_IOMUX_CLK_HZ    80000000
++
++static uint32_t c6_glitch_reg[C6_GLITCH_CHANNELS];
++static QEMUTimer *c6_glitch_timer[ESP32C6_GPIO_COUNT];
++static uint8_t c6_pad_raw[ESP32C6_GPIO_COUNT];   /* level the host drives */
++static uint8_t c6_pad_out[ESP32C6_GPIO_COUNT];   /* level after the filter */
++static short c6_slot_of_gpio[ESP32C6_GPIO_COUNT];
++
++/* The filter threshold on GPIO `gpio` in ns, 0 = no filter */
++static int64_t c6_glitch_thres_ns(int gpio)
++{
++    for (int ch = 0; ch < C6_GLITCH_CHANNELS; ch++) {
++        uint32_t r = c6_glitch_reg[ch];
++        if ((r & 1) && ((r >> 1) & 0x3F) == gpio) {
++            return (int64_t) (((r >> 7) & 0x3F) + 1) * 1000000000LL / C6_IOMUX_CLK_HZ;
++        }
++    }
++    return 0;
++}
++
++static void c6_pad_apply(int gpio, int level)
++{
++    int slot = c6_slot_of_gpio[gpio];
++
++    c6_pad_out[gpio] = level;
++    if (slot > 0 && c6_pin_irq[slot]) {
++        qemu_set_irq(c6_pin_irq[slot], level);
++    }
++}
++
++static void c6_glitch_timer_cb(void *opaque)
++{
++    int gpio = (intptr_t) opaque;
++
++    if (c6_pad_raw[gpio] != c6_pad_out[gpio]) {
++        c6_pad_apply(gpio, c6_pad_raw[gpio]);
++    }
++}
++
++static uint64_t c6_glitch_read(void *opaque, hwaddr addr, unsigned size)
++{
++    return c6_glitch_reg[(addr / 4) % C6_GLITCH_CHANNELS];
++}
++
++static void c6_glitch_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    c6_glitch_reg[(addr / 4) % C6_GLITCH_CHANNELS] = value & 0x7FFFF;
++    /* A pad whose filter went away takes its pending level now */
++    for (int g = 0; g < ESP32C6_GPIO_COUNT; g++) {
++        if (c6_glitch_timer[g] && timer_pending(c6_glitch_timer[g]) && !c6_glitch_thres_ns(g)) {
++            timer_del(c6_glitch_timer[g]);
++            c6_pad_apply(g, c6_pad_raw[g]);
++        }
++    }
++}
++
++static const MemoryRegionOps c6_glitch_ops = {
++    .read = c6_glitch_read,
++    .write = c6_glitch_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
+ static void c6_set_pin(int pin, int value)
+ {
+     if (pin < 0 || pin > ESP32C6_GPIO_COUNT || !c6_pin_irq[pin]) {
+         return;
+     }
+-    qemu_set_irq(c6_pin_irq[pin], value ? 1 : 0);
++    value = value ? 1 : 0;
++    int gpio = -1;
++    for (int g = 0; g < ESP32C6_GPIO_COUNT; g++) {
++        if (c6_slot_of_gpio[g] == pin) {
++            gpio = g;
++            break;
++        }
++    }
++    int64_t thres = gpio >= 0 ? c6_glitch_thres_ns(gpio) : 0;
++    if (gpio < 0 || !thres || !c6_glitch_timer[gpio]) {
++        if (gpio >= 0) {
++            c6_pad_raw[gpio] = value;
++            if (c6_glitch_timer[gpio]) {
++                timer_del(c6_glitch_timer[gpio]);
++            }
++            c6_pad_out[gpio] = value;
++        }
++        qemu_set_irq(c6_pin_irq[pin], value);
++        return;
++    }
++    c6_pad_raw[gpio] = value;
++    if (value == c6_pad_out[gpio]) {
++        timer_del(c6_glitch_timer[gpio]);      /* a pulse shorter than the threshold */
++    } else if (!timer_pending(c6_glitch_timer[gpio])) {
++        timer_mod_ns(c6_glitch_timer[gpio], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + thres);
++        if (current_cpu && icount_enabled()) {
++            cpu_exit(current_cpu);
++        }
++    }
+ }
+ 
+ static void c6_set_apin(int chn, int value)
+@@ -967,9 +1084,20 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+                 qdev_connect_gpio_out_named(DEVICE(&ms->gpio), ESP32_GPIOS_DIR, pinmap[pin], pdir_irq[pin]);
+                 c6_pin_irq[pin] = qdev_get_gpio_in_named(DEVICE(&ms->gpio), ESP32_GPIOS_IN, pinmap[pin]);
+                 c6_gpio_slot[pinmap[pin]] = pin;
++                c6_slot_of_gpio[pinmap[pin]] = pin;
+             }
+         }
+     }
++    for (int g = 0; g < ESP32C6_GPIO_COUNT; g++) {
++        c6_glitch_timer[g] = timer_new_ns(QEMU_CLOCK_VIRTUAL, c6_glitch_timer_cb,
++                                          (void *) (intptr_t) g);
++    }
++    {
++        MemoryRegion *glitch = g_new(MemoryRegion, 1);
++        memory_region_init_io(glitch, OBJECT(ms), &c6_glitch_ops, NULL,
++                              "esp32c6.gpio_ext.glitch", C6_GLITCH_CHANNELS * 4);
++        memory_region_add_subregion_overlap(get_system_memory(), C6_GLITCH_BASE, glitch, 1);
++    }
+ }
+ 
+ static void esp32c6_picsimlab_machine_class_init(ObjectClass *oc, void *data)
+-- 
+2.34.1
+

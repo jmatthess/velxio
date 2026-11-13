@@ -279,6 +279,8 @@ the C3 does not use.
 | `0021-esp32c3-timg-exact-alarm-cadence.patch` | Timer-group alarms keep their period exactly: the sub-tick remainder is carried across counter reads, the auto-reload happens at the alarm instant (not at the callback), and arming an alarm under `-icount` leaves the execution loop so the deadline is seen at once. Shared with the C3 (`esp32c3_timg.c`): a C3 behaviour change, recorded as a bug fix (its GPTimer / MWDT periods ran 2.5 % slow). | Velxio |
 | `0022-icount-exact-warp.patch` | `accel/tcg/icount-common.c`: an optional `icount_warp_exact` (default off, so every other machine and the Xtensa library keep QEMU's behaviour) caps the sleep warp of the virtual clock at the next virtual timer, so a timer callback runs at its deadline and not late by the host's scheduling latency. `esp32c6-picsimlab` sets it. | Velxio |
 | `0023-esp32c6-cycle-counter-systimer-reset-reasons.patch` | C6: the cycle counter stops in WFI (CPU property `cycles-stop-in-wfi`, off for the C3); SYSTIMER counters restart from 0 on reset and `VALUE_VALID` rises 125 ns after `UPDATE`; reset reasons `rst:0xc` for a CPU reset (`esp_restart`, panic) and `rst:0x3` for `HPSYS_SW_RESET`; the first boot reports `0x15` (USB-Serial-JTAG), as a XIAO flashed over USB does. | Velxio |
+| `0024-esp32c6-uart-wire-timing-line-decode.patch` | C6 UART frames leave at wire rate: `TX_DONE` / `ST_UTX_OUT` follow the last stop bit, break (`TX_BRK_DONE` / `TX_BRK_IDLE_DONE`) works, and bytes relayed over a same-board net are decoded from the line waveform, so parity/framing errors and a baud mismatch show up as on silicon (100 B at 115200: 8803 µs, board 8809; `available()` after 1/10/100 B 188/967/8784 µs, board 198/962/8782). `esp32_uart.c` gains a `tx_done_latch` that is off by default (C3 unchanged). | Velxio |
+| `0025-esp32c6-gpio-glitch-filter-pin-internals.patch` | C6 GPIO_EXT flex glitch filters (window/threshold per filter), so the characterisation's `gpio_glitch` rows match the board; `get_internals(9)` exposes `GPIO_PINn` (open-drain bit) for the host; `velxio_cap_c6` = 4. | Velxio |
 
 What the ESP32-C6 machine does not model yet: the RMT receive channels,
 carrier and `TX_SIM`; GPSPI2 GDMA transfers (IDF `spi_master` above 64 bytes;
@@ -362,6 +364,7 @@ rebuilding the image: `docker cp build/libqemu-riscv32.so velxio-dev:/app/lib/`
 | 83a944ce + docs/qemu-patches 0001-0010 (then numbered 0001-0009, before 0006 was split; fresh unpack) | `6e37a9732864b88f537bfed1eed0ce06a2de2ef9366d05d17f5105bdbac0a27c` |
 | 83a944ce + docs/qemu-patches 0001-0020 (fresh unpack, the C6 peripherals, pad waveform, UART layout, PCR clock tree, review fixes) | `394d18f671aaf085cc5af8ce1d5f121331c74c4a716b6c0eeb2f581a860c7365` |
 | 83a944ce + docs/qemu-patches 0001-0023 (fresh unpack, plus exact timers from the hardware characterisation) | `f3e50d3e39522c7d705765738a93093398ae76182f1b5fb38dd4010831ee640e` |
+| 83a944ce + docs/qemu-patches 0001-0025 (adds C6 UART wire timing/break/line decode and GPIO glitch filters) | `7cc062a9af03b319e354b373bec14f15b3b18172be6cf087c5fb3d96167e7643` |
 
 These hashes do not reproduce on another machine: the library embeds build
 paths and debug info, and links static glib/slirp from the build host. The

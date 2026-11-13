@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From fa408ddea21ac82c84e9d559dfb0ca7dc03c46ae Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Fri, 13 Nov 2026 00:10:18 +0000
-Subject: [PATCH 20/23] hw/misc/esp32c6_jtag: OUT data as explicit packets
+Subject: [PATCH 20/25] hw/misc/esp32c6_jtag: OUT data as explicit packets
 
 Host data for the guest (esp32c6_jtag_receive / the chardev) is now queued
 as USB OUT packets: each host write is cut into packets of at most 64

@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From f3ff07b172704b9dab40cb5110a121848272103c Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Fri, 13 Nov 2026 00:08:37 +0000
-Subject: [PATCH 19/23] hw/ssi/esp32c6_gpspi: CS0-CS5 and the C6 bit order
+Subject: [PATCH 19/25] hw/ssi/esp32c6_gpspi: CS0-CS5 and the C6 bit order
 
 The S3 GPSPI model the C6 GPSPI2 reuses drives CS0 only and has no
 bit-order handling (it reads neither the S3's single-bit RD/WR_BIT_ORDER at

@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 4ac5506db0ebe2ae63ad2b9712697bf2c4b4d154 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Fri, 13 Nov 2026 02:29:33 +0000
-Subject: [PATCH 21/23] hw/timer/esp32c3_timg: exact alarm cadence (sub-tick carry,
+Subject: [PATCH 21/25] hw/timer/esp32c3_timg: exact alarm cadence (sub-tick carry,
  alarm-instant reload, icount budget)
 
 The C3 timer-group model, which the C6 subclasses, lost time on every alarm
