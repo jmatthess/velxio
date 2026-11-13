@@ -353,3 +353,36 @@ def test_atomic_internal_nets_replace_the_set_in_one_call(make, monkeypatch):
     assert calls(w, 'clear_internal_nets') == [] and calls(w, 'internal_net') == []
     w.send({'cmd': 'set_board_nets', 'nets': []})
     assert w.guest('wait', call=['internal_nets', []])['ok']
+
+
+# ── ADC voltages in mV (0030) ────────────────────────────────────────────────
+
+def test_set_adc_hands_the_library_millivolts(make, monkeypatch):
+    """With set_apin_mv the library applies attenuation, saturation and the
+    eFuse calibration; the worker no longer turns mV into a code."""
+    monkeypatch.setenv('BB_FAKE_APIN_MV', '1')
+    w = make(C6)
+    w.send({'cmd': 'set_adc', 'channel': 3, 'millivolts': 2500})
+    assert w.guest('wait', call=['set_apin_mv', 3, 2500])['ok']
+    w.send({'cmd': 'set_adc', 'channel': 3, 'millivolts': -5})
+    assert w.guest('wait', call=['set_apin_mv', 3, 0])['ok']
+    assert calls(w, 'set_apin') == []
+
+
+def test_set_adc_without_millivolts_export_is_a_linear_code(make, monkeypatch):
+    monkeypatch.delenv('BB_FAKE_APIN_MV', raising=False)
+    w = make(C6)
+    w.send({'cmd': 'set_adc', 'channel': 3, 'millivolts': 2500})
+    assert w.guest('wait', call=['set_apin', 3, int(2500 * 4095 / 3300)])['ok']
+    w.send({'cmd': 'set_adc', 'channel': 3, 'millivolts': 5000})
+    assert w.guest('wait', call=['set_apin', 3, 4095])['ok']
+
+
+def test_netted_adc_pad_is_left_to_qemu_with_internal_nets(make, monkeypatch):
+    """QEMU samples an ADC1 pad on an internal net from its level (0030); a
+    code from the worker would override that."""
+    monkeypatch.setenv('BB_FAKE_INTERNAL_NETS', '1')
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[0, 1]]})
+    drive(w, 0, 1)
+    assert [2, 1] in calls(w, 'set_pin')
+    assert calls(w, 'set_apin') == []

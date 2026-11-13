@@ -96,6 +96,10 @@ class FakeLibQemu:
                 lambda mask: self._record('ledc_wave_pads', int(mask)))
         self.qemu_picsimlab_set_pin = _Fn(lambda slot, v: self._record('set_pin', slot, v))
         self.qemu_picsimlab_set_apin = _Fn(lambda ch, v: self._record('set_apin', ch, v))
+        # A pad voltage in mV (0030), exported when the test sets BB_FAKE_APIN_MV.
+        if os.environ.get('BB_FAKE_APIN_MV'):
+            self.qemu_picsimlab_set_apin_mv = _Fn(
+                lambda ch, mv: self._record('set_apin_mv', int(ch), int(mv)))
         self.qemu_picsimlab_enable_spi_cs_events = _Fn(
             lambda on: self._record('spi_cs_events', on))
         self.qemu_picsimlab_uart_receive = _Fn(

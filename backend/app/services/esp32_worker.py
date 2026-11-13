@@ -1756,8 +1756,10 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         _pad_level_moved(gpio, level)
         # An ADC pad on the net reads the net's level too (full scale or 0),
         # as the same jumper does on the board: D0 driven HIGH into D1 = A1.
+        # With internal nets QEMU samples a netted ADC1 pad itself (through the
+        # attenuation, 0030); a code set here would only stand in its way.
         ch = _adc_ch_of.get(gpio)
-        if ch is not None:
+        if ch is not None and not _has_internal_nets:
             lib.qemu_picsimlab_set_apin(ch, 4095 if level else 0)
 
     _adc_ch_of = _sigmod.adc1_channels(machine)
@@ -1845,6 +1847,17 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
     else:
         _set_internal_net = _clear_internal_nets = None
     _has_internal_nets = _set_internal_nets is not None or _set_internal_net is not None
+
+    # A pad voltage in mV (0030): the library applies the channel's attenuation,
+    # saturation and eFuse calibration, as the chip does. Without it set_adc
+    # maps 0-3300 mV linearly onto the 12-bit code, as before.
+    # The RISC-V library is shared with the C3, whose SARADC has no such
+    # path: use it on the C6 only.
+    _set_apin_mv = (getattr(lib, 'qemu_picsimlab_set_apin_mv', None)
+                    if chip_family(machine) == 'esp32c6' else None)
+    if _set_apin_mv is not None:
+        _set_apin_mv.restype = None
+        _set_apin_mv.argtypes = [ctypes.c_int, ctypes.c_int]
 
     def _replace_internal_nets(nets) -> None:
         """Give QEMU the whole set of same-board nets, replacing the old one:
@@ -4033,10 +4046,12 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                         _unlock_iothread()
 
         elif c == 'set_adc':
-            raw_v = int(int(cmd['millivolts']) * 4095 / 3300)
             ch = int(cmd['channel'])
-            clamped = max(0, min(4095, raw_v))
-            lib.qemu_picsimlab_set_apin(ch, clamped)
+            if _set_apin_mv is not None:
+                _set_apin_mv(ch, max(0, int(cmd['millivolts'])))
+            else:
+                raw_v = int(int(cmd['millivolts']) * 4095 / 3300)
+                lib.qemu_picsimlab_set_apin(ch, max(0, min(4095, raw_v)))
 
         elif c == 'set_adc_raw':
             lib.qemu_picsimlab_set_apin(int(cmd['channel']),

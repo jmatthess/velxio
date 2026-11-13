@@ -344,13 +344,19 @@ GAPS: dict[str, list[tuple[str, str]]] = {
     ],
     'mcpwm': [(r'^mcpwm_(\d+hz|deadtime)', 'MCPWM not modelled: no edges on the pads, capture sees none [G9]')],
     'spi': [
-        (r'^spi_ard_(mode|freq)|_sclk$', 'SCLK is not driven on its pad (the RMT capture on D3 sees '
-                                         'nothing), so frequency, CPOL and the clock-source state leak '
-                                         'cannot be observed [G6.1]'),
-        (r'^spi_ard_8mhz_(64|256|4096)bytes$', 'SPI transfers take no wire time: 4096 B at 8 MHz in '
-                                               '197 us (wire 4096 us) [G6.2]'),
-        (r'^spi_idf_dma_', 'GDMA not modelled: a DMA transaction leaves the RX buffer as it was '
-                           '(mismatches) and takes no wire time [G6.3]'),
+        (r'^spi_ard_8mhz_(64|256|4096)bytes$', 'from run 2 the transfer takes half its wire time (36 us '
+                                               'for 64 B at 8 MHz; board 71): the clock-source leak '
+                                               'after the IDF tests doubles SCLK here too, the board '
+                                               'keeps 8 MHz for SPIClass [G6.4]'),
+        (r'^spi_ard_freq_4000000$', 'run 2 SCLK 8.89 MHz (5/4 ticks at 80 MHz); the board leaks to '
+                                    'exactly 8 MHz (5/5) [G6.4]'),
+        (r'^spi_ard_freq_(8000000|10000000|20000000|26666666)$',
+         'every SCLK edge reaches the capture (31 levels); the board RMT capture records 17 / 11 '
+         '(it loses edges at these rates), and run 2 doubles 8 MHz [G6.5]'),
+        (r'^spi_ard_freq_40000000$', 'at 40 MHz the board loses the data (31 mismatches, no SCLK '
+                                     'captured); the emulator transfers it cleanly [G6.6]'),
+        (r'_1mhz_sclk$', 'no gap between the two bytes: the board holds SCLK low 105 ticks between '
+                         'them (low_ticks 40..105) [G6.7]'),
     ],
     'uart': [
         (r'^uart_9600_8N1$', 'intermittent: the first Serial1.begin() of a boot sometimes receives nothing '
@@ -550,8 +556,9 @@ AREA_NOTES = {
            'Q2 0027 + internal nets, run 2 panics in the RMT path [G5.3]; long lines are cut on the USJ '
            '[G12].',
     'mcpwm': 'Runs to IDLE. QEMU: no MCPWM model [G9].',
-    'spi': 'Runs to IDLE. Worker: MOSI->MISO over the D0-D1 jumper (all non-DMA data tests pass). '
-           'QEMU: SCLK on the pad, wire time, GDMA [G6].',
+    'spi': 'Runs to IDLE. Q2 0029: SCLK on the pad, wire time and GDMA (all data, mode, bit-order and '
+           'DMA rows match); worker: MOSI->MISO over the D0-D1 jumper. Left: the run-2 clock leak '
+           'applied to SPIClass too [G6.4], capture/board-limit rows [G6.5, G6.6], inter-byte gap [G6.7].',
     'uart': 'Runs to IDLE (Q2 0024: break, wire-rate frames, RX from the line). Worker: UART0 on its IO_MUX '
             'pads (GPIO16/17) is followed too. Data, baudRate() 115211/922190, break, 8O1->8E1 parity and '
             'the baud mismatch match; left: the first Serial1.begin() of a boot, now intermittent (the worker feeds every UART '
