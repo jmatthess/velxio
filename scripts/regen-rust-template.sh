@@ -4,8 +4,10 @@
 #
 # The template = esp-generate 2.0.0 output (byte-for-byte) + a small Velxio
 # overlay. What is checked:
-#   identical   build.rs, rust-toolchain.toml, .cargo/esp-config.toml,
-#               .clippy.toml, .gitignore
+#   identical   build.rs, .cargo/esp-config.toml, .clippy.toml, .gitignore
+#   toolchain   rust-toolchain.toml: same channel and components; targets =
+#               the generated one plus riscv32imac-unknown-none-elf (overlay,
+#               so `cargo c6` works on a fresh machine)
 #   prefix      .cargo/config.toml, src/lib.rs (overlay appended after the
 #               generated text)
 #   deps        Cargo.toml: same [package], [[bin]], profiles, and the same
@@ -48,7 +50,7 @@ gen="$tmp/$NAME"
 echo "generated: esp-generate $ESP_GENERATE_VERSION ${OPTIONS[*]} --toolchain $TOOLCHAIN"
 
 status=0
-for f in build.rs rust-toolchain.toml .cargo/esp-config.toml .clippy.toml .gitignore; do
+for f in build.rs .cargo/esp-config.toml .clippy.toml .gitignore; do
     if cmp -s "$gen/$f" "$template/$f"; then
         echo "identical  $f"
     else
@@ -64,6 +66,17 @@ for f in .cargo/config.toml src/lib.rs; do
         echo "DRIFT      $f"; diff -u "$gen/$f" "$template/$f" || true; status=1
     fi
 done
+
+python3 - "$gen/rust-toolchain.toml" "$template/rust-toolchain.toml" <<'PY' || status=1
+import sys, tomllib
+gen, tpl = (tomllib.load(open(p, "rb"))["toolchain"] for p in sys.argv[1:3])
+want = dict(gen, targets=list(gen.get("targets", [])) + ["riscv32imac-unknown-none-elf"])
+if tpl == want:
+    print("toolchain  rust-toolchain.toml (+ riscv32imac target)")
+    sys.exit(0)
+print(f"DRIFT      rust-toolchain.toml: {tpl!r} != {want!r}")
+sys.exit(1)
+PY
 
 python3 - "$gen/Cargo.toml" "$template/Cargo.toml" <<'PY' || status=1
 import sys, tomllib
