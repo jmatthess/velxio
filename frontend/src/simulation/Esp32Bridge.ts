@@ -686,8 +686,13 @@ export class Esp32Bridge {
           if (op === 0x00) {
             this.onSpiBatch?.(Uint8Array.of((event >> 8) & 0xff));
           } else if (op === 0x01) {
-            const csIdx = (event >> 9) & 0x3;
-            const level = (event >> 8) & 0x1;
+            // The worker decodes the index per chip (the C6 has CS0-CS5, the
+            // classic encoding only fits CS0-CS3) and sends it as `cs`/`level`;
+            // an older worker sends only the raw event.
+            const csIdx =
+              typeof msg.data.cs === 'number' ? (msg.data.cs as number) : (event >> 9) & 0x3;
+            const level =
+              typeof msg.data.level === 'number' ? (msg.data.level as number) & 0x1 : (event >> 8) & 0x1;
             // Level 0 is the ASSERTED state: every controller we model drives
             // its chip select low to select. This read `level === 1` until
             // F4, which was harmless only because nothing consumed the
