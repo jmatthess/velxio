@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 21dd2e0d9c6c48c0ea1647427280f45a381c1872 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 13:58:24 +0000
-Subject: [PATCH 9/25] hw/misc/esp32c6_jtag: USB-Serial-JTAG CDC port with a
+Subject: [PATCH 9/27] hw/misc/esp32c6_jtag: USB-Serial-JTAG CDC port with a
  connected host
 
 ---

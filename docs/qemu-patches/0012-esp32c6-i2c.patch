@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From ede064941fef50ef79477b7887d695a68b8535b9 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 17:48:02 +0000
-Subject: [PATCH 12/25] hw/riscv/esp32c6_picsimlab: I2C_EXT0 with the host I2C shim
+Subject: [PATCH 12/27] hw/riscv/esp32c6_picsimlab: I2C_EXT0 with the host I2C shim
 
 I2C_EXT0 at 0x60004000 on interrupt source 50: the ESP32 I2C model
 (hw/i2c/esp32_i2c.c, unchanged) with I2C_MODEL_ESP32C3, whose register map

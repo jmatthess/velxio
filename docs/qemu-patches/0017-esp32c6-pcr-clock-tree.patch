@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 7eca569534dbf87f010528bf2e2a3a4ffec5b3db Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Fri, 13 Nov 2026 00:02:37 +0000
-Subject: [PATCH 17/25] hw/misc/esp32c6_pcr: register file and clock query; UART,
+Subject: [PATCH 17/27] hw/misc/esp32c6_pcr: register file and clock query; UART,
  LEDC, RMT, TIMG follow it
 
 Espressif's ESP32-C6 PCR model dropped every write and read 0 for all but

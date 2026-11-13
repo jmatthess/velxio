@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 73c5e0c324ec4bd193340a495d308061f0ede096 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 18:07:06 +0000
-Subject: [PATCH 14/25] hw/misc/esp32c6_rmt: RMT transmit channels for
+Subject: [PATCH 14/27] hw/misc/esp32c6_rmt: RMT transmit channels for
  esp32c6-picsimlab
 
 The ESP32-C6 RMT at 0x60006000 on interrupt source 49, a new model of the
