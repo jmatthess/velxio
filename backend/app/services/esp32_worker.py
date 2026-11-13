@@ -1422,6 +1422,13 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             return None
         return _UART_NOT_ROUTED if unit is None else unit
 
+    def _pad_has_peripheral(pad: int) -> bool:
+        """Does the matrix route a peripheral output (not plain GPIO) to `pad`?"""
+        out_sel = _read_out_sel()
+        if out_sel is None or not 0 <= pad < _GPIO_COUNT:
+            return False
+        return (int(out_sel[pad]) & _sel_mask) != _sig_gpio_out
+
     def _pad_is_ledc(pad: int) -> bool:
         """Does the matrix route an LEDC channel to `pad` right now?"""
         out_sel = _read_out_sel()
@@ -1452,6 +1459,32 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             if v & _in_sel_matrix_bit and (v & _in_sel_pad_mask) == pad:
                 return unit
         return None
+
+    _spi_data_sig = _sigmod.spi_data_signals(machine)
+
+    def _in_sel_word(sig: int) -> int | None:
+        if _in_sel_view[0] is None:
+            _uart_rx_unit_on(-1)            # makes the IN_SEL view
+        view = _in_sel_view[0]
+        if view is None or not 0 <= sig < 256:
+            return None
+        return int(view[sig])
+
+    def _spi_loops_back(unit) -> bool:
+        """Is controller `unit`'s MOSI pad netted to the pad its MISO reads?"""
+        sigs = _spi_data_sig.get(unit)
+        out_sel = _read_out_sel()
+        if not sigs or out_sel is None:
+            return False
+        q_sig, d_sig = sigs
+        word = _in_sel_word(q_sig)
+        if word is None or not word & _in_sel_matrix_bit:
+            return False
+        miso_pad = word & _in_sel_pad_mask
+        for pad in _board_nets.peers(miso_pad):
+            if 0 <= pad < _GPIO_COUNT and (int(out_sel[pad]) & _sel_mask) == d_sig:
+                return True
+        return False
 
     def _uart_net_feed(uart_id: int, byte_val: int) -> None:
         """Feed a byte UART `uart_id` transmitted into the UART whose RX pad
@@ -1686,6 +1719,32 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         lib.qemu_picsimlab_set_pin(gpio + 1, level)
         _pads.inject(gpio, level)
         _pad_level_moved(gpio, level)
+        # An ADC pad on the net reads the net's level too (full scale or 0),
+        # as the same jumper does on the board: D0 driven HIGH into D1 = A1.
+        ch = _adc_ch_of.get(gpio)
+        if ch is not None:
+            lib.qemu_picsimlab_set_apin(ch, 4095 if level else 0)
+
+    _adc_ch_of = _sigmod.adc1_channels(machine)
+    _iomux_view: list = [None]
+
+    def _pad_pull_now(gpio: int) -> int:
+        """0 none, 1 up, 2 down, read from IO_MUX now (FUN_WPU bit 8, FUN_WPD
+        bit 7, the same word _refresh_pin_pulls polls)."""
+        view = _iomux_view[0]
+        if view is None:
+            try:
+                ptr = lib.qemu_picsimlab_get_internals(3)
+                if not ptr:
+                    return 0
+                view = (ctypes.c_uint32 * _GPIO_COUNT).from_address(ptr)
+            except Exception:  # noqa: BLE001 - called from QEMU callbacks
+                return 0
+            _iomux_view[0] = view
+        if not 0 <= gpio < _GPIO_COUNT:
+            return 0
+        reg = int(view[gpio])
+        return 1 if (reg >> 8) & 1 else (2 if (reg >> 7) & 1 else 0)
 
     _board_nets = _BoardNets(_net_write, _GPIO_COUNT, log=_log)
     _net_set_pin_noted: set = set()
@@ -2233,6 +2292,10 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         # loop iterations.
         if slot == -1:
             if direction == -1:
+                # A same-board net nothing drives takes its pads' pulls before
+                # the guest's read lands (board_nets.resolve_undriven).
+                if _board_nets:
+                    _board_nets.resolve_undriven(_pad_pull_now, _pad_has_peripheral)
                 # GPIO_IN read sync — advance all active sync handlers.
                 # step() returns True when done; list-comp removes finished handlers.
                 if _sync_handlers:
@@ -3180,6 +3243,13 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                 miso = SPI_IDLE_MISO
         else:
             miso = _spi_answer(unit, mosi)
+        # MOSI jumpered to MISO on this board (a same-board net from the pad
+        # the controller's D signal leaves on to the pad its Q signal reads):
+        # the controller reads back what it sends, ANDed with any responder
+        # driving the line, as on the wire. The bus model bypasses the pads,
+        # so without this a loopback read 0xFF.
+        if _board_nets and _spi_loops_back(unit):
+            miso &= mosi
         # The cheap test first: a byte the tab does not get needs no word from
         # _stopped (a method call per byte, and every sector is 515 of them).
         if not _spi_forward[0] or _stopped.is_set():

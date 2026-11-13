@@ -123,3 +123,45 @@ class TestRelay:
         m.on_dir(0, True)
         m.on_output(0, 1)
         assert logs and 'GPIO1' in logs[0]
+
+
+class TestUndrivenNets:
+    """A net no output drives settles from the pulls, as on the XIAO C6
+    (gpio_electrical hw.log: pull-down wins over pull-up, floating reads 0)."""
+
+    def _resolve(self, pulls: dict[int, int]):
+        m, rec = make([[0, 1]])
+        m.resolve_undriven(lambda p: pulls.get(p, 0))
+        return m, rec
+
+    def test_pull_up_on_one_side(self):
+        _, rec = self._resolve({1: 1})
+        assert sorted(rec.writes) == [(0, 1), (1, 1)]
+
+    def test_pull_down_wins(self):
+        _, rec = self._resolve({0: 1, 1: 2})
+        assert sorted(rec.writes) == [(0, 0), (1, 0)]
+
+    def test_floating_reads_zero_and_is_written_once(self):
+        m, rec = self._resolve({})
+        assert sorted(rec.writes) == [(0, 0), (1, 0)]
+        rec.writes.clear()
+        m.resolve_undriven(lambda p: 0)
+        assert rec.writes == []          # nothing changed: no write
+
+    def test_a_driven_net_is_left_to_its_driver(self):
+        m, rec = make([[0, 1]])
+        m.on_dir(0, True)
+        m.on_output(0, 1)
+        rec.writes.clear()
+        m.resolve_undriven(lambda p: 2)
+        assert rec.writes == []
+
+    def test_a_peripheral_driven_pad_holds_the_net(self):
+        """An LEDC waveform on D2 drives the net though the guest's GPIO
+        direction says input (pinMode(INPUT) then ledcAttach): no pull may
+        overwrite the waveform's edges on D3."""
+        m, rec = make([[2, 21]])
+        m.on_dir(2, False)
+        m.resolve_undriven(lambda p: 1, drives=lambda p: p == 2)
+        assert rec.writes == []

@@ -205,3 +205,48 @@ def test_host_set_pin_on_a_netted_pad_is_ignored(make):
     pins = calls(w, 'set_pin')
     assert [2, 0] not in pins
     assert [6, 1] in pins
+
+
+# ── SPI MOSI jumpered to MISO ────────────────────────────────────────────────
+
+@pytest.mark.parametrize('machine,d_sig,q_sig,via', [(C6, 65, 64, 0x80), (CLASSIC, 10, 9, 0x80)])
+def test_spi_reads_back_its_mosi_over_a_jumper(make, machine, d_sig, q_sig, via):
+    """The bus model bypasses the pads, so a MOSI->MISO jumper read 0xFF. The
+    worker answers MISO = MOSI when the pad the controller's D signal leaves on
+    is netted to the pad its Q signal reads (QEMU id 0 = unit 2)."""
+    w = make(machine, bus_map={'spi': [], 'board_nets': [[0, 1]]})
+    assert w.spi([0x5A, 0xA5]) == [0xFF, 0xFF]         # nothing routed yet
+    w.guest('matrix', out_sel={'0': (0x200 if machine == C6 else 0) | d_sig})
+    w.guest('in_sel', in_sel={str(q_sig): via | 1})
+    assert w.spi([0x5A, 0xA5, 0x00, 0xFF]) == [0x5A, 0xA5, 0x00, 0xFF]
+
+
+def test_spi_without_the_jumper_is_unchanged(make):
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[2, 3]]})
+    w.guest('matrix', out_sel={'0': 0x200 | 65})
+    w.guest('in_sel', in_sel={'64': 0x80 | 1})
+    assert w.spi([0x5A]) == [0xFF]
+
+
+
+# ── Pulls and ADC on a net ───────────────────────────────────────────────────
+
+def test_undriven_net_takes_the_pulls_at_the_next_read(make):
+    """pinMode(B, INPUT_PULLDOWN) changes no direction, only IO_MUX: the net is
+    settled when the guest samples its inputs (GPIO_IN read sync)."""
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[0, 1]]})
+    w.guest('iomux', iomux={'1': 1 << 8})            # B pull-up, A floating
+    w.guest('sync')
+    assert {(c[0], c[1]) for c in calls(w, 'set_pin')} >= {(1, 1), (2, 1)}
+    w.guest('iomux', iomux={'1': 1 << 7, '0': 1 << 8})   # B pull-down, A pull-up
+    w.guest('sync')
+    assert calls(w, 'set_pin')[-2:] in ([[1, 0], [2, 0]], [[2, 0], [1, 0]])
+
+
+def test_adc_pad_on_a_net_reads_the_driven_level(make):
+    """D0 driven into D1 = ADC1 CH1 on the C6: full scale when HIGH, 0 when LOW."""
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[0, 1]]})
+    drive(w, 0, 1)
+    assert [1, 4095] in calls(w, 'set_apin')
+    w.guest('pin', slot=1, value=0)
+    assert calls(w, 'set_apin')[-1] == [1, 0]

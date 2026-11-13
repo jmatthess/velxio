@@ -70,6 +70,8 @@ class FakeLibQemu:
         # The GPIO matrix's input selects (index 1), one word per input
         # signal; None until a test routes one (op 'in_sel').
         self._in_sel = None
+        # IO_MUX words per pad (index 3; FUN_WPU bit 8, FUN_WPD bit 7), op 'iomux'.
+        self._iomux = None
         self.qemu_picsimlab_get_internals = _Fn(self._internals)
         # The C6 LEDC waveform pad mask (velxio_cap_c6 3): exported only when
         # the test sets BB_FAKE_LEDC_WAVE, like a library that has it.
@@ -120,6 +122,8 @@ class FakeLibQemu:
             return ctypes.addressof(self._out_sel)
         if idx == 1 and self._in_sel is not None:
             return ctypes.addressof(self._in_sel)
+        if idx == 3 and self._iomux is not None:
+            return ctypes.addressof(self._iomux)
         return 0
 
     # ── the guest ───────────────────────────────────────────────────────────
@@ -202,6 +206,16 @@ class FakeLibQemu:
                 self._in_sel = (ctypes.c_uint32 * 256)()
             for sig, word in op['in_sel'].items():
                 self._in_sel[int(sig)] = int(word)
+            return {}
+        if kind == 'iomux':
+            if self._iomux is None:
+                self._iomux = (ctypes.c_uint32 * 64)()
+            for pad, word in op['iomux'].items():
+                self._iomux[int(pad)] = int(word)
+            return {}
+        if kind == 'sync':
+            # The guest sampled its inputs (GPIO_IN read): picsimlab_dir_pin(-1, -1).
+            cbs.picsimlab_dir_pin(-1, -1)
             return {}
         if kind == 'rmt':
             # RMT items one TX channel shifted out, as picsimlab_rmt_event

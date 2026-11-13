@@ -24,6 +24,9 @@ Rules:
     reported, if any. A pad that becomes an input takes the level of a driver
     on its net, if there is one; otherwise it keeps what it has (a floating
     wire).
+  - A net no output drives is settled from the pads' pulls when the guest
+    samples its inputs (resolve_undriven): pull-down wins, then pull-up, else
+    the floating net reads 0, as on the XIAO ESP32-C6.
   - Writes made by this model never re-enter it: a write that makes QEMU call
     back is ignored while the relay is running.
 
@@ -82,6 +85,7 @@ class BoardNets:
         self._net_of: dict[int, tuple[int, ...]] = {}
         self._dir: dict[int, int] = {}      # 1 = output, as the guest set it
         self._latch: dict[int, int] = {}    # the guest's output level per pad
+        self._held: dict[int, int] = {}     # the level this model last put on a pad
         self._busy = False
 
     # ── the tab's nets ─────────────────────────────────────────────────────
@@ -138,6 +142,29 @@ class BoardNets:
                 self._put(pin, self._latch[q])
                 return
 
+    def resolve_undriven(self, pull_of: Callable[[int], int],
+                         drives: Optional[Callable[[int], bool]] = None) -> None:
+        """Settle every net no output drives, from the pads' pulls, as the
+        real pads do: any pull-down wins (the XIAO C6 reads 0 with a pull-up
+        on one side and a pull-down on the other), else any pull-up gives 1,
+        else the floating net reads 0. `pull_of(pin)` is 0 none, 1 up, 2 down,
+        read from IO_MUX when the guest samples its inputs, so a pinMode()
+        that only changed a pull is seen by the next digitalRead.
+        A net with an output on it is settled by the output's own relay; so is
+        one where `drives(pin)` says a peripheral drives a pad (an LEDC
+        waveform, a UART TX: the matrix routes a signal there, which the
+        guest's GPIO direction does not show)."""
+        if self._busy:
+            return
+        for net in set(self._net_of.values()):
+            if any(self._dir.get(p) == 1 or (drives is not None and drives(p)) for p in net):
+                continue
+            pulls = [pull_of(p) for p in net]
+            level = 0 if 2 in pulls else (1 if 1 in pulls else 0)
+            for p in net:
+                if self._held.get(p) != level:
+                    self._put(p, level)
+
     # ── internals ─────────────────────────────────────────────────────────
 
     def _relay(self, src: int, level: int) -> None:
@@ -147,6 +174,7 @@ class BoardNets:
             self._put(q, level)
 
     def _put(self, pin: int, level: int) -> None:
+        self._held[pin] = level & 1
         self._busy = True
         try:
             self._write(pin, level)

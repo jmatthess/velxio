@@ -487,6 +487,42 @@ def spi_cs_index(machine: str, event: int) -> int:
     return (int(event) >> 9) & SPI_CS_INDEX_MASK_BY_CHIP[_chip_of(machine or '')]
 
 
+# The data lines of each SPI unit, (Q = MISO input signal, D = MOSI output
+# signal), from gpio_sig_map.h: the worker reads a MOSI->MISO jumper off the
+# matrix with them. Classic HSPIQ/HSPID 9/10 and VSPIQ/VSPID 64/65; S3 FSPIQ/
+# FSPID 102/103 and SPI3_Q/SPI3_D 67/68; C3 and C6 FSPIQ/FSPID 64/65.
+SPI_DATA_SIGNALS_BY_CHIP = {
+    'esp32': {2: (9, 10), 3: (64, 65)},
+    'esp32-s3': {2: (102, 103), 3: (67, 68)},
+    'esp32-c3': {2: (64, 65)},
+    'esp32-c6': {2: (64, 65)},
+}
+
+
+def spi_data_signals(machine: str) -> dict[int, tuple[int, int]]:
+    """SPI unit -> (MISO in signal, MOSI out signal) for a machine string."""
+    if not machine:
+        return {}
+    return SPI_DATA_SIGNALS_BY_CHIP[_chip_of(machine)]
+
+
+# ADC1 channel of each ADC-capable pad, per chip (the worker's set_apin slot):
+# classic GPIO36-39 = CH0-3, GPIO32-35 = CH4-7; S3 GPIO1-10 = CH0-9; C3
+# GPIO0-4 = CH0-4; C6 GPIO0-6 = CH0-6. The same maps the tab's
+# adcChannelForPin uses for ADC1.
+ADC1_CHANNEL_BY_GPIO_BY_CHIP = {
+    'esp32': {36: 0, 37: 1, 38: 2, 39: 3, 32: 4, 33: 5, 34: 6, 35: 7},
+    'esp32-s3': {g: g - 1 for g in range(1, 11)},
+    'esp32-c3': {g: g for g in range(5)},
+    'esp32-c6': {g: g for g in range(7)},
+}
+
+
+def adc1_channels(machine: str) -> dict[int, int]:
+    """GPIO -> ADC1 channel for a machine string."""
+    return ADC1_CHANNEL_BY_GPIO_BY_CHIP[_chip_of(machine or '')]
+
+
 def spi_units(machine: str) -> dict[int, int]:
     """QEMU's picsimlab_spi id -> the SoC's SPI unit, for a machine string."""
     if not machine:

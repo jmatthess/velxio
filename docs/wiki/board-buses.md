@@ -1004,6 +1004,14 @@ between the two pads.
     `qemu_picsimlab_set_ledc_waveform_pads` (C6 revision 3), the worker asks
     for an LEDC waveform on the netted pads. Those edges are relayed but not
     sent to the tab, which keeps drawing PWM from `ledc_duty`.
+  - **Pulls.** A net no output (and no peripheral signal) drives settles from
+    the pads' IO_MUX pulls when the guest samples its inputs: any pull-down
+    wins, then a pull-up, else the floating net reads 0, as on the XIAO C6.
+  - **ADC.** An ADC1 pad on the net reads the driven level (full scale or 0).
+  - **SPI.** MOSI jumpered to MISO: the controller reads back what it sends
+    (ANDed with any responder), since the bus model bypasses the pads.
+  - **Host levels.** A `set_pin` from the tab on a netted pad is ignored: the
+    net is the worker's.
 - **Nets that stay with the tab.** A net with any other part on it stays with
   the circuit and the Interconnect, as before.
 
