@@ -112,7 +112,7 @@ def _nums(v: str) -> list[float] | None:
 
 def _seq(v: str) -> list[tuple[str, float]] | None:
     """'L694,H694,L696' -> [('L', 694), ('H', 694), ('L', 696)]; else None."""
-    if ',' not in v:
+    if ',' not in v and not re.match(r'^[A-Za-z]+-?\d', v):
         return None
     out = []
     for tok in v.split(','):
@@ -321,7 +321,7 @@ def hw_results(area: str) -> dict:
 # of c6-characterise-gaps.md (notes folder) where the register-level detail is.
 # The gaps below are the state of the library revision the table was last
 # measured on; an older library has more, so the test skips on it.
-GAPS_REVISION = 4
+GAPS_REVISION = 6
 
 GAPS: dict[str, list[tuple[str, str]]] = {
     'timers': [
@@ -329,10 +329,18 @@ GAPS: dict[str, list[tuple[str, str]]] = {
                            '(cyc_us_min 99.81; board >= 100.6): esp_timer busy-wait vs mcycle at '
                            '-icount 3 [G1.2]'),
     ],
-    'pcnt': [(r'.', 'PCNT not modelled: every count is 0; the 1 MHz LEDC waveform relayed pad to pad '
-                    'also makes the run time out [G4]')],
-    'rmt': [(r'^rmt_(pattern|ws2812|idle|filter_min(100|300|700|1500)ns|carrier|loop3)',
-             'RMT RX not modelled (and RMT TX drives no pad level): every receive times out [G5]')],
+    'rmt': [
+        (r'^__idle__$', 'run 2 panics (Load access fault, MCAUSE 5, MTVAL 0x18, A2 = RMT RAM 0x60006400) '
+                        'right after RUN begin 2, so the image reboots into run 1 forever and never '
+                        'reaches IDLE: an RMT interrupt or callback after rmt_del_channel [G5.3]'),
+        (r'^rmt_pattern$', 'the RX frame ends one symbol short: the board receives 14 levels including '
+                           'the trailing H0 end marker, the emulator 13 [G5.1]'),
+        (r'^rmt_ws2812', 'the 361-character RESULT line is cut at ~256 characters on the USB Serial/JTAG '
+                         'port and runs into the next line (HWCDC drops what the 64-byte-per-ms USJ '
+                         'cannot drain in time) [G12]'),
+        (r'^rmt_carrier_38k$', 'the first carrier pulse is H87 ticks; the board starts with H83 '
+                               '(carrier start-up) [G5.2]'),
+    ],
     'mcpwm': [(r'^mcpwm_(\d+hz|deadtime)', 'MCPWM not modelled: no edges on the pads, capture sees none [G9]')],
     'spi': [
         (r'^spi_ard_(mode|freq)|_sclk$', 'SCLK is not driven on its pad (the RMT capture on D3 sees '
@@ -344,8 +352,10 @@ GAPS: dict[str, list[tuple[str, str]]] = {
                            '(mismatches) and takes no wire time [G6.3]'),
     ],
     'uart': [
-        (r'^uart_9600_8N1$', 'the first Serial1.begin() of a boot receives nothing (0/100 at 9600 8N1 in '
-                             'run 1; every later case and run is exact) [G2.5]'),
+        (r'^uart_9600_8N1$', 'intermittent: the first Serial1.begin() of a boot sometimes receives nothing '
+                             '(0/100 at 9600 8N1 in run 1; every later case and run is exact). Worker now '
+                             'feeds every UART reading the RX pad, which made it pass in some runs but '
+                             'not all [G2.5]'),
         (r'^uart_avail_timing', 'available() after 1 byte at 115200 is 99 us (board 198, SPEC 150-300); '
                                 'the 130 B / FIFO-full case differs [G2.2]'),
         (r'^uart_bitwidth', 'the bit widths are captured by RMT RX on the TX pad, which is not modelled '
@@ -361,7 +371,7 @@ GAPS: dict[str, list[tuple[str, str]]] = {
     ],
     'twai': [(r'^twai_\d+_|^twai_125k_', 'TWAI not modelled: twai_driver_install() fails "hardware not in '
                                          'reset state" (MODE.RESET_MODE reads 0) [G10]')],
-    'i2s': [(r'.', 'I2S not modelled: i2s_channel_read() times out (0x107) [G11]')],
+    'i2s': [(r'^i2s', 'I2S not modelled: i2s_channel_read() times out (0x107) [G11]')],
     'adc': [
         (r'^adc_.*(driveHIGH|pullup_only|pulldown_only|floating)_mv$',
          'analogReadMilliVolts() reads 0: no ADC calibration in eFuse ("calibration efuse version does '
@@ -372,6 +382,11 @@ GAPS: dict[str, list[tuple[str, str]]] = {
         (r'^adc_pwm', 'no attenuation transfer: the high half of the PWM reads 4095 (board ~3350) [G7.1]'),
     ],
 }
+
+
+def intermittent(gap: str | None) -> bool:
+    """A gap seen in some runs only: a match is not an error."""
+    return bool(gap) and gap.startswith('intermittent:')
 
 
 def gap_reason(area: str, test: str) -> str | None:
@@ -456,7 +471,7 @@ def _lib_revision() -> int:
 
 # Per-area run limits: the ADC area logs an eFuse warning on every mV read and
 # takes ~4x longer than its 10 s on the board [G7.2].
-AREA_TIMEOUT = {'adc': 900.0}
+AREA_TIMEOUT = {'adc': 900.0, 'pcnt': 1500.0}   # pcnt: ~980 s to IDLE on 2b964328
 
 
 def emu_run(area: str) -> CharRun:
@@ -493,11 +508,29 @@ def test_matches_the_board(area: str, test: str) -> None:
     ok, why = compare(test, hw_results(area)[test], parse_results(run.lines).get(test, []))
     gap = gap_reason(area, test)
     if gap:
+        if ok and intermittent(gap):
+            return
         if ok:
             pytest.fail(f'{area}/{test} is listed as a gap ({gap}) but matches the board: '
                         'remove it from GAPS and from c6-characterise-gaps.md')
         pytest.xfail(f'{gap} [{why}]')
     assert ok, f'{area}/{test}: {why}'
+
+
+@pytest.mark.parametrize('area', [a for a in AREAS])
+def test_runs_to_idle(area: str) -> None:
+    """The image completes its three runs and prints IDLE, as on the board."""
+    if char_dir() is None or not (char_dir() / area / 'hw.log').is_file():
+        gate.skip_or_fail('characterisation material not found (VELXIO_CHARACTERISE_DIR)')
+    if _lib_revision() < GAPS_REVISION:
+        gate.skip_or_fail(f'GAPS is measured on velxio_cap_c6 >= {GAPS_REVISION}')
+    run = emu_run(area)
+    gap = gap_reason(area, '__idle__')
+    if gap:
+        if run.idle.is_set():
+            pytest.fail(f'{area} reaches IDLE but is listed as not reaching it ({gap})')
+        pytest.xfail(gap)
+    assert run.idle.is_set(), f'{area}: no IDLE within the time limit: {run.lines[-5:]}'
 
 
 # ── Report ───────────────────────────────────────────────────────────────────
@@ -508,16 +541,21 @@ AREA_NOTES = {
     'timers': 'Runs to IDLE (USB-reset / esp_restart / TWDT-panic chain all reproduced). Q2 0022-0023 fixed '
               'the cycle counter in WFI, the TIMG alarm reload and SYSTIMER across a SW reset; left: '
               'delayMicroseconds(100) 0.2 us short in one run [G1.2].',
-    'pcnt': 'TIMEOUT: no PCNT model (counts 0); the 1 MHz case also runs ~100x slower than real time '
-            'because 2 M LEDC edges/s are relayed pad to pad through the worker [G4].',
-    'rmt': 'TIMEOUT: RMT RX never completes; the sketch retries the idle test until the timeout [G5].',
+    'pcnt': 'Runs to IDLE in ~980 s (the 1 MHz cases are ~60x real time); 18/18. Q2 0026 PCNT + the '
+            'internal-net API: the worker hands QEMU the jumpers and LEDC edges reach PCNT in guest '
+            'time. Caveat: 2b964328 has a PCNT event-latch bug (Fable B1, cleared on INT_CLR); the '
+            'overflow/underflow/event rows match here but are to be re-checked on the fixed build.',
+    'rmt': 'HANG/reboot loop: run 1 matches the board (pattern, idle thresholds, filters, loop) via '
+           'Q2 0027 + internal nets, run 2 panics in the RMT path [G5.3]; long lines are cut on the USJ '
+           '[G12].',
     'mcpwm': 'Runs to IDLE. QEMU: no MCPWM model [G9].',
     'spi': 'Runs to IDLE. Worker: MOSI->MISO over the D0-D1 jumper (all non-DMA data tests pass). '
            'QEMU: SCLK on the pad, wire time, GDMA [G6].',
     'uart': 'Runs to IDLE (Q2 0024: break, wire-rate frames, RX from the line). Worker: UART0 on its IO_MUX '
             'pads (GPIO16/17) is followed too. Data, baudRate() 115211/922190, break, 8O1->8E1 parity and '
-            'the baud mismatch match; left: the first Serial1.begin() of a boot [G2.5], avail timing '
-            '[G2.2], bit widths need RMT RX [G2.3].',
+            'the baud mismatch match; left: the first Serial1.begin() of a boot, now intermittent (the worker feeds every UART '
+            'that reads the RX pad: GPIO17 keeps MCU_SEL U0RXD while UART1 reads it through the matrix) '
+            '[G2.5], avail timing [G2.2], bit widths need RMT RX [G2.3].',
     'i2c_timing': 'Runs to IDLE. 400 kHz / 1 MHz rows match (bus timing now modelled); left: SCL/SDA on '
                   'the pads, the 100 kHz scan time [G8.1], the general call ACKed [G8.2].',
     'twai': 'Runs to IDLE (every test FAILs at driver install). QEMU: no TWAI model [G10].',
@@ -534,7 +572,8 @@ AREA_NOTES = {
 def report(out: Path, emu_dir: Path | None) -> None:
     d = char_dir()
     rows = ['# XIAO ESP32-C6: emulator vs real board (characterisation)', '']
-    rows.append('Library: libqemu-riscv32 parity-7cc062a9 (velxio_cap_c6 4, Q2 patches 0022-0025). '
+    rows.append('Library: libqemu-riscv32 parity-2b964328 (velxio_cap_c6 6, Q2 patches 0022-0027, '
+                '0026/0027 under review). '
                 'Generated by `test/backend/integration/test_esp32c6_characterise.py --report` '
                 '(the comparator and tolerances of the regression test). Board: hw.log (3 runs); '
                 'emulator: one headless run per image through esp32_worker.py with board_nets '
@@ -562,7 +601,7 @@ def report(out: Path, emu_dir: Path | None) -> None:
             ok, why = compare(test, hocc, emu.get(test, []))
             n_ok += ok
             gap = gap_reason(area, test) or ''
-            if ok and gap:
+            if ok and gap and not intermittent(gap):
                 why, ok = 'LISTED AS A GAP BUT MATCHES', False
             elif not ok and not gap:
                 gap = 'UNLISTED FAILURE'

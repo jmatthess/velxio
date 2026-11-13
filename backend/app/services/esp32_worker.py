@@ -1440,32 +1440,37 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
     _in_sel_pad_mask, _in_sel_matrix_bit = in_sel_field(machine)
     _in_sel_view: list = [None]
 
-    def _uart_rx_unit_on(pad: int) -> int | None:
-        """The UART whose RX the GPIO matrix takes from `pad`, or None."""
+    def _uart_rx_units_on(pad: int) -> list:
+        """Every UART whose RX reads `pad`: through the GPIO matrix, or from
+        its own IO_MUX pad. Both at once is normal: a pad left at its reset
+        MCU_SEL (U0RXD on the C6's GPIO17) still feeds the matrix, so UART1
+        taking RX from it there receives as well as UART0 (hw loopback
+        uart1_loopback)."""
         view = _in_sel_view[0]
         if view is None:
             try:
                 ptr = lib.qemu_picsimlab_get_internals(1)   # GPIO_IN_SEL, per signal
                 if not ptr:
-                    return None
+                    return []
                 view = (ctypes.c_uint32 * 256).from_address(ptr)
             except Exception:  # noqa: BLE001 - called from QEMU callbacks
-                return None
+                return []
             _in_sel_view[0] = view
+        units = []
         for sig, unit in _uart_rx_sig.items():
             if sig >= 256:
                 continue
             v = int(view[sig])
             if v & _in_sel_matrix_bit:
                 if (v & _in_sel_pad_mask) == pad:
-                    return unit
+                    units.append(unit)
                 continue
             # RX taken straight from its IO_MUX pad (SIG_IN_SEL clear): the
             # unit's own RX pad, while that pad's MCU_SEL is the UART function.
             io = _uart_iomux.get(unit)
             if io is not None and io[1] == pad and _iomux_func(pad) == io[2]:
-                return unit
-        return None
+                units.append(unit)
+        return units
 
     _uart_iomux = _sigmod.uart_iomux_pads(machine)
 
@@ -1488,7 +1493,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
 
     def _in_sel_word(sig: int) -> int | None:
         if _in_sel_view[0] is None:
-            _uart_rx_unit_on(-1)            # makes the IN_SEL view
+            _uart_rx_units_on(-1)           # makes the IN_SEL view
         view = _in_sel_view[0]
         if view is None or not 0 <= sig < 256:
             return None
@@ -1525,19 +1530,19 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             if not _uart_tx_on(tx_pad, uart_id, out_sel):
                 continue
             for rx_pad in _board_nets.peers(tx_pad):
-                unit = _uart_rx_unit_on(rx_pad)
-                if unit is None or unit in done:
-                    continue
-                done.add(unit)
-                # Called only from the guest's UART TX callback, on QEMU's
-                # thread with the BQL held: uart_receive is safe there and the
-                # lock must never be taken (c6-loopback contract, Q2 answers).
-                if (uart_id, unit) not in _uart_feed_noted:
-                    _uart_feed_noted.add((uart_id, unit))
-                    _log(f'[board-nets] UART{uart_id} TX pad {tx_pad} -> UART{unit} RX pad '
-                         f'{rx_pad}: bytes fed')
-                buf = (ctypes.c_uint8 * 1)(byte_val & 0xFF)
-                lib.qemu_picsimlab_uart_receive(int(unit), buf, 1)
+                for unit in _uart_rx_units_on(rx_pad):
+                    if unit in done:
+                        continue
+                    done.add(unit)
+                    # Called only from the guest's UART TX callback, on QEMU's
+                    # thread with the BQL held: uart_receive is safe there and the
+                    # lock must never be taken (c6-loopback contract, Q2 answers).
+                    if (uart_id, unit) not in _uart_feed_noted:
+                        _uart_feed_noted.add((uart_id, unit))
+                        _log(f'[board-nets] UART{uart_id} TX pad {tx_pad} -> UART{unit} RX pad '
+                             f'{rx_pad}: bytes fed')
+                    buf = (ctypes.c_uint8 * 1)(byte_val & 0xFF)
+                    lib.qemu_picsimlab_uart_receive(int(unit), buf, 1)
 
     def _resolve_i2c_bus(sda: int) -> int | None:
         """Which I2C controller the guest routed to pad `sda` right now.
@@ -1818,6 +1823,41 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         _set_ledc_wave_pads.restype = None
         _set_ledc_wave_pads.argtypes = [ctypes.c_uint32]
     _ledc_wave_mask = [0]
+    # Same-board nets inside QEMU (velxio_cap_c6 >= 6, docs/qemu-patches 0026):
+    # a peripheral waveform on a netted pad (LEDC, RMT TX) reaches the other
+    # pads' inputs in guest time, through the GPIO input path (glitch filter,
+    # PCNT, RMT RX, GPIO IRQs), with no host callback per edge. Plain GPIO
+    # levels are not carried: the latch relay and the pull settling below stay.
+    # The atomic form (one call replaces the whole set, so rewiring does not
+    # restart a netted LEDC wave): set_internal_nets(const int *pairs, int n),
+    # pairs flat [a0, b0, a1, b1, ...]. 2b964328 has only the per-pair calls.
+    _set_internal_nets = getattr(lib, 'qemu_picsimlab_set_internal_nets', None)
+    if _set_internal_nets is not None:
+        _set_internal_nets.restype = None
+        _set_internal_nets.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    _set_internal_net = getattr(lib, 'qemu_picsimlab_set_internal_net', None)
+    _clear_internal_nets = getattr(lib, 'qemu_picsimlab_clear_internal_nets', None)
+    if _set_internal_net is not None and _clear_internal_nets is not None:
+        _set_internal_net.restype = None
+        _set_internal_net.argtypes = [ctypes.c_int, ctypes.c_int]
+        _clear_internal_nets.restype = None
+        _clear_internal_nets.argtypes = []
+    else:
+        _set_internal_net = _clear_internal_nets = None
+    _has_internal_nets = _set_internal_nets is not None or _set_internal_net is not None
+
+    def _replace_internal_nets(nets) -> None:
+        """Give QEMU the whole set of same-board nets, replacing the old one:
+        one pair per pad after the first of each net (QEMU merges pairs that
+        share a pad). Atomic where the library has the one-call form."""
+        pairs = [(int(net[0]), int(other)) for net in nets for other in net[1:]]
+        if _set_internal_nets is not None:
+            flat = (ctypes.c_int * max(1, 2 * len(pairs)))(*[x for pr in pairs for x in pr])
+            _set_internal_nets(flat, len(pairs))
+            return
+        _clear_internal_nets()
+        for a, b in pairs:
+            _set_internal_net(a, b)
 
     def _apply_board_nets(nets) -> None:
         """Replace the same-board nets (None leaves them). From the start
@@ -1830,9 +1870,15 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         try:
             fresh = _board_nets.set_nets(nets)
             mask = 0
-            for pad in _board_nets.pads():
-                if pad < 32:
-                    mask |= 1 << pad
+            if _has_internal_nets:
+                # The library carries the waveforms itself (no per-edge relay).
+                _replace_internal_nets(fresh)
+            else:
+                # An older library: ask for the LEDC waveform as pin-out edges
+                # and relay them here (one host callback per edge).
+                for pad in _board_nets.pads():
+                    if pad < 32:
+                        mask |= 1 << pad
             if _set_ledc_wave_pads is not None:
                 if mask != _ledc_wave_mask[0]:
                     _set_ledc_wave_pads(mask)
@@ -1840,7 +1886,8 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         finally:
             if _unlock_iothread:
                 _unlock_iothread()
-        _log(f'[board-nets] {fresh} ledc-waveform-pads=0x{_ledc_wave_mask[0]:x}')
+        _log(f'[board-nets] {fresh} ledc-waveform-pads=0x{_ledc_wave_mask[0]:x} '
+             f'internal-nets={"yes" if _has_internal_nets else "no"}')
 
     def _apply_pull_map(entries) -> None:
         # From the command loop or the start: under the IO-thread lock, like

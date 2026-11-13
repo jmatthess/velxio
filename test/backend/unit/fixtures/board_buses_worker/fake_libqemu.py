@@ -72,6 +72,17 @@ class FakeLibQemu:
         self._in_sel = None
         # IO_MUX words per pad (index 3; FUN_WPU bit 8, FUN_WPD bit 7), op 'iomux'.
         self._iomux = None
+        # The internal-net API (velxio_cap_c6 6), exported when the test sets
+        # BB_FAKE_INTERNAL_NETS; calls are recorded.
+        if os.environ.get('BB_FAKE_INTERNAL_NETS'):
+            self.qemu_picsimlab_set_internal_net = _Fn(
+                lambda a, b: self._record('internal_net', int(a), int(b)))
+            self.qemu_picsimlab_clear_internal_nets = _Fn(
+                lambda: self._record('clear_internal_nets'))
+        # The atomic form, set_internal_nets(pairs, n), with BB_FAKE_INTERNAL_NETS=atomic.
+        if os.environ.get('BB_FAKE_INTERNAL_NETS') == 'atomic':
+            self.qemu_picsimlab_set_internal_nets = _Fn(
+                lambda pairs, n: self._record('internal_nets', [int(pairs[i]) for i in range(2 * int(n))]))
         # GPIO_PINn words per pad (index 9; PAD_DRIVER bit 2), op 'pinregs'.
         self._pinregs = None
         # velxio_cap_c6 of a C6 library, when the test sets BB_FAKE_C6_REV.

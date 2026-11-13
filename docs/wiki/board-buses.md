@@ -1004,6 +1004,13 @@ between the two pads.
     `qemu_picsimlab_set_ledc_waveform_pads` (C6 revision 3), the worker asks
     for an LEDC waveform on the netted pads. Those edges are relayed but not
     sent to the tab, which keeps drawing PWM from `ledc_duty`.
+  - **Internal nets.** On a library that exports the internal-net API (C6
+    revision 6: `qemu_picsimlab_set_internal_nets(pairs, n)`, or the per-pair
+    `set_internal_net` and `clear_internal_nets`), the worker hands QEMU the
+    whole set of nets in one call (`_replace_internal_nets`) at start and on
+    each `set_board_nets`. QEMU then carries peripheral edges (LEDC into PCNT,
+    RMT TX into RMT RX) pad to pad in guest time, and the worker drops the
+    LEDC waveform relay above. The level relay and the rest of this list stay.
   - **Pulls.** A net no output (and no peripheral signal) drives settles from
     the pads' IO_MUX pulls when the guest samples its inputs: any pull-down
     wins, then a pull-up, else the floating net reads 0, as on the XIAO C6.

@@ -270,6 +270,20 @@ def test_uart0_on_its_iomux_pads_feeds_its_rx_over_the_jumper(make):
     assert calls(w, 'uart_receive') == [[0, [0x55]]]
 
 
+def test_uart1_on_a_pad_left_at_u0rxd_still_receives(make):
+    """hw loopback uart1_loopback: Serial1 takes RX from GPIO17 through the
+    matrix while the pad keeps its reset MCU_SEL (U0RXD). The pad feeds both
+    UART0 (IO_MUX) and UART1 (matrix); UART1 must get the bytes."""
+    tx_sig, rx_sig, via_matrix = U1[C6]
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[16, 17]]})
+    w.guest('matrix', out_sel={'16': tx_sig})
+    w.guest('in_sel', in_sel={'6': 0x3C, str(rx_sig): via_matrix | 17})
+    w.guest('iomux', iomux={'16': 1 << 12, '17': 0 << 12})
+    w.guest('uart', uart=1, byte=0x41)
+    got = calls(w, 'uart_receive')
+    assert [1, [0x41]] in got and len(got) == len({c[0] for c in got})
+
+
 def test_open_drain_jumper_is_a_wired_and(make, monkeypatch):
     """With a revision-4 C6 library GPIO_PINn.PAD_DRIVER says open drain: an
     open-drain 1 on A releases the line, so B's 0 wins on both pads."""
@@ -298,3 +312,44 @@ def test_older_library_keeps_push_pull(make):
     w.guest('pinregs', pinregs={'0': 1 << 2})
     drive(w, 0, 1)
     assert [2, 1] in calls(w, 'set_pin')
+
+
+
+# ── Same-board nets inside QEMU (velxio_cap_c6 6) ────────────────────────────
+
+def test_internal_nets_replace_the_waveform_mask(make, monkeypatch):
+    """With the library's internal-net API every net goes to QEMU as pairs,
+    the LEDC waveform mask stays 0 (no per-edge host callbacks), and the GPIO
+    latch relay goes on as before (plain levels are not carried by QEMU)."""
+    monkeypatch.setenv('BB_FAKE_INTERNAL_NETS', '1')
+    w = make(C6, ledc_wave=True, bus_map={'spi': [], 'board_nets': [[2, 21], [16, 17, 18]]})
+    assert calls(w, 'clear_internal_nets') == [[]]
+    assert calls(w, 'internal_net') == [[2, 21], [16, 17], [16, 18]]
+    assert calls(w, 'ledc_wave_pads') == []
+    drive(w, 2, 1)
+    assert [22, 1] in calls(w, 'set_pin')               # GPIO21 = slot 22
+
+
+def test_internal_nets_follow_set_board_nets(make, monkeypatch):
+    monkeypatch.setenv('BB_FAKE_INTERNAL_NETS', '1')
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[0, 1]]})
+    w.send({'cmd': 'set_board_nets', 'nets': [[4, 5]]})
+    assert w.guest('wait', call=['internal_net', 4, 5])['ok']
+    assert calls(w, 'clear_internal_nets') == [[], []]
+    w.send({'cmd': 'set_board_nets', 'nets': []})
+    w.sync()
+    assert len(calls(w, 'clear_internal_nets')) == 3
+    assert calls(w, 'internal_net') == [[0, 1], [4, 5]]
+
+
+
+def test_atomic_internal_nets_replace_the_set_in_one_call(make, monkeypatch):
+    """Where the library has set_internal_nets(pairs, n) the whole set goes in
+    one call (rewiring does not restart a netted LEDC wave); the per-pair
+    calls are not used."""
+    monkeypatch.setenv('BB_FAKE_INTERNAL_NETS', 'atomic')
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[2, 21], [16, 17, 18]]})
+    assert calls(w, 'internal_nets') == [[[2, 21, 16, 17, 16, 18]]]
+    assert calls(w, 'clear_internal_nets') == [] and calls(w, 'internal_net') == []
+    w.send({'cmd': 'set_board_nets', 'nets': []})
+    assert w.guest('wait', call=['internal_nets', []])['ok']
