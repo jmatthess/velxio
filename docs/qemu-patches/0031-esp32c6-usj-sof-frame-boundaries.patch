@@ -1,0 +1,72 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
+from 83a944ce + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From c8d78df501a3adf6770aafba57468dc9541aa147 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <velxio@localhost>
+Date: Fri, 13 Nov 2026 13:28:37 +0000
+Subject: [PATCH 31/31] esp32c6: USB-Serial-JTAG SOF on fixed 1 ms frame boundaries
+
+SOF_INT_RAW came back 1 ms after the guest cleared it. ESP-IDF's
+connection monitor (usb_serial_jtag_is_connected, from the 1 kHz FreeRTOS
+tick hook) reads and clears it every tick, a little less than 1 ms after its
+last clear now that the system timer is exact, so it never found it set:
+Arduino's HWCDC then took the host as unplugged and kept only the first
+256 bytes of a longer Serial.print (its TX ring), dropping the rest. A host
+sends a SOF every 1 ms frame regardless of the device, so SOF_INT_RAW now
+rises at every 1 ms boundary of virtual time after the clear (FRAM_NUM
+already counted those), and the enabled SOF interrupt fires there.
+
+Measured: characterise/rmt's 361-character rmt_ws2812 line arrives whole
+(it was cut at 256), as on the board.
+---
+ hw/misc/esp32c6_jtag.c | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/hw/misc/esp32c6_jtag.c b/hw/misc/esp32c6_jtag.c
+index 557a450..1278c16 100644
+--- a/hw/misc/esp32c6_jtag.c
++++ b/hw/misc/esp32c6_jtag.c
+@@ -11,9 +11,9 @@
+  * Velxio local patch: the CDC-ACM serial port as seen by a USB host that is
+  * always attached and always reading.
+  *
+- *  - SOF: the host sends one every millisecond. SOF_INT_RAW comes back 1 ms
+- *    (virtual time) after the guest cleared it, and FRAM_NUM counts the
+- *    milliseconds. IDF's connection monitor (usb_serial_jtag_is_connected,
++ *  - SOF: the host sends one every millisecond. SOF_INT_RAW rises at every
++ *    1 ms frame boundary of virtual time after the guest cleared it, and
++ *    FRAM_NUM counts the milliseconds. IDF's connection monitor (usb_serial_jtag_is_connected,
+  *    Arduino's HWCDC::isPlugged) and esp-println's `auto` mode read these.
+  *  - IN (guest -> host): bytes written to EP1 go to the host at once (the
+  *    chardev and the tx_hook); a flush (WR_DONE), or a full 64-byte packet,
+@@ -44,7 +44,11 @@
+ static void esp32c6_jtag_update_sof(ESP32C6UsbJtagState *s)
+ {
+     const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+-    if (now - s->sof_clear_ns >= SOF_PERIOD_NS) {
++    /* A SOF every 1 ms frame boundary of the host's clock (virtual time),
++     * not 1 ms after the guest's clear: ESP-IDF's tick-hook connection
++     * check reads and clears it every 1 ms, slightly less than 1 ms after
++     * its last clear, and must find it set. (Velxio local patch) */
++    if (now / SOF_PERIOD_NS > s->sof_clear_ns / SOF_PERIOD_NS) {
+         s->int_raw |= USB_SERIAL_JTAG_INT_SOF;
+     }
+ }
+@@ -56,7 +60,7 @@ static void esp32c6_jtag_update_irq(ESP32C6UsbJtagState *s)
+ 
+     /* An enabled SOF interrupt must fire without the guest polling */
+     if ((s->int_ena & USB_SERIAL_JTAG_INT_SOF) && !(s->int_raw & USB_SERIAL_JTAG_INT_SOF)) {
+-        timer_mod_ns(&s->sof_timer, s->sof_clear_ns + SOF_PERIOD_NS);
++        timer_mod_ns(&s->sof_timer, (s->sof_clear_ns / SOF_PERIOD_NS + 1) * SOF_PERIOD_NS);
+     } else {
+         timer_del(&s->sof_timer);
+     }
+-- 
+2.34.1
+

@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 6e1279722ce870bd5ddd79b4add85ad182bde71e Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Fri, 13 Nov 2026 00:06:07 +0000
-Subject: [PATCH 18/27] hw/misc/esp32c6_ledc: latch on PARA_UP; 0 % to the host on
+Subject: [PATCH 18/31] hw/misc/esp32c6_ledc: latch on PARA_UP; 0 % to the host on
  reset
 
 As on the chip (C6 TRM, LEDC_PARA_UP_CHn / LEDC_TIMERn_PARA_UP), a

@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 1420f3c84f6206fb18c91a8b4c2277aecab06e64 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 10:48:12 +0000
-Subject: [PATCH 2/27] hw/gpio/esp32c3: pin interrupts per the TRM (GPIO_STATUS,
+Subject: [PATCH 2/31] hw/gpio/esp32c3: pin interrupts per the TRM (GPIO_STATUS,
  PCPU_INT, pad pulls)
 
 GPIO_STATUS stayed 0 and STATUS_W1TC only dropped the source when no

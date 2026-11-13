@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 687d5832a194bb6810885226ff4a3f7354b358f8 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <velxio@localhost>
 Date: Fri, 13 Nov 2026 11:06:25 +0000
-Subject: [PATCH 27/27] esp32c6: RMT TX waveform on the pad, RMT RX channels
+Subject: [PATCH 27/31] esp32c6: RMT TX waveform on the pad, RMT RX channels
 
 From the real XIAO ESP32-C6 measurements (characterise/rmt). Espressif's
 esp-develop has no RMT model; the C6 RMT here had transmit channels for the

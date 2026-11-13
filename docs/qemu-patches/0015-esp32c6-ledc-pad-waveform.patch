@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From 1e0a69212042cd847d314e8fc5ea1791fc536bca Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 23:36:34 +0000
-Subject: [PATCH 15/27] hw/misc/esp32c6_ledc: PWM waveform on the pads for the host
+Subject: [PATCH 15/31] hw/misc/esp32c6_ledc: PWM waveform on the pads for the host
 
 New export qemu_picsimlab_set_ledc_waveform_pads(uint32_t mask), bit n =
 GPIOn, default 0. For a pad in the mask whose FUNC_OUT_SEL carries an LEDC

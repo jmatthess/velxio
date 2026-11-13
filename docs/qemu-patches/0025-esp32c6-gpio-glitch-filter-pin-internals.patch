@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From d64c4f2e1eefa5dc8711cf8681ff8995eeaf75f6 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <velxio@localhost>
 Date: Fri, 13 Nov 2026 10:31:50 +0000
-Subject: [PATCH 25/27] esp32c6: GPIO_EXT flex glitch filters on host input, GPIO_PIN
+Subject: [PATCH 25/31] esp32c6: GPIO_EXT flex glitch filters on host input, GPIO_PIN
  internals
 
 From the real XIAO ESP32-C6 measurements (characterise/gpio_electrical):

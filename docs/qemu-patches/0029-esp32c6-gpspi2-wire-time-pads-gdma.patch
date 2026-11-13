@@ -1,0 +1,380 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
+from 83a944ce + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From ee81815773cb12ae2c9e9db1cc0d58f73bb3826e Mon Sep 17 00:00:00 2001
+From: Velxio local patch <velxio@localhost>
+Date: Fri, 13 Nov 2026 12:03:02 +0000
+Subject: [PATCH 29/31] esp32c6: GPSPI2 wire time on the PCR clock, SCLK/CS0 on the
+ pads, GDMA
+
+From the real XIAO ESP32-C6 measurements (characterise/spi):
+
+ - Wire time: a transaction's bits are clocked at SCLK = the PCR's SPI2
+   function clock (PCR_SPI2_CLKM_CONF: XTAL 40 MHz after reset, PLL_F80M
+   once ESP-IDF's spi_master selected it) / CLOCK (CLKDIV_PRE + 1) x
+   (CLKCNT_N + 1), or the function clock with CLK_EQU_SYSCLK. CMD.USR reads
+   busy and TRANS_DONE rises only after them. The PCR selection survives
+   spi_bus_free(), so, as on the chip, Arduino's dividers (computed for
+   40 MHz) run at twice the asked frequency after an IDF bus was used.
+ - SCLK (FSPICLK_OUT, 63) and CS0 (FSPICS0_OUT, 68) are played on the pads
+   the matrix routes them to, in virtual time, into the internal nets (an RMT
+   RX across a jumper measures them), while anything looks: idle level
+   MISC.CK_IDLE_EDGE; the bit counter runs 0..N and SCLK is low for
+   (CLKCNT_L - CLKCNT_H) mod (N + 1) cycles of each bit (IDF: 50 %; Arduino
+   at 100 kHz: 13 / 12, as measured).
+ - GDMA: with DMA_CONF.DMA_TX_ENA / DMA_RX_ENA the data comes from / goes to
+   the GDMA channel serving SPI2 (peripheral 0), any length, instead of
+   W0-W15 (IDF spi_master over 64 bytes, or with DMA always).
+
+Measured (spi-c6.bin, MOSI-MISO and SCLK-RMT jumpers as internal nets), as
+on the chip: Arduino modes 0-3 MSB/LSB at 1 MHz, SCLK first level / 31
+levels / 40-40 ticks; 100 k / 1 M / 4 M / 8 M / 10 M / 20 MHz periods and
+duty (416/384 ... 6/4 ... 2/2 ticks); after the IDF tests every Arduino
+frequency doubles; 8 MHz 4096 bytes 4290 us (chip 4489, wire 4096); IDF
+DMA and non-DMA, interrupt and polling, 1-4096 bytes bit-exact, 4096 bytes
+at 10 MHz in 3303 us (chip 3312).
+---
+ hw/riscv/esp32c6_picsimlab.c   |   9 +-
+ hw/ssi/esp32c6_gpspi.c         | 186 ++++++++++++++++++++++++++++++++-
+ include/hw/ssi/esp32c6_gpspi.h |  24 +++++
+ 3 files changed, 214 insertions(+), 5 deletions(-)
+
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 10a5cbe..1a6bb90 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -551,8 +551,9 @@ static bool c6_sig_wanted(void *opaque, int sig)
+     return false;
+ }
+ 
+-/* A peripheral output signal (RMT TX 71 + ch) changed level: the pads the
+- * matrix routes it to drive their own inputs and their internal nets */
++/* A peripheral output signal (RMT TX 71 + ch, GPSPI2 SCLK 63 / CS0 68)
++ * changed level: the pads the matrix routes it to drive their own inputs
++ * and their internal nets */
+ static void c6_rmt_pad_out(void *opaque, int sig, int level)
+ {
+     for (int n = 0; n < ESP32C6_GPIO_COUNT; n++) {
+@@ -1109,6 +1110,10 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+      * mosi << 8) per byte (MISO from the host), picsimlab_spi_event_batch(0,
+      * buf, len) for write-only transfers, and its CS0-2 edges below. */
+     {
++        ms->spi2.pcr = &ms->pcr;
++        ms->spi2.gdma = ESP_GDMA(&ms->gdma);
++        ms->spi2.pad_out = c6_rmt_pad_out;
++        ms->spi2.pad_wanted = c6_sig_wanted;
+         sysbus_realize(SYS_BUS_DEVICE(&ms->spi2), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi2), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI2_BASE, mr, 0);
+diff --git a/hw/ssi/esp32c6_gpspi.c b/hw/ssi/esp32c6_gpspi.c
+index b8bcad4..e8d6945 100644
+--- a/hw/ssi/esp32c6_gpspi.c
++++ b/hw/ssi/esp32c6_gpspi.c
+@@ -11,7 +11,20 @@
+  * 0x3C, ST 0x40, SET 0x44). TRANS_DONE (bit 12) is raised when a transaction
+  * ends, which IDF's spi_master polls (spi_ll_usr_is_done) and takes its
+  * interrupt from; Arduino's SPIClass polls CMD.USR, which the S3 model
+- * clears. GDMA transfers (IDF spi_master over 64 bytes) are not modelled.
++ * clears.
++ *
++ * Wire time, the pads and GDMA (Velxio local patch): a transaction takes
++ * its bits at SCLK = the PCR's SPI2 function clock (PCR_SPI2_CLKM_CONF:
++ * XTAL 40 MHz after reset, PLL_F80M once ESP-IDF's spi_master selected it;
++ * the selection outlives spi_bus_free, so on the chip Arduino's 40 MHz-based
++ * dividers then run at twice the asked frequency) / CLOCK (CLKDIV_PRE + 1)
++ * x (CLKCNT_N + 1), or the function clock with CLK_EQU_SYSCLK. CMD.USR reads
++ * busy and TRANS_DONE rises only once the bits have been clocked. SCLK
++ * (FSPICLK_OUT, 63: low for (CLKCNT_L - CLKCNT_H) mod (N + 1) cycles of each
++ * bit and high for the rest, idle level MISC.CK_IDLE_EDGE) and CS0 (FSPICS0_OUT, 68)
++ * are played on their pads in virtual time for the machine's internal nets.
++ * With DMA_CONF.DMA_TX_ENA / DMA_RX_ENA the data goes from / to the GDMA
++ * channel that serves SPI2, any length, instead of W0-W15.
+  *
+  * Two C6 differences the S3 model does not see are handled here, around the
+  * CMD.USR write that runs a transaction:
+@@ -46,6 +59,15 @@
+ #include "qemu/host-utils.h"
+ #include "exec/memory.h"
+ #include "hw/ssi/esp32c6_gpspi.h"
++#include "hw/core/cpu.h"
++#include "sysemu/cpu-timers.h"
++#include "qemu/timer.h"
++
++#define C6SPI_CLOCK         0x0C
++#define C6SPI_MS_DLEN       0x1C
++#define C6SPI_DMA_CONF      0x30
++#define C6SPI_SIG_CLK       63
++#define C6SPI_SIG_CS0       68
+ 
+ REG32(C6SPI_DMA_INT_ENA, 0x34)
+ REG32(C6SPI_DMA_INT_CLR, 0x38)
+@@ -64,7 +86,7 @@ REG32(C6SPI_CTRL, 0x08)
+ REG32(C6SPI_USER, 0x10)
+     FIELD(C6SPI_USER, USR_MISO, 28, 1)
+ REG32(C6SPI_MISC, 0x20)
+-#define C6SPI_CTRL_REGS_SIZE  0x24
++#define C6SPI_CTRL_REGS_SIZE  0x34    /* CMD .. DMA_CONF */
+ #define C6SPI_MISC_RESET      0x3E              /* CS1-CS5 disabled */
+ #define C6SPI_W0              0x98
+ #define C6SPI_W_WORDS         16
+@@ -74,16 +96,113 @@ static void esp32c6_gpspi_update_irq(Esp32C6GpspiState *s)
+     qemu_set_irq(s->irq, (s->int_raw & s->int_ena) != 0);
+ }
+ 
+-/* The S3 model pulses its interrupt line when a transaction ends */
++/* The S3 model pulses its interrupt line when a transaction ends: TRANS_DONE
++ * once the wire time has passed */
+ static void esp32c6_gpspi_done(void *opaque, int n, int level)
+ {
+     Esp32C6GpspiState *s = ESP32C6_GPSPI(opaque);
+     if (level) {
++        if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->busy_until) {
++            s->done_pending = true;
++            return;
++        }
+         s->int_raw |= C6SPI_INT_TRANS_DONE;
+         esp32c6_gpspi_update_irq(s);
+     }
+ }
+ 
++static void esp32c6_gpspi_done_cb(void *opaque)
++{
++    Esp32C6GpspiState *s = ESP32C6_GPSPI(opaque);
++
++    if (s->done_pending) {
++        s->done_pending = false;
++        s->int_raw |= C6SPI_INT_TRANS_DONE;
++        esp32c6_gpspi_update_irq(s);
++    }
++    if (s->cs0_low) {
++        s->cs0_low = false;
++        if (s->pad_out) {
++            s->pad_out(s->pad_opaque, C6SPI_SIG_CS0, 1);
++        }
++    }
++}
++
++static void esp32c6_gpspi_sclk_cb(void *opaque)
++{
++    Esp32C6GpspiState *s = ESP32C6_GPSPI(opaque);
++    int idle = (s->misc >> 29) & 1;
++
++    if (!s->sclk_edges) {
++        return;
++    }
++    s->sclk_level ^= 1;
++    s->sclk_edges--;
++    if (s->pad_out) {
++        s->pad_out(s->pad_opaque, C6SPI_SIG_CLK, s->sclk_level);
++    }
++    if (s->sclk_edges) {
++        s->sclk_next += (s->sclk_level != idle) ? s->sclk_active_ns : s->sclk_idle_ns;
++        timer_mod_ns(&s->sclk_timer, s->sclk_next);
++    }
++}
++
++static uint32_t esp32c6_gpspi_inner_read(Esp32C6GpspiState *s, hwaddr addr);
++
++/* Time the transaction just run: busy for its bits, SCLK and CS0 on the pads */
++static void esp32c6_gpspi_wire(Esp32C6GpspiState *s, uint32_t bits)
++{
++    uint32_t clk = esp32c6_gpspi_inner_read(s, C6SPI_CLOCK);
++    double src = s->pcr ? esp32c6_pcr_get_clock_hz(s->pcr, ESP32C6_PCR_CLK_SPI2) : 40000000.0;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    double bit_ns, low_ns;
++
++    if (src <= 0) {
++        src = 40000000.0;
++    }
++    if (clk & (1u << 31)) {
++        bit_ns = 1e9 / src;
++        low_ns = bit_ns / 2;
++    } else {
++        /* The bit counter runs 0..N: SCLK (CPOL 0) falls at H and rises
++         * at L, so it is low for (L - H) mod (N + 1) cycles (IDF: H = N/2,
++         * L = N, 50 %; Arduino: H = 0, L = (N+1)/2, a 13/12 split at
++         * 100 kHz, as measured on the chip) */
++        uint32_t pre = (clk >> 18) & 0xF, n = (clk >> 12) & 0x3F;
++        uint32_t h = (clk >> 6) & 0x3F, l = clk & 0x3F;
++        double cyc = 1e9 * (pre + 1) / src;
++        bit_ns = cyc * (n + 1);
++        low_ns = cyc * (((int) l - (int) h + (int) n + 1) % (int) (n + 1));
++        if (low_ns <= 0 || low_ns >= bit_ns) {
++            low_ns = bit_ns / 2;
++        }
++    }
++    int64_t dur = (int64_t) (bits * bit_ns);
++    s->busy_until = now + dur;
++    timer_mod_ns(&s->done_timer, s->busy_until);
++    /* SCLK / CS0 edges only while a net peer or an input peripheral looks */
++    if (s->pad_out && s->pad_wanted &&
++        (s->pad_wanted(s->pad_opaque, C6SPI_SIG_CLK) ||
++         s->pad_wanted(s->pad_opaque, C6SPI_SIG_CS0))) {
++        int idle = (s->misc >> 29) & 1;
++        if (!(s->misc & 1)) {
++            s->cs0_low = true;
++            s->pad_out(s->pad_opaque, C6SPI_SIG_CS0, 0);
++        }
++        s->sclk_level = idle;
++        s->pad_out(s->pad_opaque, C6SPI_SIG_CLK, idle);
++        s->sclk_edges = 2 * bits;
++        /* the half away from the idle level first: high for CPOL 0 */
++        s->sclk_active_ns = (int64_t) (idle ? low_ns : bit_ns - low_ns);
++        s->sclk_idle_ns = (int64_t) (idle ? bit_ns - low_ns : low_ns);
++        s->sclk_next = now;
++        timer_mod_ns(&s->sclk_timer, now);
++    }
++    if (current_cpu && icount_enabled()) {
++        cpu_exit(current_cpu);
++    }
++}
++
+ static uint64_t esp32c6_gpspi_int_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     Esp32C6GpspiState *s = ESP32C6_GPSPI(opaque);
+@@ -152,12 +271,61 @@ static void esp32c6_gpspi_reverse_w(Esp32C6GpspiState *s)
+     }
+ }
+ 
++/* A DMA transaction: the bytes from the GDMA out channel serving SPI2 (or
++ * zeros) go out on the bus around CS0-5; the bytes received go to its in
++ * channel */
++static void esp32c6_gpspi_dma_transaction(Esp32C6GpspiState *s, uint32_t dma_conf,
++                                          uint32_t bits)
++{
++    bool wr_lsb = FIELD_EX32(s->ctrl, C6SPI_CTRL, WR_BIT_ORDER) != 0;
++    bool rd_lsb = FIELD_EX32(s->ctrl, C6SPI_CTRL, RD_BIT_ORDER) != 0;
++    bool mosi = (s->user >> 27) & 1;
++    bool miso = FIELD_EX32(s->user, C6SPI_USER, USR_MISO);
++    uint32_t n = (bits + 7) / 8;
++    uint32_t ch;
++    g_autofree uint8_t *buf = g_malloc0(n);
++
++    if (mosi && (dma_conf & (1u << 28)) && s->gdma &&
++        esp_gdma_get_channel_periph(s->gdma, GDMA_SPI2, ESP_GDMA_OUT_IDX, &ch)) {
++        esp_gdma_read_channel(s->gdma, ch, buf, n);
++    }
++    for (int i = 0; i < ESP32C6_GPSPI_CS_COUNT; i++) {
++        if (!(s->misc & (1u << i))) {
++            qemu_set_irq(s->cs[i], 0);
++        }
++    }
++    for (uint32_t i = 0; i < n; i++) {
++        uint8_t b = wr_lsb ? revbit8(buf[i]) : buf[i];
++        uint8_t r = ssi_transfer(esp32c6_gpspi_bus(s), b);
++        buf[i] = rd_lsb ? revbit8(r) : r;
++    }
++    for (int i = 0; i < ESP32C6_GPSPI_CS_COUNT; i++) {
++        if (!(s->misc & (1u << i))) {
++            qemu_set_irq(s->cs[i], 1);
++        }
++    }
++    if (miso && (dma_conf & (1u << 27)) && s->gdma &&
++        esp_gdma_get_channel_periph(s->gdma, GDMA_SPI2, ESP_GDMA_IN_IDX, &ch)) {
++        esp_gdma_write_channel(s->gdma, ch, buf, n);
++    }
++    s->done_pending = true;
++}
++
+ /* CMD.USR: one transaction, with CS1-5 and the bit order around the S3 model */
+ static void esp32c6_gpspi_transaction(Esp32C6GpspiState *s, uint32_t cmd)
+ {
+     bool wr_lsb = FIELD_EX32(s->ctrl, C6SPI_CTRL, WR_BIT_ORDER) != 0;
+     bool rd_lsb = FIELD_EX32(s->ctrl, C6SPI_CTRL, RD_BIT_ORDER) != 0;
+     bool miso = FIELD_EX32(s->user, C6SPI_USER, USR_MISO);
++    uint32_t bits = (esp32c6_gpspi_inner_read(s, C6SPI_MS_DLEN) & 0x3FFFF) + 1;
++    uint32_t dma_conf = esp32c6_gpspi_inner_read(s, C6SPI_DMA_CONF);
++
++    /* the busy time is set before the S3 model reports the end */
++    esp32c6_gpspi_wire(s, bits);
++    if (dma_conf & ((1u << 27) | (1u << 28))) {
++        esp32c6_gpspi_dma_transaction(s, dma_conf, bits);
++        return;
++    }
+ 
+     if (wr_lsb) {
+         esp32c6_gpspi_reverse_w(s);
+@@ -185,6 +353,10 @@ static uint64_t esp32c6_gpspi_ctrl_read(void *opaque, hwaddr addr, unsigned int
+     if (addr == A_C6SPI_MISC) {
+         return s->misc;
+     }
++    if (addr == A_C6SPI_CMD &&
++        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->busy_until) {
++        return esp32c6_gpspi_inner_read(s, addr) | (1u << 24);  /* USR: busy */
++    }
+     return esp32c6_gpspi_inner_read(s, addr);
+ }
+ 
+@@ -269,6 +441,12 @@ static void esp32c6_gpspi_reset_hold(Object *obj, ResetType type)
+     s->ctrl = 0;
+     s->user = 0;
+     s->misc = C6SPI_MISC_RESET;
++    timer_del(&s->done_timer);
++    timer_del(&s->sclk_timer);
++    s->busy_until = 0;
++    s->done_pending = false;
++    s->sclk_edges = 0;
++    s->cs0_low = false;
+     qemu_irq_lower(s->irq);
+ }
+ 
+@@ -287,6 +465,8 @@ static void esp32c6_gpspi_init(Object *obj)
+     memory_region_init_io(&s->ctrl_iomem, obj, &esp32c6_gpspi_ctrl_ops, s,
+                           TYPE_ESP32C6_GPSPI ".ctrl", C6SPI_CTRL_REGS_SIZE);
+     s->misc = C6SPI_MISC_RESET;
++    timer_init_ns(&s->done_timer, QEMU_CLOCK_VIRTUAL, esp32c6_gpspi_done_cb, s);
++    timer_init_ns(&s->sclk_timer, QEMU_CLOCK_VIRTUAL, esp32c6_gpspi_sclk_cb, s);
+     sysbus_init_mmio(sbd, &s->container);
+     sysbus_init_irq(sbd, &s->irq);
+ }
+diff --git a/include/hw/ssi/esp32c6_gpspi.h b/include/hw/ssi/esp32c6_gpspi.h
+index 37d991a..8205f93 100644
+--- a/include/hw/ssi/esp32c6_gpspi.h
++++ b/include/hw/ssi/esp32c6_gpspi.h
+@@ -10,6 +10,9 @@
+ #pragma once
+ 
+ #include "hw/sysbus.h"
++#include "qemu/timer.h"
++#include "hw/misc/esp32c6_pcr.h"
++#include "hw/dma/esp_gdma.h"
+ 
+ #define TYPE_ESP32C6_GPSPI "ssi.esp32c6.gpspi"
+ #define ESP32C6_GPSPI(obj) OBJECT_CHECK(Esp32C6GpspiState, (obj), TYPE_ESP32C6_GPSPI)
+@@ -37,6 +40,27 @@ typedef struct Esp32C6GpspiState {
+     uint32_t ctrl;
+     uint32_t user;
+     uint32_t misc;
++
++    /* Set by the machine: the PCR (PCR_SPI2_CLKM_CONF, the function clock
++     * the CLOCK divider divides; NULL = 40 MHz), the GDMA (peripheral
++     * SPI2) and where SCLK / CS0 (signals 63 / 68) go on the pads */
++    ESP32C6PcrState *pcr;
++    ESPGdmaState *gdma;
++    void (*pad_out)(void *opaque, int sig, int level);
++    bool (*pad_wanted)(void *opaque, int sig);  /* anything looking at sig? */
++    void *pad_opaque;
++
++    /* Wire time: CMD.USR reads busy and TRANS_DONE waits until busy_until */
++    QEMUTimer done_timer;
++    int64_t busy_until;
++    bool done_pending;
++    /* SCLK on the pad: edges left, the level now, the two half periods */
++    QEMUTimer sclk_timer;
++    uint32_t sclk_edges;
++    int sclk_level;
++    int64_t sclk_active_ns, sclk_idle_ns;
++    int64_t sclk_next;
++    bool cs0_low;
+ } Esp32C6GpspiState;
+ 
+ /* The SPI bus the transfers go out on ("spi" of the S3 device) */
+-- 
+2.34.1
+

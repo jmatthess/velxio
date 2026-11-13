@@ -10,7 +10,7 @@ Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 
 From c6562bfa59880bd5438dd1259247b931ae91dda3 Mon Sep 17 00:00:00 2001
 From: Velxio local patch <>
 Date: Thu, 12 Nov 2026 17:54:44 +0000
-Subject: [PATCH 13/27] hw/ssi/esp32c6_gpspi: GPSPI2 with the host SPI shim
+Subject: [PATCH 13/31] hw/ssi/esp32c6_gpspi: GPSPI2 with the host SPI shim
 
 GPSPI2 (FSPI) at 0x60081000 on interrupt source 72 (SPI2). The C6 GPSPI shares the
 ESP32-S3 GPSPI register map (CMD.USR bit 24, USER 0x10, MS_DLEN 0x1C, MISC

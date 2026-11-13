@@ -283,6 +283,10 @@ the C3 does not use.
 | `0025-esp32c6-gpio-glitch-filter-pin-internals.patch` | C6 GPIO_EXT flex glitch filters (window/threshold per filter), so the characterisation's `gpio_glitch` rows match the board; `get_internals(9)` exposes `GPIO_PINn` (open-drain bit) for the host; `velxio_cap_c6` = 4. | Velxio |
 | `0026-esp32c6-pcnt-internal-nets.patch` | New C6 PCNT model (`hw/misc/esp32c6_pcnt.c`): 4 units, edge/level actions, glitch filter (APB 40 MHz, fixed), limits, THRES0/1, ZERO with zero-cross mode, event latches as IDF's ISR reads them, interrupts, `PCR_PCNT_RST_EN` reset. Host input takes one path (set_pin -> flex filter -> GPIO/PCNT/RMT RX) via an input hook in the shared GPIO model (NULL on the C3). Internal nets: `qemu_picsimlab_set_internal_nets(pairs, n)` (atomic, under the BQL) lets LEDC/RMT TX waveforms reach a jumpered pad inside QEMU in guest time. `velxio_cap_c6` = 5. pcnt-c6.bin matches the board. | Velxio |
 | `0027-esp32c6-rmt-pad-waveform-rx.patch` | C6 RMT TX symbols played on the pad into internal nets (carrier, idle level, loop passes, TX_STOP/error idle the pad); RMT RX on channels 2/3 (idle threshold, min_ns filter, RX memory/wrap/RX_THR/RX_ERR, MEM_WADDR_EX, end marker as silicon stores it). Carrier demodulator not modelled. `velxio_cap_c6` = 6. rmt-c6.bin matches the board. | Velxio |
+| `0028-esp32c6-internal-net-followups.patch` | Review follow-ups to 0026/0027: internal nets set before `qemu_init` are stored, not BQL-locked; an output-enable change resyncs the pad (RMT level or GPIO latch); open-drain pads with latch 1 do not drive a net; a net change resyncs RMT and resumes an unwatched endless loop; RMT RX `last_word` cleared on reset / `MEM_WR_RST`. | Velxio |
+| `0029-esp32c6-gpspi2-wire-time-pads-gdma.patch` | C6 GPSPI2 wire time from the PCR SPI2 clock (reproduces silicon's doubled Arduino SPI clock after an IDF `spi_bus_initialize`/`free`), SCLK and CS0 played on the pads while watched, GDMA transfers. spi-c6.bin: 211 results, 0 FAIL against the board. | Velxio |
+| `0030-esp32c6-adc-attenuation-calibration.patch` | C6 ADC attenuation and saturation when the voltage is known (`qemu_picsimlab_set_apin_mv(ch, mV)`, or an ADC1 pad's level on an internal net); a raw `set_apin` code is returned unchanged; eFuse block version 2 calibration (no IDF warnings); 21 µs conversion (`analogRead` 36.5 µs as on the board). adc-c6.bin: 69 results, 0 FAIL. | Velxio |
+| `0031-esp32c6-usj-sof-frame-boundaries.patch` | USB-Serial-JTAG SOF on fixed 1 ms frame boundaries, so IDF's connection check sees the host connected and HWCDC no longer truncates long lines to 256 bytes. | Velxio |
 
 What the ESP32-C6 machine does not model yet: the RMT receive channels,
 carrier and `TX_SIM`; GPSPI2 GDMA transfers (IDF `spi_master` above 64 bytes;
@@ -368,6 +372,7 @@ rebuilding the image: `docker cp build/libqemu-riscv32.so velxio-dev:/app/lib/`
 | 83a944ce + docs/qemu-patches 0001-0023 (fresh unpack, plus exact timers from the hardware characterisation) | `f3e50d3e39522c7d705765738a93093398ae76182f1b5fb38dd4010831ee640e` |
 | 83a944ce + docs/qemu-patches 0001-0025 (adds C6 UART wire timing/break/line decode and GPIO glitch filters) | `7cc062a9af03b319e354b373bec14f15b3b18172be6cf087c5fb3d96167e7643` |
 | 83a944ce + docs/qemu-patches 0001-0027 (adds C6 PCNT, RMT RX and internal nets; Fable-reviewed) | `528ee5f9c33e542dd291541ef6814aaecd0c09aff4dda828ca8459fb7e39e4d0` |
+| 83a944ce + docs/qemu-patches 0001-0031 (adds C6 SPI wire time/GDMA, ADC attenuation/calibration, USJ SOF cadence) | `a97b3b3d813276394550b42bb39cb0a511cabb089fe916f187f55ed8bc1aa3bb` |
 
 These hashes do not reproduce on another machine: the library embeds build
 paths and debug info, and links static glib/slirp from the build host. The
