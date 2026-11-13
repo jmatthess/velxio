@@ -42,6 +42,7 @@ import type { BoardKind } from '../../types/board';
 import { stm32PinNameToLinear } from '../Stm32Bridge';
 import { boardPinToNumber } from '../../utils/boardPinMapping';
 import { sanitizeSpiceId } from './NetlistBuilder';
+import { getSameBoardNets } from '../Interconnect';
 
 // 3.3 V LVCMOS thresholds with a hysteresis band so a node hovering near the
 // midpoint doesn't chatter. A pulled-up idle input sits at ~3.3 V and a
@@ -88,11 +89,17 @@ export function connectDigitalInputsToMcu(): () => void {
       // STM32 names pins PA0/PC13/… and its PinManager + setPinState key on the
       // linear pin (port*16+pin); every other board uses plain GPIO numbers.
       const isStm32 = isStm32BoardKind(board.boardKind);
+      // Pads joined only to other pads of this board (sameBoardNets.ts): the
+      // QEMU worker relays those in guest time. A solve pushing its level in
+      // here arrives late, out of guest time, and overwrote what the worker
+      // had put on the input (the XIAO C6 loopback read 18-19 of 20).
+      const workerNets = new Set<number>(getSameBoardNets(board.id).flat());
       for (const [key, net] of pinNetMap) {
         if (!key.startsWith(prefix)) continue;
         const pinName = key.slice(prefix.length);
         const gpio = isStm32 ? stm32PinNameToLinear(pinName) : gpioFromPinName(pinName, board.boardKind);
         if (gpio < 0) continue;
+        if (workerNets.has(gpio)) continue; // a same-board net: the worker's
         if (driven.has(gpio)) continue; // the MCU drives this pin (digitalWrite)
         // A deck that still carries this pad's OWN source is stale: the pad
         // was an output when the netlist was built and has since been reset

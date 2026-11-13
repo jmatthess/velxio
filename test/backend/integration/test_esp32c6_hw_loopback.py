@@ -86,7 +86,7 @@ class LoopbackRun:
     complete RUN (RUN begin .. RUN end) or the timeout. Lines merged from
     every UART (the XIAO's Serial is the USB Serial/JTAG, uart 16)."""
 
-    def __init__(self, firmware: bytes, board_nets) -> None:
+    def __init__(self, firmware: bytes, board_nets, echo: bool = False) -> None:
         gate.need_lib()
         cfg = {'lib_path': str(gate.LIB), 'machine': gate.MACHINE,
                'firmware_b64': base64.b64encode(firmware.rstrip(b'\xff')).decode(),
@@ -96,6 +96,11 @@ class LoopbackRun:
         self.pin_events: dict[int, int] = {}
         self._buf: dict[int, bytearray] = {}
         self._done = threading.Event()
+        # `echo`: replay every D0 edge onto D1 as a host set_pin a few ms of
+        # host time later, as the tab's circuit solve did before same-board
+        # nets were the worker's alone (browser run 2: 18-19 of 20).
+        self._echo = echo
+        self._stdin_lock = threading.Lock()
         self._proc = subprocess.Popen([sys.executable, str(gate.WORKER)], stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self._proc.stdin.write((json.dumps(cfg) + '\n').encode())
@@ -103,11 +108,7 @@ class LoopbackRun:
         threading.Thread(target=self._read_out, daemon=True).start()
         threading.Thread(target=self._read_err, daemon=True).start()
         self._done.wait(RUN_SECONDS)
-        try:
-            self._proc.stdin.write(b'{"cmd": "stop"}\n')
-            self._proc.stdin.flush()
-        except OSError:
-            pass
+        self._send({'cmd': 'stop'})
         try:
             self._proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -127,6 +128,9 @@ class LoopbackRun:
             if evt.get('type') == 'gpio_change':
                 pin = int(evt.get('pin', -1))
                 self.pin_events[pin] = self.pin_events.get(pin, 0) + 1
+                if self._echo and pin == 0:
+                    threading.Timer(0.003, self._send, args=(
+                        {'cmd': 'set_pin', 'pin': 1, 'value': int(evt.get('state', 0))},)).start()
             if evt.get('type') != 'uart_tx':
                 continue
             uart, b = int(evt.get('uart', 0)), int(evt.get('byte', 0))
@@ -141,6 +145,14 @@ class LoopbackRun:
                 begun = True
             elif line == 'RUN end' and begun:
                 self._done.set()
+
+    def _send(self, obj: dict) -> None:
+        try:
+            with self._stdin_lock:
+                self._proc.stdin.write((json.dumps(obj) + '\n').encode())
+                self._proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
 
     def _read_err(self) -> None:
         for raw in self._proc.stderr:
@@ -196,3 +208,14 @@ def test_the_tab_is_not_flooded_with_pwm_edges(run: LoopbackRun) -> None:
     """The 1 kHz waveform on D2 is relayed to D3 inside the worker; the tab
     draws the PWM from ledc_duty, not from 2000 gpio_change events a second."""
     assert run.pin_events.get(2, 0) < 200, run.pin_events
+
+
+def test_a_late_host_echo_cannot_break_the_jumper() -> None:
+    """The browser's circuit solve used to push D1's net level back as a host
+    set_pin, late and out of guest time: gpio_loopback read 7-14 of 20 with
+    such an echo on the worker before the fix. A same-board net's pads are the
+    worker's, so the echo is ignored and the loop stays 20/20."""
+    gate.need_lib()
+    r = LoopbackRun(_image(), BOARD_NETS, echo=True)
+    verdict, rest = r.results().get('gpio_loopback', ('missing', ''))
+    assert verdict == 'PASS', f'gpio_loopback with a host echo: {verdict} {rest}'

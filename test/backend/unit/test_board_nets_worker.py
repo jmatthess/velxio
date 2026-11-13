@@ -188,3 +188,20 @@ def test_ledc_edges_on_a_masked_pad_are_relayed_not_reported(make):
 def test_no_mask_call_without_the_export(make):
     w = make(C6, bus_map={'spi': [], 'board_nets': [[2, 3]]})
     assert calls(w, 'ledc_wave_pads') == []
+
+
+# ── The host never drives a netted pad ───────────────────────────────────────
+
+def test_host_set_pin_on_a_netted_pad_is_ignored(make):
+    """A same-board net is the worker's: a host level for one of its pads (a
+    circuit solve echoing the net, late and out of guest time) must not
+    overwrite what the net's driver put there. Other pads are untouched."""
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[0, 1]]})
+    drive(w, 0, 1)
+    assert calls(w, 'set_pin')[-1] == [2, 1]
+    w.send({'cmd': 'set_pin', 'pin': 1, 'value': 0})   # the stale echo
+    w.send({'cmd': 'set_pin', 'pin': 5, 'value': 1})   # a button elsewhere
+    w.sync()
+    pins = calls(w, 'set_pin')
+    assert [2, 0] not in pins
+    assert [6, 1] in pins

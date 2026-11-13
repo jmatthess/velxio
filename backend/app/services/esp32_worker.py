@@ -1688,6 +1688,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         _pad_level_moved(gpio, level)
 
     _board_nets = _BoardNets(_net_write, _GPIO_COUNT, log=_log)
+    _net_set_pin_noted: set = set()
 
     # The C6 LEDC can drive its pad in virtual time (velxio_cap_c6 >= 3,
     # contract item 3), so a pulseIn() on a netted input sees the waveform.
@@ -3809,7 +3810,17 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             # interrupt never walked that path, which is why every ordinary
             # button and sensor worked while a rotary encoder ISR died on the
             # first real edge.
-            if int(cmd['pin']) not in _keypad_by_gpio:
+            # A pad of a same-board net is the worker's: its level comes from
+            # the net's driver in guest time (board_nets.py). A host level
+            # arrives late and out of guest time (a circuit solve echoing the
+            # net), and overwrote the relayed level: the XIAO C6 loopback read
+            # 18-19 of 20 in the browser and 20/20 headless.
+            if _board_nets and int(cmd['pin']) in _board_nets.pads():
+                if int(cmd['pin']) not in _net_set_pin_noted:
+                    _net_set_pin_noted.add(int(cmd['pin']))
+                    _log(f'[board-nets] set_pin on GPIO{cmd["pin"]} ignored: a same-board '
+                         'net drives it')
+            elif int(cmd['pin']) not in _keypad_by_gpio:
                 if _lock_iothread:
                     _lock_iothread(b'esp32_worker.py:set_pin', 0)
                 try:
