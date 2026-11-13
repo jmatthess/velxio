@@ -21,8 +21,8 @@ frontend would draw it from:
   adc_pot        potentiometer      set_adc 1650 mV -> analogRead() ~2048 (serial)
   dht22_line     DHT22              worker line model -> "T=23.4 H=56.7" (serial)
 
-A cell the emulator genuinely does not support is xfail(strict=True) with the
-reason; strict means an unexpected pass FAILS the run, which is the signal to
+A cell the emulator genuinely does not support is reported as xfail (pytest.xfail, called only after the run reached READY) with the
+reason; an unexpected pass FAILS the run, which is the signal to
 flip the cell to supported (and to update docs/wiki/esp32-component-matrix.md).
 A cell skips (never xfails) when the run cannot happen here: no libqemu / ROM,
 no worker, no image and no backend to compile one, or a missing Arduino library.
@@ -110,47 +110,53 @@ S3_NO_RMT = 'S3 picsimlab machine: no RMT model (esp32_rmt.c is the classic-ESP3
 @dataclasses.dataclass(frozen=True)
 class C6Pending:
     """A C6 cell that waits for a QEMU model. It is expected to PASS on a
-    libqemu-riscv32 that exports `velxio_cap_c6_<key>` (or when
-    VELXIO_MATRIX_C6_HAS lists the key, for a build without the markers), and
-    is a strict xfail otherwise, so the same test is right on the library in
-    /app/lib and on a newer one pointed at with VELXIO_LIBQEMU_RISCV32."""
-    key: str     # 'ledc' | 'i2c' | 'spi' | 'rmt'
+    libqemu-riscv32 whose `velxio_cap_c6` is >= C6_BUS_REVISION (2: the LEDC,
+    I2C, SPI and RMT models, docs/qemu-patches 0010-0013), or when
+    VELXIO_MATRIX_C6_HAS lists the key; a strict xfail otherwise. The same test
+    is then right on an older library in /app/lib and on a newer one pointed at
+    with VELXIO_LIBQEMU_RISCV32."""
+    key: str     # 'ledc' | 'i2c' | 'spi' | 'rmt' | 'ledc_waveform' | 'uart_rx'
     label: str
-
-    @property
-    def symbol(self) -> str:
-        return f'velxio_cap_c6_{self.key}'
+    revision: int = 2
 
     def reason(self) -> str:
-        return (f'pending Q2 {self.label}: this libqemu-riscv32 has no {self.symbol}, i.e. the '
-                f'esp32c6-picsimlab machine does not model it (c6-parity plan)')
+        return (f'pending Q2 {self.label}: this libqemu-riscv32 is below C6 revision '
+                f'{self.revision} (velxio_cap_c6), i.e. the esp32c6-picsimlab machine '
+                f'does not model it')
 
 
-def pending_q2(key: str, label: str) -> C6Pending:
-    return C6Pending(key, label)
+C6_BUS_REVISION = 2
+C6_BUSES = ('ledc', 'i2c', 'spi', 'rmt')
 
 
-def _c6_caps() -> set[str]:
-    """The C6 peripherals the library under test declares (see C6Pending)."""
+def pending_q2(key: str, label: str, revision: int = 2) -> C6Pending:
+    return C6Pending(key, label, revision)
+
+
+def c6_revision(lib: Path) -> int:
+    """`velxio_cap_c6` of a library: 0 when absent or not readable here. Read in
+    a child process, so libqemu (and its global state) is never loaded into
+    the pytest process that also runs the workers."""
+    probe = ('import ctypes, sys; '
+             'print(ctypes.c_int.in_dll(ctypes.CDLL(sys.argv[1]), "velxio_cap_c6").value)')
+    try:
+        out = subprocess.run([sys.executable, '-c', probe, str(lib)], capture_output=True,
+                             text=True, timeout=60)
+        return int(out.stdout.strip()) if out.returncode == 0 else 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+def _c6_supports():
+    """A predicate over C6Pending: does the library under test model it?
+    VELXIO_MATRIX_C6_HAS (a key list) overrides the revision read."""
     forced = os.environ.get('VELXIO_MATRIX_C6_HAS')
     if forced is not None:
-        return {k.strip() for k in forced.split(',') if k.strip()}
+        keys = {k.strip() for k in forced.split(',') if k.strip()}
+        return lambda pend: pend.key in keys
     lib = find_lib(FAMILIES['esp32-c6'])
-    if lib is None:
-        return set()
-    try:
-        import ctypes
-        handle = ctypes.CDLL(str(lib))
-    except OSError:
-        return set()
-    caps = set()
-    for key in ('ledc', 'i2c', 'spi', 'rmt'):
-        try:
-            getattr(handle, f'velxio_cap_c6_{key}')
-            caps.add(key)
-        except AttributeError:
-            pass
-    return caps
+    rev = c6_revision(lib) if lib is not None else 0
+    return lambda pend: rev >= pend.revision
 
 
 # ── Host-side helpers for the checks ─────────────────────────────────────────
@@ -172,7 +178,7 @@ class Run:
     `check(run)` is true, or at the timeout."""
 
     def __init__(self, family: Family, lib: Path, worker: Path, firmware: bytes,
-                 sensors: list | None = None) -> None:
+                 sensors: list | None = None, board_nets: list | None = None) -> None:
         self.family = family
         self.events: list[tuple[float, dict]] = []
         self.lines: list[tuple[float, int, str]] = []
@@ -183,6 +189,10 @@ class Run:
         cfg = {'lib_path': str(lib), 'machine': family.machine,
                'firmware_b64': base64.b64encode(firmware.rstrip(b'\xff')).decode(),
                'sensors': sensors or []}
+        if board_nets:
+            # Jumpers between two pads of the board, as the tab sends them
+            # (sameBoardNets.ts): the worker relays them in guest time.
+            cfg['board_nets'] = board_nets
         self._proc = subprocess.Popen([sys.executable, str(worker)], stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self._t0 = time.monotonic()
@@ -299,8 +309,8 @@ class Run:
 @dataclasses.dataclass(frozen=True)
 class Case:
     id: str
-    component: str      # tagName / metadata id of the part it stands for
-    example: str        # the example id in frontend/src/data the sketch mirrors
+    component: str | None   # tagName / metadata id of the part it stands for (None: no part)
+    example: str | None     # the example id in frontend/src/data the sketch mirrors (None: a probe row)
     bus: str
     sketch: str         # str.format template over the family's `pins`
     pins: dict          # family -> {name: value}
@@ -309,6 +319,7 @@ class Case:
     actions: Callable[[dict], list] = lambda p: []
     expect: dict = dataclasses.field(default_factory=dict)   # family -> xfail reason
     run_s: float = 12.0
+    board_nets: Callable[[dict], list] = lambda p: []
 
 
 def _line_with(run: Run, pattern: str) -> bool:
@@ -519,7 +530,180 @@ PINS = {
             'esp32-c3': {'pot': 2, 'ch': 2}, 'esp32-c6': {'pot': 1, 'ch': 1}},
     'dht': {'esp32': {'dht': 4}, 'esp32-s3': {'dht': 4},
             'esp32-c3': {'dht': 3}, 'esp32-c6': {'dht': 2}},
+    # UART1 moved by the matrix: RX, TX (C6: XIAO D7/D6, the hardware jumper).
+    # Not the S3's 17/18: those are UART1's IO_MUX pads, which IDF routes
+    # directly (FUNC_OUT_SEL stays 0, IN_SEL has no SIG_IN_SEL), so the worker
+    # cannot see which UART a jumper between them carries.
+    'uart': {'esp32': {'rx': 16, 'tx': 17}, 'esp32-s3': {'rx': 5, 'tx': 4},
+             'esp32-c3': {'rx': 7, 'tx': 6}, 'esp32-c6': {'rx': 17, 'tx': 16}},
+    'none': {'esp32': {}, 'esp32-s3': {}, 'esp32-c3': {}, 'esp32-c6': {}},
+    'hcsr04': {'esp32': {'trig': 5, 'echo': 18}, 'esp32-s3': {'trig': 5, 'echo': 6},
+               'esp32-c3': {'trig': 5, 'echo': 6}, 'esp32-c6': {'trig': 22, 'echo': 23}},
+    # LEDC out, jumpered input (C6: XIAO D2/D3)
+    'ledc_pulse': {'esp32': {'out': 25, 'inp': 26}, 'esp32-s3': {'out': 4, 'inp': 5},
+                   'esp32-c3': {'out': 4, 'inp': 5}, 'esp32-c6': {'out': 2, 'inp': 21}},
 }
+
+# 9. HC-SR04: the worker's echo line model, timed by pulseIn() on the guest clock.
+HCSR04_SKETCH = """
+void setup() {{
+  Serial.begin(115200);
+  pinMode({trig}, OUTPUT);
+  pinMode({echo}, INPUT);
+  Serial.println("MATRIX READY");
+}}
+void loop() {{
+  digitalWrite({trig}, LOW); delayMicroseconds(2);
+  digitalWrite({trig}, HIGH); delayMicroseconds(10);
+  digitalWrite({trig}, LOW);
+  unsigned long us = pulseIn({echo}, HIGH, 30000);
+  Serial.printf("hcsr04 us=%lu cm=%lu\\n", us, us / 58);
+  delay(200);
+}}
+"""
+
+
+def _hcsr04_check(run: Run, p: dict) -> bool:
+    for line in run.after_ready():
+        m = re.fullmatch(r'hcsr04 us=(\d+) cm=(\d+)', line)
+        if m and 38 <= int(m.group(2)) <= 42:
+            return True
+    return False
+
+
+# T1. UART1 at 115200 looped over a same-board jumper (TX pad -> RX pad), 5 bytes.
+UART_LOOP_SKETCH = """
+void setup() {{
+  Serial.begin(115200);
+  Serial1.begin(115200, SERIAL_8N1, {rx}, {tx});
+  Serial.println("MATRIX READY");
+}}
+void loop() {{
+  while (Serial1.available()) Serial1.read();
+  Serial1.print("HELLO");
+  Serial1.flush();
+  char buf[8] = {{0}};
+  int n = 0;
+  unsigned long t0 = millis();
+  while (n < 5 && millis() - t0 < 50) if (Serial1.available()) buf[n++] = (char)Serial1.read();
+  Serial.printf("uart got=%s n=%d\\n", buf, n);
+  delay(200);
+}}
+"""
+
+# T2. A hardware timer at 1 kHz counted over a 1 s window of millis() (virtual time).
+TIMER_SKETCH = """
+volatile uint32_t ticks = 0;
+void ARDUINO_ISR_ATTR onTick() {{ ticks++; }}
+hw_timer_t *tm = nullptr;
+void setup() {{
+  Serial.begin(115200);
+  tm = timerBegin(1000000);
+  timerAttachInterrupt(tm, &onTick);
+  timerAlarm(tm, 1000, true, 0);
+  Serial.println("MATRIX READY");
+}}
+void loop() {{
+  uint32_t t0 = ticks; unsigned long m0 = millis();
+  delay(1000);
+  uint32_t t1 = ticks; unsigned long m1 = millis();
+  Serial.printf("timer ticks=%lu ms=%lu\\n", (unsigned long)(t1 - t0), m1 - m0);
+}}
+"""
+
+
+def _timer_check(run: Run, p: dict) -> bool:
+    """The median of three 1 s windows within 2 % of 1000 ticks per 1000 ms:
+    one lucky window must not pass a timer that is systematically off."""
+    ratios = []
+    for line in run.after_ready():
+        m = re.fullmatch(r'timer ticks=(\d+) ms=(\d+)', line)
+        if m and int(m.group(2)) > 0:
+            ratios.append(int(m.group(1)) / int(m.group(2)))
+    if len(ratios) < 3:
+        return False
+    return abs(sorted(ratios[:3])[1] - 1.0) <= 0.02
+
+
+# T3. IDF spi_master: an interrupt-driven spi_device_transmit, full duplex
+# (4 bytes out, 4 read back), no Arduino SPI class in between.
+SPI_IDF_SKETCH = """
+#include "driver/spi_master.h"
+spi_device_handle_t dev;
+void setup() {{
+  Serial.begin(115200);
+  spi_bus_config_t bus = {{}};
+  bus.mosi_io_num = {mosi}; bus.miso_io_num = {miso}; bus.sclk_io_num = {sck};
+  bus.quadwp_io_num = -1; bus.quadhd_io_num = -1; bus.max_transfer_sz = 64;
+  esp_err_t e1 = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_DISABLED);
+  spi_device_interface_config_t dc = {{}};
+  dc.clock_speed_hz = 1000000; dc.mode = 0; dc.spics_io_num = {cs}; dc.queue_size = 1;
+  esp_err_t e2 = spi_bus_add_device(SPI2_HOST, &dc, &dev);
+  Serial.printf("spi init=%d,%d\\n", e1, e2);
+  Serial.println("MATRIX READY");
+}}
+void loop() {{
+  uint8_t tx[4] = {{0x9F, 0x01, 0x02, 0x03}}, rx[4] = {{0, 0, 0, 0}};
+  spi_transaction_t t = {{}};
+  t.length = 32; t.tx_buffer = tx; t.rx_buffer = rx;
+  esp_err_t r = spi_device_transmit(dev, &t);
+  Serial.printf("spi ret=%d rx=%02X%02X%02X%02X\\n", r, rx[0], rx[1], rx[2], rx[3]);
+  delay(300);
+}}
+"""
+
+
+def _spi_idf_check(run: Run, p: dict) -> bool:
+    return _line_with(run, r'spi ret=0 rx=[0-9A-F]{8}') and bytes([0x9F, 1, 2, 3]) in run.spi_stream()
+
+
+# T4. ledcReadFreq plus pulseIn of the LEDC pad, read on a jumpered input.
+LEDC_PULSE_SKETCH = """
+void setup() {{
+  Serial.begin(115200);
+  pinMode({inp}, INPUT);
+  ledcAttach({out}, 1000, 10);
+  ledcWrite({out}, 256);
+  Serial.println("MATRIX READY");
+}}
+void loop() {{
+  delay(20);
+  unsigned long hi = pulseIn({inp}, HIGH, 20000), lo = pulseIn({inp}, LOW, 20000);
+  Serial.printf("ledc freq=%lu hi=%lu lo=%lu\\n", (unsigned long)ledcReadFreq({out}), hi, lo);
+  delay(200);
+}}
+"""
+
+
+def _ledc_pulse_check(run: Run, p: dict) -> bool:
+    for line in run.after_ready():
+        m = re.fullmatch(r'ledc freq=(\d+) hi=(\d+) lo=(\d+)', line)
+        if not m:
+            continue
+        f, hi, lo = (int(x) for x in m.groups())
+        if 990 <= f <= 1010 and hi + lo > 0 and 950 < 1e6 / (hi + lo) < 1050 \
+                and 23 < 100 * hi / (hi + lo) < 27:
+            return True
+    return False
+
+
+NO_LEDC_WAVEFORM = ('{chip}: the LEDC model reports duty to the host (ledc_duty) but drives no pad '
+                    'waveform, so pulseIn() on a jumpered input times out (only the C6 LEDC '
+                    'drives its pad, velxio_cap_c6 >= 3)')
+HCSR04_S3_TIME = ('S3: the echo of a 40 cm target reads ~1200 us (20 cm): the S3 run is on host time '
+                  '(no -icount for Arduino on the Xtensa machines) and the echo model times the pulse '
+                  'on the guest clock, which runs ~2x fast against it')
+HCSR04_C3_TIME = ('C3: the echo of a 40 cm target reads 4640 us (80 cm), twice the width '
+                  '(pre-existing, seen on the 5933928 baseline too): the echo model counts '
+                  'GPIO_IN reads at -icount 3, and the C3 reads its pad twice per pulseIn loop')
+TIMER_ESP32_IRQ = ('ESP32: timerAlarm() never fires (ticks=0 per 1 s): the classic machine does not '
+                   'raise the timer-group alarm interrupt the arduino-esp32 3.x GPTimer driver uses')
+TIMER_RELOAD = ('{chip}: {ticks} ticks per 1000 ms of millis() (-2.5 %), outside the 2 % '
+                'tolerance: the auto-reloading timer-group alarm loses ~25 us per 1 ms period '
+                '(same on the S3, C3 and C6, so not the C6 clock tree alone)')
+SPI_IDF_XTENSA = ('{chip}: spi_bus_initialize/add_device succeed but spi_device_transmit() never '
+                  'returns: the GP-SPI2 model raises no transaction-done interrupt for '
+                  'IDF spi_master (Arduino SPIClass polls, which is why spi_ili9341 passes)')
 
 CASES = [
     Case('gpio_button', 'wokwi-pushbutton', 'esp32-blink-led', 'GPIO + interrupt',
@@ -553,6 +737,32 @@ CASES = [
          sensors=lambda p: [{'sensor_type': 'dht22', 'pin': p['dht'],
                              'temperature': 23.4, 'humidity': 56.7}],
          run_s=20.0),
+    Case('hcsr04_line', 'wokwi-hc-sr04', 'esp32-hcsr04', 'echo line model',
+         HCSR04_SKETCH, PINS['hcsr04'], _hcsr04_check,
+         sensors=lambda p: [{'sensor_type': 'hc-sr04', 'pin': p['trig'], 'echo_pin': p['echo'],
+                             'distance': 40}],
+         expect={'esp32-s3': HCSR04_S3_TIME, 'esp32-c3': HCSR04_C3_TIME}),
+    Case('uart_loop', None, None, 'UART1 over a same-board jumper (T1)',
+         UART_LOOP_SKETCH, PINS['uart'], lambda r, p: _line_with(r, r'uart got=HELLO n=5'),
+         board_nets=lambda p: [[p['tx'], p['rx']]],
+         expect={'esp32-c6': pending_q2('uart_rx', 'UART RX timeout (0015)', 3)}),
+    Case('hw_timer', None, None, 'hardware timer vs virtual time (T2)',
+         TIMER_SKETCH, PINS['none'], _timer_check, run_s=8.0,
+         expect={'esp32': TIMER_ESP32_IRQ,
+                 'esp32-s3': TIMER_RELOAD.format(chip='S3', ticks='965-978'),
+                 'esp32-c3': TIMER_RELOAD.format(chip='C3', ticks='974-976'),
+                 'esp32-c6': TIMER_RELOAD.format(chip='C6', ticks='973-978')}),
+    Case('spi_idf', 'wokwi-ili9341', None, 'IDF spi_master, interrupt-driven + read (T3)',
+         SPI_IDF_SKETCH, PINS['spi'], _spi_idf_check,
+         expect={'esp32': SPI_IDF_XTENSA.format(chip='ESP32'), 'esp32-s3': SPI_IDF_XTENSA.format(chip='S3'),
+                 'esp32-c3': C3_NO_SPI}),
+    Case('ledc_pulse', None, None, 'ledcReadFreq + pulseIn on a jumpered pad (T4)',
+         LEDC_PULSE_SKETCH, PINS['ledc_pulse'], _ledc_pulse_check,
+         board_nets=lambda p: [[p['out'], p['inp']]],
+         expect={'esp32': NO_LEDC_WAVEFORM.format(chip='ESP32'),
+                 'esp32-s3': NO_LEDC_WAVEFORM.format(chip='S3'),
+                 'esp32-c3': NO_LEDC_WAVEFORM.format(chip='C3'),
+                 'esp32-c6': pending_q2('ledc_waveform', 'LEDC pad waveform (0014)', 3)}),
 ]
 
 
@@ -652,26 +862,35 @@ def image_for(case: Case, family: Family, compile_missing: bool = True) -> bytes
 # ── The matrix ───────────────────────────────────────────────────────────────
 
 def _cells():
-    caps = _c6_caps()
+    """Every (row, family) cell, with the reason it is expected NOT to work,
+    or None. The expectation is applied inside the test, after the run gets
+    to READY: a missing library, a failed compile or a boot that never reaches
+    READY is a skip or a failure on every cell, never an expected failure."""
+    supports = _c6_supports()
     for case in CASES:
         for fam in FAMILIES.values():
             reason = case.expect.get(fam.name)
             if isinstance(reason, C6Pending):
-                reason = None if reason.key in caps else reason.reason()
-            marks = [pytest.mark.xfail(strict=True, reason=reason)] if reason else []
-            yield pytest.param(case, fam, id=f'{case.id}-{fam.name}', marks=marks)
+                reason = None if supports(reason) else reason.reason()
+            yield pytest.param(case, fam, reason, id=f'{case.id}-{fam.name}')
 
 
-@pytest.mark.parametrize('case,family', list(_cells()))
-def test_component(case: Case, family: Family) -> None:
+@pytest.mark.parametrize('case,family,unsupported', list(_cells()))
+def test_component(case: Case, family: Family, unsupported: str | None) -> None:
     lib = find_lib(family)
     if lib is None or WORKER is None:
         _skip(f'libqemu-{family.arch}.so with {family.rom} beside it, or esp32_worker.py, not found')
     fw = image_for(case, family)
     pins = case.pins[family.name]
-    run = Run(family, lib, WORKER, fw, sensors=case.sensors(pins))
+    run = Run(family, lib, WORKER, fw, sensors=case.sensors(pins), board_nets=case.board_nets(pins))
     ok = run.drive(case.actions(pins), lambda r: case.check(r, pins), boot_s=45.0, run_s=case.run_s)
     assert run.ready_at is not None, f'{case.id} on {family.name}: never printed {READY!r}' + run.report()
+    if unsupported:
+        if ok:
+            pytest.fail(f'{case.id} on {family.name} PASSED but is listed as unsupported '
+                        f'({unsupported}): flip the cell (remove it from the row expect dict) '
+                        f'and update docs/wiki/esp32-component-matrix.md')
+        pytest.xfail(unsupported)
     assert ok, f'{case.id} on {family.name}: the {case.component} did not react' + run.report()
 
 
@@ -685,8 +904,10 @@ def test_rows_stand_for_real_examples_and_parts() -> None:
     examples = ''.join(p.read_text(encoding='utf-8') for p in data.glob('examples*.ts'))
     catalogue = meta.read_text(encoding='utf-8')
     for case in CASES:
-        assert f"id: '{case.example}'" in examples, (case.id, case.example)
-        assert f'"{case.component}"' in catalogue, (case.id, case.component)
+        if case.example is not None:
+            assert f"id: '{case.example}'" in examples, (case.id, case.example)
+        if case.component is not None:
+            assert f'"{case.component}"' in catalogue, (case.id, case.component)
         assert set(case.pins) == set(FAMILIES), (case.id, 'a pin row per family')
 
 

@@ -34,28 +34,69 @@ four chips at once.
 | `rmt_ws2812` | `wokwi-neopixel` (`esp32-neopixel-colours`) | RMT | `ws2812_update {pin: the DIN pad, pixels: [the colour]}` |
 | `adc_pot` | `wokwi-potentiometer` (`esp32-joystick`) | ADC1 | `set_adc` 1650 mV makes `analogRead()` return about 2048 (serial) |
 | `dht22_line` | `wokwi-dht22` (`esp32-dht22`) | single-wire line model | Adafruit DHT prints `T=23.4 H=56.7`, the record's values |
+| `hcsr04_line` | `wokwi-hc-sr04` (`esp32-hcsr04`) | echo line model | `pulseIn()` of the echo for a 40 cm target reads 38-42 cm (serial) |
+| `uart_loop` (T1) | jumper (probe row) | UART1 over a same-board net | `Serial1` at 115200 sends `HELLO` on its TX pad and reads all 5 bytes back on the jumpered RX pad within 50 ms (`board_nets`) |
+| `hw_timer` (T2) | none (probe row) | hardware timer | a 1 kHz `timerAlarm` counts 1000 +-2 % ticks per 1000 ms of `millis()` (virtual time), median of three windows |
+| `spi_idf` (T3) | `wokwi-ili9341` (probe row) | IDF `spi_master` | an interrupt-driven `spi_device_transmit` of 4 bytes full duplex returns `ESP_OK` with the read bytes, and the bytes are in `spi_batch` |
+| `ledc_pulse` (T4) | jumper (probe row) | LEDC pad waveform | `ledcReadFreq` = 1000 Hz and `pulseIn` on the jumpered input measures 950-1050 Hz at 23-27 % |
+
+Probe rows (T1-T4, from the 2026-11-12 review) have no gallery example; they
+check what a component row cannot see: UART RX at a real baud rate, time
+against the virtual clock, interrupt-driven SPI with a read, and the LEDC
+level on the pad.
 
 The sketches use only the core API, and the DHT library that the backend
 image installs. Third-party drivers such as Adafruit_SSD1306 or ESP32Servo are
 not used: the matrix tests the emulator, not library availability.
 
-## Support table (2026-11-12, libqemu-riscv32 6e37a973, libqemu-xtensa 138bc5a7)
+## Support table (2026-11-13, libqemu-riscv32 72183438 = C6 revision 3, libqemu-xtensa 138bc5a7)
 
 | Row | esp32 | esp32-s3 | esp32-c3 | esp32-c6 |
 |---|---|---|---|---|
 | gpio_button | pass | pass | pass | pass |
-| ledc_servo | pass | pass | pass | xfail: pending LEDC model (pass on parity build 7a2abc02) |
-| i2c_ssd1306 | pass | pass | pass | xfail: pending I2C model (pass on 7a2abc02) |
-| i2c_bmp280 | pass | pass | pass | xfail: pending I2C model (pass on 7a2abc02) |
-| spi_ili9341 | pass | pass | xfail (1) | xfail: pending GPSPI2 model |
-| rmt_ws2812 | pass | xfail (2) | xfail (3) | xfail: pending RMT model |
+| ledc_servo | pass | pass | pass | pass |
+| i2c_ssd1306 | pass | pass | pass | pass |
+| i2c_bmp280 | pass | pass | pass | pass |
+| spi_ili9341 | pass | pass | xfail (1) | pass |
+| rmt_ws2812 | pass | xfail (2) | xfail (3) | pass |
 | adc_pot | pass | pass | pass | pass |
 | dht22_line | pass | pass | pass | pass |
+| hcsr04_line | pass | xfail (4) | xfail (5) | pass |
+| uart_loop (T1) | pass | pass | pass | pass |
+| hw_timer (T2) | xfail (6) | xfail (7) | xfail (7) | xfail (7) |
+| spi_idf (T3) | xfail (8) | xfail (8) | xfail (1) | pass |
+| ledc_pulse (T4) | xfail (9) | xfail (9) | xfail (9) | pass |
 
 1. **C3 SPI.** In the C3 picsimlab machine, GP-SPI2 is an unimplemented
    device: there is no picsimlab_spi shim and the CS handler is commented out.
 2. **S3 RMT.** The S3 machine has no RMT model.
 3. **C3 RMT.** In the C3 picsimlab machine, RMT is an unimplemented device.
+4. **S3 HC-SR04.** A 40 cm echo reads about 1200 us (20 cm). The S3's Arduino
+   run is on host time while the echo model times the pulse on the guest clock.
+5. **C3 HC-SR04.** A 40 cm echo reads 4640 us (80 cm). This predates the C6
+   work: the 5933928 baseline reads the same.
+6. **ESP32 hardware timer.** `timerAlarm()` never fires (0 ticks). The classic
+   machine does not raise the timer-group alarm interrupt that the
+   arduino-esp32 3.x GPTimer driver uses.
+7. **Hardware timer drift on the S3, C3 and C6.** 965-978 ticks per
+   1000 ms of `millis()` (-2.5 %); the check takes the median of three 1 s
+   windows. All three chips lose about 25 us per 1 ms auto-reload period, so
+   this is the timer-group alarm reload, not only the C6 clock tree (review
+   M2).
+8. **ESP32/S3 IDF `spi_master`.** Init succeeds, but `spi_device_transmit()`
+   never returns: the GP-SPI2 model raises no transaction-done interrupt. The
+   Arduino `SPIClass` polls, which is why `spi_ili9341` passes. The C6 passes
+   on 72183438.
+9. **LEDC pad waveform.** The ESP32, S3 and C3 LEDC models report the duty
+   (`ledc_duty`) but drive no level on the pad, so `pulseIn` times out. Only
+   the C6 LEDC drives its pad, from C6 revision 3 on.
+
+C6 cells follow the library's revision:
+- **Revision 1** (6e37a973): the LEDC, I2C, SPI and RMT cells are expected
+  failures.
+- **Revision 2** (ce614559): `uart_loop` and `ledc_pulse` are expected
+  failures. The UART RX timeout was decoded with the C3 layout, and the LEDC
+  drove no pad.
 
 **LEDC routing on every chip.** The servo row used to fail on the S3 and the
 C3. `ledc_route_signal` in `esp32_signals.py` applied the classic 71-86
@@ -75,20 +116,23 @@ the C3's FSPICS3-5 (71-73), were all read as LEDC before.
 ## Expectations: xfail and skip
 
 **C6 cells that wait for a QEMU model** (`pending_q2(key, label)` in the row's
-`expect`) follow the library under test. The cell is expected to pass when
-`libqemu-riscv32` exports `velxio_cap_c6_<key>` (`ledc`, `i2c`, `spi`, `rmt`),
-and it is a strict xfail otherwise. The same file is therefore right on the
-library in `/app/lib` and on a newer build that `VELXIO_LIBQEMU_RISCV32`
-points at. For a build without the markers, `VELXIO_MATRIX_C6_HAS=ledc,i2c`
-declares the set by hand. The parity build `7a2abc02` predates the markers,
-and with `VELXIO_MATRIX_C6_HAS=ledc,i2c` it passes the C6 LEDC and both I2C
-rows; its C3 column is unchanged.
+`expect`) follow the library under test. They are expected to pass when
+`libqemu-riscv32`'s `velxio_cap_c6` is 2 or more, which means the LEDC,
+I2C_EXT0, GPSPI2 and RMT models (docs/qemu-patches 0010-0013) are present.
+Otherwise they are expected failures. The revision is read in a child
+process, so libqemu is never loaded into the pytest process. The same file is
+therefore right on an older library and on a newer one.
+`VELXIO_MATRIX_C6_HAS=ledc,i2c,...` overrides the set by hand, for a build in
+between.
 
-- **`xfail(strict=True, reason=...)`** marks a cell the emulator genuinely does
-  not support today. The reason must say what is missing, concretely enough
-  that the reader knows what to build. Because the marker is **strict**, an
-  unexpected pass *fails* the run (`XPASS(strict)`), and that failure is the
-  signal to flip the cell. When a library starts carrying a model, delete the
+- **xfail** marks a cell the emulator genuinely does not support today: the
+  row's `expect` gives the family a reason. The reason must say what is
+  missing, concretely enough that the reader knows what to build. The cell
+  still has to get as far as the sketch's READY line, so a missing library, a
+  failed compile or a boot that never gets there is never hidden behind an
+  expected failure. Only then, if the component check fails, does the test
+  call `pytest.xfail(reason)`. If the check passes, the test **fails** and
+  says to flip the cell. When a library starts carrying a model, delete the
   family from the row's `expect` and update the table above.
 - **`skip`** means the cell could not run on this host. That happens when
   libqemu, the chip ROM or the worker is missing, when there is no image and
@@ -152,7 +196,7 @@ prefix docker commands with `MSYS_NO_PATHCONV=1`.)
 | `VELXIO_LIBQEMU_XTENSA` / `VELXIO_LIBQEMU_RISCV32` | The library to test, with the chip ROM beside it. Default: `/app/lib`, then `backend/app/services`. Point `VELXIO_LIBQEMU_RISCV32` at a new C3/C6 build. |
 | `VELXIO_ESP32_WORKER` | Worker script under test. Default: the repo's, then `/app/app/services`. |
 | `VELXIO_MATRIX_STRICT` | `1`: every skip is a failure. |
-| `VELXIO_MATRIX_C6_HAS` | Comma list (`ledc,i2c,spi,rmt`) overriding the `velxio_cap_c6_*` markers read from the C6 library. |
+| `VELXIO_MATRIX_C6_HAS` | Comma list (`ledc,i2c,spi,rmt`) overriding what `velxio_cap_c6 >= 2` says about the C6 library. |
 
 Image files are named `<row>__<family>__<sha256(fqbn, sketch)[:16]>.bin`. An
 edited sketch therefore compiles again by itself, and a stale image is never
@@ -166,6 +210,37 @@ docker exec -w /tmp/m/repo/test/backend/integration velxio-dev \
 A full run with prebuilt images takes about 3 minutes (32 cells). On a warm
 backend, compiling everything takes a few minutes more. Each family's first
 build is a cold IDF build, and so is any sketch that pulls in a library.
+
+## Running it in CI
+
+No workflow runs the matrix today. A runner needs the patched
+`libqemu-riscv32.so`, whose QEMU source is licence-gated
+(docs/BUILD-QEMU.md section 7), so adding a workflow that builds it is not
+possible. A job that would work, once a pinned library is available to CI as
+a private artifact:
+
+1. **Container.** Use the published Docker image, which has the toolchains,
+   the ROMs and `libqemu-xtensa.so`, plus `pip install pytest`.
+2. **Pinned library.** Fetch it from the private artifact store into
+   `/opt/velxio-qemu/`, check it against the pinned sha256 (the
+   `qemu-backup/SHA256SUMS` hash of the library under test, 72183438...
+   today), and put `esp32c3-rom.bin` and `esp32c6-rom.bin` beside it. Export
+   `VELXIO_LIBQEMU_RISCV32=/opt/velxio-qemu/libqemu-riscv32.so`.
+3. **Prebuilt images.** Fetch the matrix images (the 52 files in
+   `velxio-shared/matrix-images`, hash-named) into a directory and export
+   `VELXIO_MATRIX_PREBUILT` to it. No compiling is needed. An edited sketch
+   changes its hash, so its image is missing and the cell fails under strict
+   mode: rebuild the images with `--prebuild` and upload them with the
+   change.
+4. **Run.** Run with `VELXIO_MATRIX_STRICT=1`, so any skip is a failure:
+   `python -m pytest -rxXs test/backend/integration/test_esp32_component_matrix.py test/backend/integration/test_esp32c6_hw_loopback.py`.
+   Then run the C3/C6 gate suites with `VELXIO_REQUIRE_C6=1`.
+5. **Library bumps.** Bumping the pinned library is a one-line hash change.
+   The strict expectations, including revision-gated C6 cells and the
+   `pytest.fail` on an unexpected pass, report every cell that changed state.
+
+The full matrix takes about 3 minutes on prebuilt images, and the C3/C6 gates
+about 6 minutes.
 
 ## Worker-level unit tests for the C6 buses
 
