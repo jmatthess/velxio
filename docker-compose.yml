@@ -36,8 +36,16 @@ services:
       # tempfile.TemporaryDirectory behaviour).
       - VELXIO_PERSISTENT_BUILD_DIR=1
       # Rust (esp-hal) build lane for ESP32-C3/C6. It runs the project's
-      # build.rs and proc-macros as root, so it is enabled only here, with
-      # the port bound to 127.0.0.1 above. Unset/0 = Rust compiles refused.
+      # build.rs and proc-macros (and every dependency's) on this machine,
+      # so it is enabled only here, with the port bound to 127.0.0.1 above.
+      # Unset/0 = Rust compiles refused.
+      #
+      # !!! WARNING !!! Do NOT publish port 3080 beyond localhost while this
+      # is on: no reverse proxy, no tunnel (cloudflared, ngrok, tailscale
+      # funnel), no 0.0.0.0 binding. nginx inside the container is always the
+      # backend's peer, so the backend cannot tell a remote visitor from you:
+      # anyone who reaches the port gets unauthenticated code execution in
+      # this container. The backend logs the same warning at startup.
       - VELXIO_RUST_ENABLE=1
     volumes:
       - ./data:/app/data

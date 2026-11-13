@@ -49,7 +49,24 @@ async def lifespan(_app: FastAPI):
     # private overlay's register_pro() can add more. Running zero hooks is
     # the expected behavior of a stateless OSS image.
     await run_lifespan_startup()
+    _warn_if_rust_lane_on()
     yield
+
+
+def _warn_if_rust_lane_on() -> None:
+    """M2: the Rust lane runs arbitrary build scripts. Say so at startup, so
+    nobody publishes this server without knowing."""
+    import os
+    if os.environ.get("VELXIO_RUST_ENABLE", "").strip() != "1":
+        return
+    logger.warning(
+        "VELXIO_RUST_ENABLE=1: the Rust build lane is ON. A Rust compile runs the "
+        "project's build.rs and proc-macros (and those of every crate it pulls in) "
+        "on this server. Keep the port on 127.0.0.1: publishing it beyond localhost "
+        "(a reverse proxy, a tunnel, a 0.0.0.0 port binding) gives anyone who can "
+        "reach it code execution in the container (as the build user, root if "
+        "VELXIO_RUST_BUILD_USER is unset)."
+    )
 
 
 app = FastAPI(
