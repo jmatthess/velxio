@@ -10,7 +10,7 @@ from `qemu_main_loop()`, on the thread the worker starts for QEMU, by calling
 the worker's registered callbacks the way the C side does:
 
   per-byte SPI   picsimlab_spi_event(id, mosi << 8) -> MISO   (hw/ssi/picsimlab_spi.c)
-  SPI CS edge    picsimlab_spi_event(id, (((cs & 3) << 1 | level) << 8) | 0x01)
+  SPI CS edge    picsimlab_spi_event(id, (((cs << 1) | level) << 8) | 0x01), cs 0-5
   bulk SPI       picsimlab_spi_event_batch(0, buf, len), write-only (hw/ssi/esp32_spi.c)
   GPIO output    picsimlab_write_pin(slot, level), slot = gpio + 1 on ESP32
   I2C            picsimlab_i2c_event(bus, addr, op | data << 8) -> ack / data
@@ -165,7 +165,7 @@ class FakeLibQemu:
             return {'miso': [int(cbs.picsimlab_spi_event(bus, (b & 0xFF) << 8))
                              for b in op['bytes']]}
         if kind == 'cs':
-            ev = ((((int(op['cs']) & 3) << 1) | (int(op['level']) & 1)) << 8) | 0x01
+            ev = ((((int(op['cs']) & 0x7F) << 1) | (int(op['level']) & 1)) << 8) | 0x01
             cbs.picsimlab_spi_event(int(op.get('bus', 0)), ev)
             return {}
         if kind == 'batch':

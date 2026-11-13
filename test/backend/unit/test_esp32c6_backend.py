@@ -441,6 +441,18 @@ class TestC6Signals(unittest.TestCase):
         self.assertEqual(w.RTC_PULL_MAP_BY_FAMILY['esp32c6'], {})
         self.assertEqual(len(w.RTC_PULL_MAP_BY_FAMILY['esp32']), 12)
 
+    def test_spi_cs_index_decode_per_chip(self):
+        def ev(cs, level=0):
+            return ((((cs << 1) | level) << 8) | 0x01)
+        for cs in range(6):
+            self.assertEqual(sig.spi_cs_index(C6, ev(cs)), cs)
+            self.assertEqual(sig.spi_cs_index('xiao-esp32c6', ev(cs, 1)), cs)
+        # Classic and S3 keep the two-bit field exactly as before.
+        for machine in ('esp32-picsimlab', 'esp32s3-picsimlab', C3):
+            for cs in range(4):
+                self.assertEqual(sig.spi_cs_index(machine, ev(cs)), cs)
+            self.assertEqual(sig.spi_cs_index(machine, ev(4)), 0)
+
     def test_one_usj_uart_id(self):
         self.assertIs(m.USJ_UART_ID, sig.USJ_UART_ID)
         self.assertIs(w.USJ_UART_ID, sig.USJ_UART_ID)

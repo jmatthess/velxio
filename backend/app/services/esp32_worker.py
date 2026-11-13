@@ -1372,6 +1372,8 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
     # right above an 8-bit field).
     _sel_mask = out_sel_mask(machine)
     _sig_gpio_out = _sigmod.sig_gpio_out_idx(machine)  # SIG_GPIO_OUT_IDX, per chip
+    # A chip whose CS events carry more than CS0-CS3 (the C6's CS0-CS5).
+    _spi_cs_wide = _sigmod.SPI_CS_INDEX_MASK_BY_CHIP[_sigmod._chip_of(machine)] > 0x3
     # Pads the LEDC routing scan reads. 40 on every chip but the C6, as it has
     # always been; the C6's gpio_out_sel has 31 entries and a read past it
     # would be another block's memory.
@@ -3118,7 +3120,11 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             # CS line change of the peripheral's own chip select. Recorded
             # before recomputing who is selected; whether it selects anything
             # depends on which pad, if any, the matrix routes it to.
-            cs_idx = (event >> 9) & 0x3
+            # CS0-CS2 in two bits on the classic/S3, CS0-CS5 on the C6
+            # (esp32_signals.SPI_CS_INDEX_MASK_BY_CHIP). An edge on a line no
+            # pad carries (Arduino toggles CS1-CS5 around every transaction)
+            # still only reaches entries of that index, and is not relayed.
+            cs_idx = _sigmod.spi_cs_index(machine, event)
             level  = (event >> 8) & 0x1
             _hw_cs_edge(unit, cs_idx, level)
             _recompute_spi_selection()
@@ -3135,7 +3141,14 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             # them before it sees this edge.
             with _spi_buf_lock:
                 _flush_spi_batch_locked()
-            _emit({'type': 'spi_event', 'bus': unit, 'event': event})
+            # On the C6, `cs` and `level` decoded here beside the raw event:
+            # the tab's `(event >> 9) & 3` cannot read CS4/CS5. The classic,
+            # S3 and C3 events keep their exact shape.
+            evt = {'type': 'spi_event', 'bus': unit, 'event': event}
+            if _spi_cs_wide:
+                evt['cs'] = cs_idx
+                evt['level'] = level
+            _emit(evt)
             return SPI_IDLE_MISO
 
         one = _spi_one[0]

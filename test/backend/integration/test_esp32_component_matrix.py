@@ -612,6 +612,36 @@ void loop() {{
 """
 
 
+# T2a. The same timer free-running: its counter read over 1 s of millis().
+# This is the time base itself; T2 (the alarm row) adds the reload behaviour.
+TIMER_FREE_SKETCH = """
+hw_timer_t *tm = nullptr;
+void setup() {{
+  Serial.begin(115200);
+  tm = timerBegin(1000000);
+  Serial.println("MATRIX READY");
+}}
+void loop() {{
+  uint64_t c0 = timerRead(tm); unsigned long m0 = millis();
+  delay(1000);
+  uint64_t c1 = timerRead(tm); unsigned long m1 = millis();
+  Serial.printf("timer count=%lu ms=%lu\\n", (unsigned long)(c1 - c0), m1 - m0);
+}}
+"""
+
+
+def _timer_free_check(run: Run, p: dict) -> bool:
+    """Median of three windows: 1 MHz counts per ms within 1 %."""
+    ratios = []
+    for line in run.after_ready():
+        m = re.fullmatch(r'timer count=(\d+) ms=(\d+)', line)
+        if m and int(m.group(2)) > 0:
+            ratios.append(int(m.group(1)) / (1000 * int(m.group(2))))
+    if len(ratios) < 3:
+        return False
+    return abs(sorted(ratios[:3])[1] - 1.0) <= 0.01
+
+
 def _timer_check(run: Run, p: dict) -> bool:
     """The median of three 1 s windows within 2 % of 1000 ticks per 1000 ms:
     one lucky window must not pass a timer that is systematically off."""
@@ -698,9 +728,11 @@ HCSR04_C3_TIME = ('C3: the echo of a 40 cm target reads 4640 us (80 cm), twice t
                   'GPIO_IN reads at -icount 3, and the C3 reads its pad twice per pulseIn loop')
 TIMER_ESP32_IRQ = ('ESP32: timerAlarm() never fires (ticks=0 per 1 s): the classic machine does not '
                    'raise the timer-group alarm interrupt the arduino-esp32 3.x GPTimer driver uses')
-TIMER_RELOAD = ('{chip}: {ticks} ticks per 1000 ms of millis() (-2.5 %), outside the 2 % '
-                'tolerance: the auto-reloading timer-group alarm loses ~25 us per 1 ms period '
-                '(same on the S3, C3 and C6, so not the C6 clock tree alone)')
+TIMER_RELOAD = ('{chip}: {ticks} alarms per 1000 ms of millis() (-2.5 %). On silicon the '
+                'auto-reload happens in the counter at the alarm instant and a 1 kHz alarm counts '
+                '1000; the timer-group model reloads when the ISR re-arms the alarm, so every '
+                'period gains the interrupt latency (~25 us). The free-running counter is exact '
+                '(hw_timer_free). Same on the S3, C3 and C6.')
 SPI_IDF_XTENSA = ('{chip}: spi_bus_initialize/add_device succeed but spi_device_transmit() never '
                   'returns: the GP-SPI2 model raises no transaction-done interrupt for '
                   'IDF spi_master (Arduino SPIClass polls, which is why spi_ili9341 passes)')
@@ -746,7 +778,9 @@ CASES = [
          UART_LOOP_SKETCH, PINS['uart'], lambda r, p: _line_with(r, r'uart got=HELLO n=5'),
          board_nets=lambda p: [[p['tx'], p['rx']]],
          expect={'esp32-c6': pending_q2('uart_rx', 'UART RX timeout (0015)', 3)}),
-    Case('hw_timer', None, None, 'hardware timer vs virtual time (T2)',
+    Case('hw_timer_free', None, None, 'free-running hardware timer vs virtual time (T2a)',
+         TIMER_FREE_SKETCH, PINS['none'], _timer_free_check, run_s=8.0),
+    Case('hw_timer', None, None, 'hardware timer alarm rate vs virtual time (T2)',
          TIMER_SKETCH, PINS['none'], _timer_check, run_s=8.0,
          expect={'esp32': TIMER_ESP32_IRQ,
                  'esp32-s3': TIMER_RELOAD.format(chip='S3', ticks='965-978'),

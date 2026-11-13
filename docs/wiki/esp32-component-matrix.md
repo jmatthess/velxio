@@ -36,7 +36,8 @@ four chips at once.
 | `dht22_line` | `wokwi-dht22` (`esp32-dht22`) | single-wire line model | Adafruit DHT prints `T=23.4 H=56.7`, the record's values |
 | `hcsr04_line` | `wokwi-hc-sr04` (`esp32-hcsr04`) | echo line model | `pulseIn()` of the echo for a 40 cm target reads 38-42 cm (serial) |
 | `uart_loop` (T1) | jumper (probe row) | UART1 over a same-board net | `Serial1` at 115200 sends `HELLO` on its TX pad and reads all 5 bytes back on the jumpered RX pad within 50 ms (`board_nets`) |
-| `hw_timer` (T2) | none (probe row) | hardware timer | a 1 kHz `timerAlarm` counts 1000 +-2 % ticks per 1000 ms of `millis()` (virtual time), median of three windows |
+| `hw_timer_free` (T2a) | none (probe row) | hardware timer time base | the free-running 1 MHz counter (`timerRead`) advances 1000 +-1 % counts per ms of `millis()`, median of three windows |
+| `hw_timer` (T2) | none (probe row) | hardware timer alarm | a 1 kHz auto-reload `timerAlarm` fires 1000 +-2 % times per 1000 ms of `millis()`, median of three windows |
 | `spi_idf` (T3) | `wokwi-ili9341` (probe row) | IDF `spi_master` | an interrupt-driven `spi_device_transmit` of 4 bytes full duplex returns `ESP_OK` with the read bytes, and the bytes are in `spi_batch` |
 | `ledc_pulse` (T4) | jumper (probe row) | LEDC pad waveform | `ledcReadFreq` = 1000 Hz and `pulseIn` on the jumpered input measures 950-1050 Hz at 23-27 % |
 
@@ -78,11 +79,12 @@ not used: the matrix tests the emulator, not library availability.
 6. **ESP32 hardware timer.** `timerAlarm()` never fires (0 ticks). The classic
    machine does not raise the timer-group alarm interrupt that the
    arduino-esp32 3.x GPTimer driver uses.
-7. **Hardware timer drift on the S3, C3 and C6.** 965-978 ticks per
-   1000 ms of `millis()` (-2.5 %); the check takes the median of three 1 s
-   windows. All three chips lose about 25 us per 1 ms auto-reload period, so
-   this is the timer-group alarm reload, not only the C6 clock tree (review
-   M2).
+7. **Hardware timer alarm rate on the S3, C3 and C6.** 965-978 alarms per
+   1000 ms (-2.5 %). On silicon the auto-reload happens in the counter at the
+   alarm instant, so a 1 kHz alarm counts exactly 1000. The timer-group model
+   reloads only when the ISR re-arms the alarm, so every period gains the
+   interrupt latency (~25 us); Q2 confirmed this. The time base is correct:
+   the free-running counter row (`hw_timer_free`) is within 1 %.
 8. **ESP32/S3 IDF `spi_master`.** Init succeeds, but `spi_device_transmit()`
    never returns: the GP-SPI2 model raises no transaction-done interrupt. The
    Arduino `SPIClass` polls, which is why `spi_ili9341` passes. The C6 passes

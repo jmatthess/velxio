@@ -271,6 +271,61 @@ def test_c6_spi_cs1_is_signal_101_not_69(chip_worker):
     assert w.wait_for(lambda: w.events('spi_event'))
 
 
+@pytest.mark.parametrize('index,signal', [(4, 104), (5, 105)])
+def test_c6_cs4_cs5_decode_to_their_own_index(chip_worker, index, signal):
+    """The C6 GPSPI2 reports CS0-CS5; CS4/CS5 need more than the classic two
+    bits ((event >> 9) & 3 read CS4 as CS0 and CS5 as CS1)."""
+    w = chip_worker(C6)
+    w.guest('matrix', out_sel={'7': OEN | signal})
+    w.cs(index, 0)
+    w.cs(index, 1)
+    assert w.wait_for(lambda: len(w.events('spi_event')) >= 2)
+    evs = w.events('spi_event')
+    assert [(e['cs'], e['level']) for e in evs] == [(index, 0), (index, 1)]
+    assert all(e['bus'] == 2 and (e['event'] >> 9) == index for e in evs)
+
+
+def test_c6_cs4_edge_is_not_cs0(chip_worker):
+    """Only CS0 is routed (FSPICS0 on a pad). A CS4 edge must not read as CS0:
+    with the two-bit decode it did, and the tab saw its CS0 device selected."""
+    w = chip_worker(C6)
+    w.guest('matrix', out_sel={'16': OEN | 68})
+    w.cs(4, 0)
+    w.cs(4, 1)
+    _flush(w)
+    assert w.events('spi_event') == []
+    w.cs(0, 0)
+    assert w.wait_for(lambda: w.events('spi_event'))
+    assert [(e['cs'], e['level']) for e in w.events('spi_event')] == [(0, 0)]
+
+
+def test_c6_unrouted_cs1_to_cs5_toggles_are_silent(chip_worker):
+    """Arduino's SPIClass toggles every CS line around each transaction even
+    when none is routed: no event reaches the tab for those, the bytes do."""
+    w = chip_worker(C6)
+    w.guest('matrix', out_sel={'16': OEN | 68})
+    for cs in range(1, 6):
+        w.cs(cs, 0)
+    w.spi([0xAB])
+    for cs in range(1, 6):
+        w.cs(cs, 1)
+    _flush(w)
+    assert w.events('spi_event') == []
+    assert w.spi_stream() == bytes([0xAB])
+
+
+@pytest.mark.parametrize('cs', [0, 1, 2])
+def test_classic_cs_decode_unchanged(chip_worker, cs):
+    """The classic machine keeps (event >> 9) & 3: HSPI CS0-2 = 11, 61, 62."""
+    w = chip_worker(CLASSIC)
+    w.guest('matrix', out_sel={'15': (11, 61, 62)[cs]})
+    w.cs(cs, 0)
+    assert w.wait_for(lambda: w.events('spi_event'))
+    e = w.events('spi_event')[0]
+    # The classic event keeps its exact shape: no decoded fields added.
+    assert e == {'type': 'spi_event', 'bus': 2, 'event': ((cs << 1) << 8) | 0x01}
+
+
 # ── ADC ──────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize('channel', [0, 2, 6])

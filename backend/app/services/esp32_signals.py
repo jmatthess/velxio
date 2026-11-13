@@ -468,6 +468,25 @@ SPI_CS_OUT_IDX_BY_CHIP = {
 }
 
 
+# Width of the chip-select index in a picsimlab CS event, per chip. The event
+# is ((((cs << 1) | level) << 8) | 0x01). The classic ESP32 and S3 machines
+# report CS0-CS2 and the decode has always been `(event >> 9) & 0x3`; the C6
+# GPSPI2 (docs/qemu-patches, round 3) reports CS0-CS5, and CS4/CS5 need the
+# wider field: with `& 3` a CS4 edge read as CS0 and selected the wrong device.
+# The C3 machine attaches no SPI shim; its row keeps the classic width.
+SPI_CS_INDEX_MASK_BY_CHIP = {
+    'esp32': 0x3,
+    'esp32-s3': 0x3,
+    'esp32-c3': 0x3,
+    'esp32-c6': 0x7F,
+}
+
+
+def spi_cs_index(machine: str, event: int) -> int:
+    """The chip-select index of a CS event (op 0x01) on this chip."""
+    return (int(event) >> 9) & SPI_CS_INDEX_MASK_BY_CHIP[_chip_of(machine or '')]
+
+
 def spi_units(machine: str) -> dict[int, int]:
     """QEMU's picsimlab_spi id -> the SoC's SPI unit, for a machine string."""
     if not machine:
