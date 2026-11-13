@@ -336,8 +336,9 @@ GAPS: dict[str, list[tuple[str, str]]] = {
         (r'^rmt_pattern$', 'the RX frame ends one symbol short: the board receives 14 levels including '
                            'the trailing H0 end marker, the emulator 13 [G5.1]'),
         (r'^rmt_ws2812', 'the 361-character RESULT line is cut at ~256 characters on the USB Serial/JTAG '
-                         'port and runs into the next line (HWCDC drops what the 64-byte-per-ms USJ '
-                         'cannot drain in time) [G12]'),
+                         'port and runs into the next line: QEMU raises USJ SOF 1 ms after the guest '
+                         'clears it, so the IDF 1 kHz SOF watchdog misses it, HWCDC thinks the host '
+                         'is unplugged and keeps only what fits its 256-byte TX ring [G12]'),
         (r'^rmt_carrier_38k$', 'the first carrier pulse is H87 ticks; the board starts with H83 '
                                '(carrier start-up) [G5.2]'),
     ],
