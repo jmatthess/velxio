@@ -3450,7 +3450,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
         board.boardKind,
         mode === 'micropython' || mode === 'espidf' || mode === 'rust' ? mode : 'arduino',
       );
-      editorStore.createFileGroup(board.activeFileGroupId, modeSeed ?? mode);
+      editorStore.createFileGroup(board.activeFileGroupId, modeSeed ?? mode, board.boardKind);
       editorStore.setActiveGroup(board.activeFileGroupId);
     },
 

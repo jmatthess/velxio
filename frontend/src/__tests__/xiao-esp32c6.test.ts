@@ -137,6 +137,31 @@ describe('XIAO ESP32-C6 examples', () => {
     expect(ex.wires!.some((w) => w.start.pinName === 'D10' || w.end.pinName === 'D10')).toBe(true);
   });
 
+  it('starts every language with a one-second blink on the built-in LED', () => {
+    const sim = useSimulatorStore.getState();
+    const id = sim.addBoard(KIND, 50, 50, 'c6-with-custom-id');
+    const editor = useEditorStore.getState();
+    for (const [mode, pin, delay] of [
+      ['arduino', 'LED_BUILTIN', 'delay(1000)'],
+      ['micropython', 'Pin(15, Pin.OUT)', 'time.sleep(1)'],
+      ['espidf', 'GPIO_NUM_15', 'pdMS_TO_TICKS(1000)'],
+      ['rust', 'peripherals.GPIO15', 'delay.delay_millis(1000)'],
+    ] as const) {
+      sim.setBoardLanguageMode(id, mode);
+      const board = useSimulatorStore.getState().boards.find((b) => b.id === id)!;
+      expect(board.languageMode).toBe(mode);
+      const [main] = editor.getGroupFiles(board.activeFileGroupId);
+      expect(main.content).toContain(pin);
+      expect(main.content).toContain(delay);
+      if (mode === 'rust') {
+        expect(main.content).not.toContain('interrupt');
+        expect(main.content.trimEnd().split('\n').length).toBeLessThanOrEqual(20);
+        expect(useEditorStore.getState().openGroupFileIds[board.activeFileGroupId]).toEqual([main.id]);
+      }
+    }
+    editor.deleteFileGroup('group-c6-with-custom-id');
+  });
+
   it('the Rust example seeds the stock Rust template, in Rust mode', async () => {
     const ex = exampleProjects.find((e) => e.id === 'xiao-esp32c6-rust-blink')!;
     expect(ex.languageMode).toBe('rust');
