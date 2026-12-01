@@ -294,6 +294,11 @@ export VELXIO_CARGO_HOME="$VX/cargo-cache"
 export VELXIO_RUST_BUILD_ROOT="$VX/build"
 EOF
   mkdir -p "$VX/build/artifacts" "$VX/libcache" "$VX/ccache" "$VX/cargo-cache"
+  # espidf_compiler._find_arduino_libraries_dir() probes ~/Arduino/libraries
+  # first and /root/Arduino/libraries next; as a non-root user that second
+  # stat raises PermissionError and fails every ESP32 build. Having the first
+  # candidate present (arduino-cli's own default sketchbook) avoids it.
+  mkdir -p "$HOME/Arduino/libraries"
   cat "$VX/env.sh"
 }
 
