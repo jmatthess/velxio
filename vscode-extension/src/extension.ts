@@ -20,10 +20,13 @@ import { ProjectConfig } from './ProjectConfig';
 import { SerialTerminal } from './SerialTerminal';
 import { FileWatcher } from './FileWatcher';
 import { WebviewProxy } from './WebviewProxy';
+import { IntelliSense } from './IntelliSense';
+import { newProject } from './newProject';
 import { BOARD_FQBN, BOARD_LABELS, RUST_BOARDS, isEsp32Board, type BoardKind } from './types';
 
 let backend: BackendManager;
 let webviewProxy: WebviewProxy;
+let intelliSense: IntelliSense;
 let serialTerminal: SerialTerminal;
 let fileWatcher: FileWatcher;
 let outputChannel: vscode.OutputChannel;
@@ -43,6 +46,7 @@ export function activate(context: vscode.ExtensionContext): VelxioApi {
   outputChannel = vscode.window.createOutputChannel('Velxio');
   backend = new BackendManager(outputChannel, context.extensionPath);
   webviewProxy = new WebviewProxy((line) => outputChannel.appendLine(line));
+  intelliSense = new IntelliSense(context.extensionPath, (line) => outputChannel.appendLine(line), context);
   serialTerminal = new SerialTerminal();
   fileWatcher = new FileWatcher();
 
@@ -102,6 +106,27 @@ export function activate(context: vscode.ExtensionContext): VelxioApi {
       }
     }),
 
+    vscode.commands.registerCommand('velxio.refreshIntelliSense', async () => {
+      const root = getWorkspaceRoot();
+      if (!root) {
+        void vscode.window.showErrorMessage('Velxio: open a project folder first.');
+        return;
+      }
+      await refreshIntelliSense(root, true);
+    }),
+
+    vscode.commands.registerCommand('velxio.newProject', () => newProject(context, async (root) => {
+      // Arduino-cli boards and Rust need no build for their flags: do it now,
+      // before the folder opens. ESP32 sketches get theirs on first open
+      // (their flags come from the project's first ESP-IDF build).
+      const cfg = new ProjectConfig(root);
+      const board = cfg.getBoard();
+      const language = cfg.getLanguageMode();
+      if (language === 'rust' || !isEsp32Board(board)) {
+        await intelliSense.generate({ root, board, language, interactive: false });
+      }
+    }, backend.resolveBackendDir())),
+
     vscode.commands.registerCommand('velxio.runRustSimulation', runRustSimulation),
 
     vscode.commands.registerCommand('velxio.exportRustProject', exportRustProject),
@@ -142,13 +167,12 @@ export function activate(context: vscode.ExtensionContext): VelxioApi {
         const boardKind = selected.description as BoardKind;
         updateStatusBar(boardKind);
 
-        // Persist in velxio.toml if the project has one
+        // Persist the choice in velxio.toml (created if missing) so the
+        // compile, the panel and IntelliSense all agree on the board.
         const workspaceRoot = getWorkspaceRoot();
         if (workspaceRoot) {
-          const config = new ProjectConfig(workspaceRoot);
-          if (config.readVelxioToml()) {
-            await config.createDefaultConfig(boardKind);
-          }
+          new ProjectConfig(workspaceRoot).setBoard(boardKind);
+          if (IntelliSense.autoEnabled()) void refreshIntelliSense(workspaceRoot, false);
         }
 
         SimulatorPanel.current?.setBoard(boardKind);
@@ -165,7 +189,25 @@ export function activate(context: vscode.ExtensionContext): VelxioApi {
       updateStatusBar(config.getBoard());
       statusBarItem.show();
     }
+    if (IntelliSense.autoEnabled() && config.isVelxioProject()) {
+      void refreshIntelliSense(workspaceRoot, false);
+    }
   }
+
+  // A sketch whose #include set changed may pull in another library
+  // (arduino-cli adds library include dirs per sketch): regenerate.
+  let includeSignature = '';
+  context.subscriptions.push(vscode.workspace.onDidSaveTextDocument((doc) => {
+    const root = getWorkspaceRoot();
+    if (!root || !IntelliSense.autoEnabled() || !/\.(ino|pde|h|hpp|c|cpp)$/.test(doc.fileName)) return;
+    if (!doc.fileName.startsWith(root)) return;
+    const sig = doc.getText().split(/\r?\n/).filter((l) => /^\s*#\s*include\b/.test(l)).join('\n');
+    const key = `${doc.fileName}\n${sig}`;
+    if (includeSignature && key !== includeSignature && includeSignature.startsWith(doc.fileName + '\n')) {
+      void refreshIntelliSense(root, false);
+    }
+    includeSignature = key;
+  }));
 
   // Re-send diagram.json to an open panel when the file changes on disk.
   const diagramWatcher = vscode.workspace.createFileSystemWatcher('**/diagram.json');
@@ -204,6 +246,37 @@ export function deactivate() {
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
+
+/** (Re)generate IntelliSense for the project at `root`. */
+async function refreshIntelliSense(root: string, interactive: boolean): Promise<void> {
+  const config = new ProjectConfig(root);
+  const board = config.getBoard();
+  const language = config.getLanguageMode();
+  await intelliSense.generate({
+    root, board, language, interactive,
+    buildOnce: () => buildOnce(root),
+  });
+}
+
+/** Compile the project on the backend without loading it (ESP-IDF flags need a build dir). */
+async function buildOnce(root: string): Promise<boolean> {
+  const config = new ProjectConfig(root);
+  const board = config.getBoard();
+  const files = await config.getSketchFiles();
+  if (!files.some((f) => f.name.endsWith('.ino'))) return false;
+  await startBackend();
+  const cts = new vscode.CancellationTokenSource();
+  try {
+    const result = await runCompileJob(
+      { files, board_fqbn: BOARD_FQBN[board], board_kind: board },
+      { report: () => undefined }, cts.token, () => undefined,
+    );
+    if (!result.success) outputChannel.appendLine(`[IntelliSense] build failed: ${result.error ?? firstErrorLine(result.stderr) ?? ''}`);
+    return result.success;
+  } finally {
+    cts.dispose();
+  }
+}
 
 /** Start the backend (if needed) and return the API base the webview must use. */
 async function startBackend(): Promise<string> {
@@ -369,6 +442,9 @@ async function compileAndLoad(panel: SimulatorPanel): Promise<boolean> {
     }
     panel.compileStatus('success');
     outputChannel.appendLine('[Compile] Success — firmware loaded into the simulator');
+    // A green build may have resolved new libraries (or made the first
+    // ESP-IDF build dir): keep IntelliSense on the same flags.
+    if (IntelliSense.autoEnabled() && language !== 'rust') void refreshIntelliSense(workspaceRoot, false);
     return true;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

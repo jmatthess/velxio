@@ -124,6 +124,28 @@ export class ProjectConfig {
     return files;
   }
 
+  /** A folder Velxio should act on: velxio.toml, diagram.json, a sketch or a Cargo project. */
+  isVelxioProject(): boolean {
+    if (this.readVelxioToml() || fs.existsSync(path.join(this.workspaceRoot, 'diagram.json'))) return true;
+    if (fs.existsSync(path.join(this.workspaceRoot, 'Cargo.toml'))) return true;
+    try {
+      return fs.readdirSync(this.workspaceRoot).some((f) => f.endsWith('.ino'));
+    } catch {
+      return false;
+    }
+  }
+
+  /** Set `board` in velxio.toml, keeping its other keys (created if missing). */
+  setBoard(board: BoardKind): void {
+    const tomlPath = path.join(this.workspaceRoot, 'velxio.toml');
+    const text = fs.existsSync(tomlPath) ? fs.readFileSync(tomlPath, 'utf-8') : '[velxio]\nversion = 1\n';
+    const line = `board = "${board}"`;
+    const next = /^\s*board\s*=.*$/m.test(text)
+      ? text.replace(/^\s*board\s*=.*$/m, line)
+      : text.replace(/^\[velxio\]\s*$/m, `[velxio]\n${line}`);
+    fs.writeFileSync(tomlPath, next.includes(line) ? next : `${next.trimEnd()}\n${line}\n`, 'utf-8');
+  }
+
   /** Create a default velxio.toml in the workspace */
   async createDefaultConfig(board: BoardKind): Promise<void> {
     const tomlPath = path.join(this.workspaceRoot, 'velxio.toml');

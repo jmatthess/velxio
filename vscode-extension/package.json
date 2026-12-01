@@ -2,7 +2,7 @@
   "name": "velxio-simulator",
   "displayName": "Velxio Simulator",
   "description": "Offline Arduino, Raspberry Pi Pico and ESP32 (XIAO ESP32-C6, Arduino and Rust) simulator for VS Code. Compiles with a local Velxio backend (in WSL2 on Windows) and runs the real Velxio canvas in a side panel. No account, no Docker.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "publisher": "your-publisher",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -32,7 +32,8 @@
   "activationEvents": [
     "workspaceContains:velxio.toml",
     "workspaceContains:diagram.json",
-    "workspaceContains:Cargo.toml"
+    "workspaceContains:Cargo.toml",
+    "workspaceContains:*.ino"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -87,6 +88,18 @@
         "title": "Set Up WSL Backend",
         "category": "Velxio",
         "icon": "$(tools)"
+      },
+      {
+        "command": "velxio.newProject",
+        "title": "New Project",
+        "category": "Velxio",
+        "icon": "$(new-folder)"
+      },
+      {
+        "command": "velxio.refreshIntelliSense",
+        "title": "Refresh IntelliSense",
+        "category": "Velxio",
+        "icon": "$(refresh)"
       },
       {
         "command": "velxio.restartBackend",
@@ -162,6 +175,11 @@
             "Run the backend from its own venv on this OS (AVR/RP2040 only on Windows)"
           ],
           "description": "Where the Velxio backend runs."
+        },
+        "velxio.intellisense.autoGenerate": {
+          "type": "boolean",
+          "default": true,
+          "description": "Write .vscode/c_cpp_properties.json (a \"Velxio\" configuration), .vscode/compile_commands.json and rust-analyzer settings from the real compile flags on open, board change and after each successful build. Off: only 'Velxio: Refresh IntelliSense' writes them."
         },
         "velxio.wslDistro": {
           "type": "string",
