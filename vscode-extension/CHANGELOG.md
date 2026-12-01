@@ -3,6 +3,25 @@
 All notable changes to the **Velxio Simulator** VS Code extension are
 documented here.
 
+## 0.5.0
+
+### Added
+
+- IntelliSense from the real compile flags (arduino-cli compilation database
+  for AVR / RP2040, the backend's ESP-IDF `compile_commands.json` for the
+  ESP32 family): a `Velxio` configuration in `.vscode/c_cpp_properties.json`
+  (merged, never clobbering other configurations), `.vscode/compile_commands.json`
+  for clangd, a Windows-side header mirror, `.ino` → C++ with `Arduino.h`
+  force-included. Regenerated on open, board change, successful builds and
+  `#include` changes; **Velxio: Refresh IntelliSense**;
+  `velxio.intellisense.autoGenerate`.
+- rust-analyzer settings for esp-hal projects (target triple, chip feature,
+  `allTargets: false`) and a one-time hint with the Windows rustup commands.
+- **Velxio: New Project** (Arduino sketch for any board, or Rust for the XIAO
+  ESP32-C6 from the backend template).
+- One-time recommendations for the C/C++ and rust-analyzer extensions.
+- `Velxio: Select Board` now always records the board in `velxio.toml`.
+
 ## 0.4.0
 
 ### Added

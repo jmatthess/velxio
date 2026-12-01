@@ -95,6 +95,8 @@ minutes (cold ESP-IDF tree); later builds reuse it.
 | `Velxio: Run Simulation` | Compile, load and start. |
 | `Velxio: Stop Simulation` | Stop the running board. |
 | `Velxio: Select Board` | Pick the target board (written to `velxio.toml` if the project has one). |
+| `Velxio: New Project` | Scaffold an Arduino sketch or a Rust XIAO ESP32-C6 project with diagram.json and IntelliSense. |
+| `Velxio: Refresh IntelliSense` | Regenerate the C/C++ / rust-analyzer configuration from the real compile flags. |
 | `Velxio: Set Up WSL Backend` | Provision `~/.velxio` in the WSL distro (`scripts/setup-wsl.sh`). |
 | `Velxio: Restart Backend` | Stop and start the backend (after setup, or after editing backend code). |
 | `Velxio: Open Deployed Simulator` | Open your self-hosted Velxio web app (`velxio.deployedSimulatorUrl`). |
@@ -106,6 +108,7 @@ minutes (cold ESP-IDF tree); later builds reuse it.
 | Setting | Default | Description |
 |---|---|---|
 | `velxio.defaultBoard` | `arduino-uno` | Board used when neither `velxio.toml` nor `diagram.json` names one. |
+| `velxio.intellisense.autoGenerate` | `true` | Regenerate IntelliSense automatically (open, board change, builds). |
 | `velxio.backendHost` | `auto` | `wsl` (default on Windows) or `native`. |
 | `velxio.wslDistro` | `Ubuntu-22.04` | Distro that hosts the backend in WSL mode. |
 | `velxio.backendPath` | `E:\GitRepos\velxio\backend` | `backend/` folder of a Velxio checkout (Windows path). If missing: next to the extension, then the workspace. |
@@ -138,6 +141,48 @@ The webview (`webview/`) does not copy the web app: `webview/vite.config.ts`
 imports `frontend/src` through the `@velxio` alias, rewrites the app's
 root-absolute asset URLs to the webview's resource URI, and copies the board
 and part artwork from `frontend/public` into `dist/webview`.
+
+## IntelliSense
+
+**Velxio: New Project** scaffolds an Arduino sketch (board picker, XIAO
+ESP32-C6 first) or a Rust esp-hal project for the XIAO ESP32-C6 (from the
+backend's `rust-template`), each with `velxio.toml`, a wired `diagram.json`
+and `.vscode/extensions.json`, and writes the IntelliSense config.
+
+C/C++ (Microsoft C/C++ extension, or clangd): on open, on board change, after
+every successful build, and on **Velxio: Refresh IntelliSense**, the extension
+asks WSL for the sketch's real compile command — `arduino-cli compile
+--only-compilation-database` for AVR / RP2040, the `compile_commands.json` of
+the backend's own ESP-IDF build for the ESP32 family (a board's first open
+builds it once) — plus the cross compiler's built-in include dirs and
+predefined macros, and writes:
+
+- a `Velxio` configuration in `.vscode/c_cpp_properties.json` (other
+  configurations are kept; `compilerPath` is `""` so the Linux cross compiler
+  is never run from Windows; `.ino` files force-include `Arduino.h`);
+- `.vscode/compile_commands.json` for clangd;
+- `files.associations` for `*.ino`.
+
+Headers are read from a Windows-side mirror of the WSL toolchain headers in
+`%LOCALAPPDATA%\velxio\intellisense-headers` (about 40 MB for ESP-IDF), kept
+current by each refresh: the C/C++ extension does not open include dirs given
+as `\\wsl.localhost\...` paths. Turn automatic generation off with
+`velxio.intellisense.autoGenerate`.
+
+Rust: rust-analyzer gets `rust-analyzer.cargo.target`
+(`riscv32imac-unknown-none-elf` for the C6), the chip feature with
+`noDefaultFeatures`, and `allTargets: false`. rust-analyzer runs on Windows,
+so it needs Rust there too (the pinned toolchain is plain `1.99.1`, not an
+Espressif fork):
+
+```powershell
+winget install --id Rustlang.Rustup -e
+rustup toolchain install 1.99.1 --profile minimal --component rust-src --target riscv32imac-unknown-none-elf
+```
+
+The extension shows these commands once if rustup is missing, and offers to
+add the target when rustup is there without it. It recommends the C/C++ and
+rust-analyzer extensions once each when they are not installed.
 
 ## Known limits
 
