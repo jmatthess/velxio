@@ -1,0 +1,119 @@
+/* Layout for the VS Code panel. Everything inside .vx-canvas / .vx-serial is
+   the web app's own CSS (frontend/src/...). */
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+body {
+  display: block;
+  min-height: 0;
+  min-width: 0;
+}
+
+.vx-root {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--color-bg-canvas, #1e1e1e);
+  color: var(--color-fg-default, #ddd);
+}
+
+.vx-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+  font: 12px var(--vscode-font-family, system-ui, sans-serif);
+  flex: none;
+}
+
+.vx-brand {
+  font-weight: 700;
+  color: var(--vscode-textLink-foreground, #3794ff);
+}
+
+.vx-board {
+  opacity: 0.75;
+  margin-right: 6px;
+}
+
+.vx-btn {
+  font: inherit;
+  padding: 3px 10px;
+  border-radius: 3px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  background: var(--vscode-button-secondaryBackground, #3a3d41);
+  color: var(--vscode-button-secondaryForeground, #fff);
+  cursor: pointer;
+}
+
+.vx-btn:hover:not(:disabled) {
+  background: var(--vscode-button-secondaryHoverBackground, #45494e);
+}
+
+.vx-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.vx-run {
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #fff);
+}
+
+.vx-run:hover:not(:disabled) {
+  background: var(--vscode-button-hoverBackground, #1177bb);
+}
+
+.vx-status {
+  margin-left: auto;
+  opacity: 0.85;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vx-status--ok {
+  color: var(--vscode-testing-iconPassed, #73c991);
+}
+
+.vx-status--error {
+  color: var(--vscode-errorForeground, #f48771);
+}
+
+.vx-status--busy {
+  color: var(--vscode-editorWarning-foreground, #cca700);
+}
+
+.vx-canvas {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.vx-canvas > * {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.vx-serial {
+  flex: 0 0 32%;
+  min-height: 120px;
+  border-top: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.vx-serial > * {
+  flex: 1 1 auto;
+  min-height: 0;
+}
