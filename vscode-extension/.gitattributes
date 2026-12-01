@@ -1,0 +1,2 @@
+# Run inside WSL by bash: a CRLF checkout would break them.
+*.sh text eol=lf
