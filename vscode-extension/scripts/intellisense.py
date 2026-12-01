@@ -23,6 +23,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -47,42 +48,63 @@ def abspath(p, cwd):
     return os.path.normpath(p if os.path.isabs(p) else os.path.join(cwd, p))
 
 
+def expand_response_files(args, cwd, depth=0):
+    """Inline @file arguments (the RP2040 core keeps its long define and
+    include lists in response files)."""
+    out = []
+    for a in args:
+        if a.startswith("@") and depth < 4:
+            try:
+                with open(abspath(a[1:], cwd)) as fh:
+                    out += expand_response_files(shlex.split(fh.read()), cwd, depth + 1)
+                continue
+            except OSError:
+                pass
+        out.append(a)
+    return out
+
+
 def parse(args, cwd):
+    args = [args[0]] + expand_response_files(args[1:], cwd)
     includes, defines, forced = [], [], []
     std = None
+    prefix = ""  # -iprefix, used by -iwithprefix / -iwithprefixbefore
     machine = []  # flags that change the target / predefined macros
     i = 1
     while i < len(args):
         a = args[i]
         nxt = args[i + 1] if i + 1 < len(args) else None
-        if a in ("-I", "-isystem", "-iquote", "-idirafter") and nxt:
+        if a in ("-I", "-isystem", "-iquote", "-idirafter") and nxt and not nxt.startswith("-"):
             includes.append(abspath(nxt, cwd)); i += 2; continue
-        if a.startswith("-I"):
+        if a in ("-iwithprefix", "-iwithprefixbefore") and nxt:
+            includes.append(os.path.normpath(prefix + nxt)); i += 2; continue
+        if a == "-iprefix" and nxt:
+            prefix = nxt; i += 2; continue
+        if a.startswith("-iprefix"):
+            prefix = a[len("-iprefix"):]
+        elif a.startswith("-iwithprefixbefore"):
+            includes.append(os.path.normpath(prefix + a[len("-iwithprefixbefore"):]))
+        elif a.startswith("-iwithprefix"):
+            includes.append(os.path.normpath(prefix + a[len("-iwithprefix"):]))
+        elif a.startswith("-I"):
             includes.append(abspath(a[2:], cwd))
         elif a.startswith("-isystem") and len(a) > 8:
             includes.append(abspath(a[8:], cwd))
+        elif a.startswith("-iquote") and len(a) > 7:
+            includes.append(abspath(a[7:], cwd))
         elif a == "-D" and nxt:
             defines.append(nxt); i += 2; continue
         elif a.startswith("-D"):
             defines.append(a[2:])
         elif a == "-include" and nxt:
             forced.append(abspath(nxt, cwd)); i += 2; continue
-        elif a.startswith("@"):
-            # response file (arduino-cli platforms use them for long include lists)
-            rf = abspath(a[1:], cwd)
-            try:
-                with open(rf) as fh:
-                    sub = parse(["cc"] + shlex.split(fh.read()), cwd)
-                includes += sub["includes"]; defines += sub["defines"]; forced += sub["forced"]
-            except OSError:
-                pass
         elif a.startswith("-std="):
             std = a[5:]
         elif a.startswith(("-m", "-f")) and not a.startswith(("-fdiagnostics", "-fmacro-prefix-map", "-fdebug-prefix-map", "-ffile-prefix-map")):
             machine.append(a)
         i += 1
+    includes = [d for d in includes if os.path.isdir(d)]
     return {"includes": includes, "defines": defines, "forced": forced, "std": std, "machine": machine}
-
 
 def compiler_probe(compiler, lang, std, machine):
     """Built-in include dirs and predefined macros of `compiler` for these flags."""
@@ -179,6 +201,17 @@ def mirror_headers(result, root):
             dn[:] = [x for x in dn if not x.startswith(".")]
             for f in fn:
                 if everything or f.endswith(HEADER_EXTS):
+                    put(os.path.join(dp, f))
+    # Arduino platform cores reach sibling trees by relative paths (the RP2040
+    # core's api/ forwards to ../../../ArduinoCore-API): mirror the headers of
+    # each platform root (packages/<p>/hardware/<arch>/<version>) too.
+    plat = re.compile(r"^(.*/packages/[^/]+/hardware/[^/]+/[^/]+)/")
+    roots = sorted({m.group(1) for d in result["includes"] for m in [plat.match(d + "/")] if m})
+    for r in roots:
+        for dp, dn, fn in os.walk(r):
+            dn[:] = [x for x in dn if not x.startswith(".") and x not in ("docs", "tests", "tools", "system")]
+            for f in fn:
+                if f.endswith(HEADER_EXTS):
                     put(os.path.join(dp, f))
     for f in result["forcedIncludes"]:
         if os.path.isfile(f):
