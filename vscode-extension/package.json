@@ -44,6 +44,21 @@
         "icon": "$(circuit-board)"
       },
       {
+        "command": "velxio.openDeployedSimulator",
+        "title": "Open Deployed Simulator",
+        "category": "Velxio"
+      },
+      {
+        "command": "velxio.runRustSimulation",
+        "title": "Run Rust on XIAO ESP32-C6",
+        "category": "Velxio"
+      },
+      {
+        "command": "velxio.exportRustProject",
+        "title": "Export Rust Project for XIAO ESP32-C6",
+        "category": "Velxio"
+      },
+      {
         "command": "velxio.compile",
         "title": "Compile Sketch",
         "category": "Velxio",
@@ -104,6 +119,12 @@
     "configuration": {
       "title": "Velxio Simulator",
       "properties": {
+        "velxio.deployedSimulatorUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:3081",
+          "scope": "application",
+          "description": "URL of the Velxio web app served by your Docker deployment."
+        },
         "velxio.defaultBoard": {
           "type": "string",
           "default": "arduino-uno",
@@ -161,10 +182,12 @@
   "devDependencies": {
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0",
+    "@types/ws": "^8.18.2",
     "esbuild": "^0.28.1",
     "typescript": "^5.3.0"
   },
   "dependencies": {
-    "@iarna/toml": "^2.2.5"
+    "@iarna/toml": "^2.2.5",
+    "ws": "^8.23.0"
   }
 }

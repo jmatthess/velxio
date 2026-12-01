@@ -1,5 +1,13 @@
 # Velxio Simulator for VS Code
 
+## Docker simulator
+
+Run **Velxio: Open Deployed Simulator** from the Command Palette to open the Velxio web app served by Docker. The command defaults to `http://127.0.0.1:3081`. Set `velxio.deployedSimulatorUrl` in your user settings if your deployment uses another URL.
+
+The browser app uses the Rust compiler and QEMU packaged in that deployment. For a Rust-enabled image, you can open the XIAO ESP32-C6 Rust example in the browser and start the simulation there. Files in your VS Code workspace stay local to VS Code until you import or load them in the browser app.
+
+For a Cargo project, open its root folder in VS Code and run **Velxio: Export Rust Project for XIAO ESP32-C6**. Import the resulting .vlx file in Velxio, then select Run. The export includes standard Cargo files, source, crates, and linker scripts. It creates a fresh C6 board without circuit wiring.
+
 Local Arduino, RP2040 and ESP32 simulator inside your editor. Compile
 your sketch, watch it run in a side-by-side WebView, and stream serial
 to the integrated terminal — no board, no USB cable, no separate IDE.

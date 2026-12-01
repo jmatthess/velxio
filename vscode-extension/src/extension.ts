@@ -9,6 +9,8 @@
 import * as vscode from 'vscode';
 import { SimulatorPanel } from './SimulatorPanel';
 import { BackendManager } from './BackendManager';
+import { runRustSimulation } from './RustSimulationPanel';
+import { exportRustProject } from './exportRustProject';
 import { ProjectConfig } from './ProjectConfig';
 import { SerialTerminal } from './SerialTerminal';
 import { FileWatcher } from './FileWatcher';
@@ -64,6 +66,25 @@ export function activate(context: vscode.ExtensionContext) {
       setupPanelListeners(panel, context);
       statusBarItem.show();
     }),
+
+    vscode.commands.registerCommand('velxio.openDeployedSimulator', async () => {
+      const setting = vscode.workspace.getConfiguration('velxio').get<string>('deployedSimulatorUrl');
+      try {
+        const url = new URL(setting ?? '');
+        if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+          throw new Error('Set Velxio: Deployed Simulator Url to an HTTP or HTTPS URL without credentials.');
+        }
+        const opened = await vscode.env.openExternal(vscode.Uri.parse(url.href));
+        if (!opened) throw new Error('VS Code could not open the deployed simulator.');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        void vscode.window.showErrorMessage(`Velxio could not open the deployed simulator. ${message}`);
+      }
+    }),
+
+    vscode.commands.registerCommand('velxio.runRustSimulation', runRustSimulation),
+
+    vscode.commands.registerCommand('velxio.exportRustProject', exportRustProject),
 
     vscode.commands.registerCommand('velxio.compile', async () => {
       await compileAndLoad(context);
@@ -201,7 +222,6 @@ export function activate(context: vscode.ExtensionContext) {
       const items = boards.map(([kind, label]) => ({
         label,
         description: kind,
-        kind: kind,
       }));
 
       const selected = await vscode.window.showQuickPick(items, {
