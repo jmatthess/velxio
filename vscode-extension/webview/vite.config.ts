@@ -29,7 +29,11 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 import fs from 'fs';
 
-const FRONTEND = path.resolve(__dirname, '..', '..', 'frontend');
+// VELXIO_FRONTEND_DIR builds the webview from another checkout's frontend
+// (e.g. one with board work not on this branch). It is only read.
+const FRONTEND = process.env.VELXIO_FRONTEND_DIR
+  ? path.resolve(process.env.VELXIO_FRONTEND_DIR)
+  : path.resolve(__dirname, '..', '..', 'frontend');
 const FRONTEND_SRC = path.join(FRONTEND, 'src');
 const FRONTEND_NM = path.join(FRONTEND, 'node_modules');
 const FRONTEND_PUBLIC = path.join(FRONTEND, 'public');

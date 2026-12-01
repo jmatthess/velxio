@@ -38,7 +38,7 @@ export interface WorkspaceFileMessage {
 
 export type ToWebviewMessage =
   | { type: 'loadHex'; hex: string; board: string }
-  | { type: 'loadBinary'; firmwareBase64: string; board: string }
+  | { type: 'loadBinary'; firmwareBase64: string; board: string; firmwareKind?: string | null }
   | { type: 'loadMicroPython'; files: WorkspaceFileMessage[]; board: string }
   | { type: 'start' }
   | { type: 'stop' }

@@ -146,9 +146,27 @@ async function applyDiagram(diagram: unknown, files: WorkspaceFileMessage[] = []
  * the board at 0,0). Shift every part so the top-left-most one sits at
  * (60, 60); relative positions, and therefore wires, are unchanged.
  */
+/**
+ * Wokwi part types for boards Velxio draws with its own velxio-* element.
+ * The importer only recognises those as `board-velxio-<kind>`; written the
+ * Wokwi way the board would be dropped and its wires would dangle.
+ */
+const WOKWI_BOARD_ALIASES: Record<string, string> = {
+  'board-xiao-esp32-c6': 'board-velxio-xiao-esp32c6',
+  'board-xiao-esp32-c3': 'board-velxio-xiao-esp32-c3',
+  'board-esp32-c3-devkitm-1': 'board-velxio-esp32-c3',
+  'board-esp32-s3-devkitc-1': 'board-velxio-esp32-s3',
+  'wokwi-esp32-devkit-v1': 'board-velxio-esp32',
+  'board-esp32-devkit-c-v4': 'board-velxio-esp32-devkit-c-v4',
+  'wokwi-pi-pico': 'wokwi-raspberry-pi-pico',
+};
+
 function normalizeDiagramOrigin(diagram: unknown): unknown {
-  const d = diagram as { parts?: Array<{ left?: number; top?: number }> };
+  const d = diagram as { parts?: Array<{ left?: number; top?: number; type?: string }> };
   if (!d || !Array.isArray(d.parts) || d.parts.length === 0) return diagram;
+  d.parts = d.parts.map((p) =>
+    p.type && WOKWI_BOARD_ALIASES[p.type] ? { ...p, type: WOKWI_BOARD_ALIASES[p.type] } : p,
+  );
   const lefts = d.parts.map((p) => Number(p.left) || 0);
   const tops = d.parts.map((p) => Number(p.top) || 0);
   const dx = 60 - Math.min(...lefts);
@@ -213,7 +231,11 @@ function App() {
           if (!id) throw new Error('No board on the canvas to load firmware into.');
           const program = msg.type === 'loadHex' ? msg.hex : msg.firmwareBase64;
           if (sim().running) sim().stopBoard(id);
-          sim().compileBoardProgram(id, program);
+          // firmwareKind ('rust' for esp-hal images) tells the ESP32 bridge how
+          // the QEMU worker must boot the image. The 3-argument form is what
+          // the C6 branch's store takes; older stores ignore the extra field.
+          const extras = { firmwareKind: msg.type === 'loadBinary' ? msg.firmwareKind ?? null : null };
+          (sim().compileBoardProgram as (id: string, p: string, e?: object) => void)(id, program, extras);
           loaded.current = true;
           setStatus({ kind: 'ok', text: 'Firmware loaded' });
           break;
