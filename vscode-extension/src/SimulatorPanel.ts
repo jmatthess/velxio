@@ -106,9 +106,9 @@ export class SimulatorPanel {
     this.postMessage({ type: 'loadHex', hex, board });
   }
 
-  /** Firmware binary (base64): RP2040 .bin */
-  public loadBinary(firmwareBase64: string, board: BoardKind): void {
-    this.postMessage({ type: 'loadBinary', firmwareBase64, board });
+  /** Firmware binary (base64): RP2040 .bin, ESP32 flash image; firmwareKind 'rust' for esp-hal */
+  public loadBinary(firmwareBase64: string, board: BoardKind, firmwareKind: string | null = null): void {
+    this.postMessage({ type: 'loadBinary', firmwareBase64, board, firmwareKind });
   }
 
   public loadMicroPython(files: Array<{ name: string; content: string }>, board: BoardKind): void {

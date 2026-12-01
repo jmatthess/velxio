@@ -11,14 +11,16 @@ export type BoardKind =
   | 'esp32'
   | 'esp32-s3'
   | 'esp32-c3'
+  | 'xiao-esp32-c3'
+  | 'xiao-esp32c6'
   | 'attiny85';
 
-export type LanguageMode = 'arduino' | 'micropython';
+export type LanguageMode = 'arduino' | 'micropython' | 'rust';
 
 /** Messages from the VS Code extension → WebView */
 export type ToWebviewMessage =
   | { type: 'loadHex'; hex: string; board: BoardKind }
-  | { type: 'loadBinary'; firmwareBase64: string; board: BoardKind }
+  | { type: 'loadBinary'; firmwareBase64: string; board: BoardKind; firmwareKind?: string | null }
   | { type: 'loadMicroPython'; files: Array<{ name: string; content: string }>; board: BoardKind }
   | { type: 'start' }
   | { type: 'stop' }
@@ -80,5 +82,30 @@ export const BOARD_LABELS: Record<BoardKind, string> = {
   'esp32': 'ESP32 DevKit V1',
   'esp32-s3': 'ESP32-S3 DevKit',
   'esp32-c3': 'ESP32-C3 DevKit',
+  'xiao-esp32-c3': 'Seeed XIAO ESP32-C3',
+  'xiao-esp32c6': 'Seeed XIAO ESP32-C6',
   'attiny85': 'ATtiny85',
 };
+
+/** FQBNs, as frontend/src/types/board.ts BOARD_KIND_FQBN. */
+export const BOARD_FQBN: Record<BoardKind, string> = {
+  'arduino-uno': 'arduino:avr:uno',
+  'arduino-nano': 'arduino:avr:nano:cpu=atmega328',
+  'arduino-mega': 'arduino:avr:mega',
+  'raspberry-pi-pico': 'rp2040:rp2040:rpipico',
+  'pi-pico-w': 'rp2040:rp2040:rpipicow',
+  'esp32': 'esp32:esp32:esp32',
+  'esp32-s3': 'esp32:esp32:esp32s3',
+  'esp32-c3': 'esp32:esp32:esp32c3',
+  'xiao-esp32-c3': 'esp32:esp32:XIAO_ESP32C3',
+  'xiao-esp32c6': 'esp32:esp32:XIAO_ESP32C6',
+  'attiny85': 'ATTinyCore:avr:attinyx5:chip=85,clock=internal16mhz',
+};
+
+/** Boards that run in QEMU on the backend (ESP32 family). */
+export function isEsp32Board(board: BoardKind): boolean {
+  return board.includes('esp32');
+}
+
+/** Boards the Rust (esp-hal) lane can build for. */
+export const RUST_BOARDS: ReadonlySet<BoardKind> = new Set<BoardKind>(['xiao-esp32c6', 'esp32-c3', 'xiao-esp32-c3']);

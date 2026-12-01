@@ -1,35 +1,48 @@
 /**
  * Velxio VS Code Extension — Entry point
  *
- * Compile Arduino sketches with the local Velxio backend (FastAPI +
- * arduino-cli, spawned by BackendManager) and simulate them in a webview that
- * runs the real Velxio canvas with avr8js / rp2040js. Serial output streams to
- * a VS Code terminal. Everything runs on this machine; no account is needed.
- *
- * ESP32 / Rust: use "Open Deployed Simulator" or "Run Rust on XIAO ESP32-C6",
- * which talk to a self-hosted Velxio Docker deployment (QEMU lives there).
+ * Compile with the local Velxio backend (FastAPI, spawned by BackendManager —
+ * inside WSL2 on Windows, natively elsewhere) and simulate in a webview that
+ * runs the real Velxio canvas: avr8js / rp2040js in the webview, ESP32-family
+ * boards in the backend's QEMU over its WebSocket. Arduino sketches build with
+ * arduino-cli or ESP-IDF, Cargo projects with the backend's Rust lane. Serial
+ * output streams to a VS Code terminal. No account, no Docker.
  */
 
 import * as vscode from 'vscode';
 import * as fs from 'fs';
+import * as path from 'path';
 import { SimulatorPanel } from './SimulatorPanel';
-import { BackendManager } from './BackendManager';
+import { BackendManager, toWslPath } from './BackendManager';
 import { runRustSimulation } from './RustSimulationPanel';
-import { exportRustProject } from './exportRustProject';
+import { exportRustProject, readRustFiles } from './exportRustProject';
 import { ProjectConfig } from './ProjectConfig';
 import { SerialTerminal } from './SerialTerminal';
 import { FileWatcher } from './FileWatcher';
-import { BOARD_LABELS, type BoardKind } from './types';
+import { WebviewProxy } from './WebviewProxy';
+import { BOARD_FQBN, BOARD_LABELS, RUST_BOARDS, isEsp32Board, type BoardKind } from './types';
 
 let backend: BackendManager;
+let webviewProxy: WebviewProxy;
 let serialTerminal: SerialTerminal;
 let fileWatcher: FileWatcher;
 let outputChannel: vscode.OutputChannel;
 let statusBarItem: vscode.StatusBarItem;
 
-export function activate(context: vscode.ExtensionContext) {
+/** What activate() returns: a small read-only API for integration tests. */
+export interface VelxioApi {
+  /** Serial output received from the simulation since the last run started (capped). */
+  serialOutput(): string;
+  /** API base the webview uses, or '' before the backend started. */
+  apiBase(): string;
+}
+
+let serialLog = '';
+
+export function activate(context: vscode.ExtensionContext): VelxioApi {
   outputChannel = vscode.window.createOutputChannel('Velxio');
-  backend = new BackendManager(outputChannel);
+  backend = new BackendManager(outputChannel, context.extensionPath);
+  webviewProxy = new WebviewProxy((line) => outputChannel.appendLine(line));
   serialTerminal = new SerialTerminal();
   fileWatcher = new FileWatcher();
 
@@ -62,6 +75,33 @@ export function activate(context: vscode.ExtensionContext) {
       }
     }),
 
+    vscode.commands.registerCommand('velxio.setupWslBackend', () => {
+      const backendDir = backend.resolveBackendDir();
+      if (!backendDir) {
+        void vscode.window.showErrorMessage('Set "velxio.backendPath" to the backend/ folder of your Velxio checkout first.');
+        return;
+      }
+      const distro = BackendManager.configuredDistro();
+      const script = toWslPath(path.join(context.extensionPath, 'scripts', 'setup-wsl.sh'));
+      const terminal = vscode.window.createTerminal({
+        name: `Velxio WSL setup (${distro})`,
+        shellPath: 'wsl.exe',
+        shellArgs: ['-d', distro, '--', 'bash', script, toWslPath(backendDir)],
+        iconPath: new vscode.ThemeIcon('tools'),
+      });
+      terminal.show();
+    }),
+
+    vscode.commands.registerCommand('velxio.restartBackend', async () => {
+      await backend.stop();
+      try {
+        SimulatorPanel.current?.setApiBase(await startBackend());
+        void vscode.window.showInformationMessage(`Velxio backend running at ${backend.apiBase}`);
+      } catch (err) {
+        void vscode.window.showErrorMessage(`Velxio backend failed to start: ${err instanceof Error ? err.message : err}`);
+      }
+    }),
+
     vscode.commands.registerCommand('velxio.runRustSimulation', runRustSimulation),
 
     vscode.commands.registerCommand('velxio.exportRustProject', exportRustProject),
@@ -78,6 +118,7 @@ export function activate(context: vscode.ExtensionContext) {
       const workspaceRoot = getWorkspaceRoot();
       const board = workspaceRoot ? new ProjectConfig(workspaceRoot).getBoard() : 'arduino-uno';
       serialTerminal.open(BOARD_LABELS[board] ?? board);
+      serialLog = '';
       panel.start();
     }),
 
@@ -146,18 +187,30 @@ export function activate(context: vscode.ExtensionContext) {
     serialTerminal,
     fileWatcher,
     diagramWatcher,
-    { dispose: () => { void backend.stop(); } },
+    { dispose: () => { webviewProxy.stop(); void backend.stop(); } },
   );
 
   outputChannel.appendLine('Velxio extension activated');
+  return {
+    serialOutput: () => serialLog,
+    apiBase: () => (backend.ready ? webviewProxy.apiBase : ''),
+  };
 }
 
 export function deactivate() {
+  webviewProxy?.stop();
   void backend?.stop();
   fileWatcher?.stop();
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
+
+/** Start the backend (if needed) and return the API base the webview must use. */
+async function startBackend(): Promise<string> {
+  await backend.start();
+  await webviewProxy.start(backend.port);
+  return webviewProxy.apiBase;
+}
 
 function getWorkspaceRoot(): string | null {
   const folders = vscode.workspace.workspaceFolders;
@@ -185,7 +238,10 @@ async function openReadyPanel(context: vscode.ExtensionContext): Promise<Simulat
 
 function setupPanelListeners(panel: SimulatorPanel): void {
   // Serial output → VS Code terminal
-  panel.onSerialOutput((text) => serialTerminal.write(text));
+  panel.onSerialOutput((text) => {
+    serialTerminal.write(text);
+    serialLog = (serialLog + text).slice(-64 * 1024);
+  });
 
   // Terminal input → simulated UART
   const inputSub = serialTerminal.onInput((text) => SimulatorPanel.current?.serialInput(text));
@@ -206,8 +262,7 @@ function setupPanelListeners(panel: SimulatorPanel): void {
   panel.setInitializer(async () => {
     if (vscode.workspace.getConfiguration('velxio').get<boolean>('autoStartBackend', true)) {
       try {
-        await backend.start();
-        panel.setApiBase(backend.apiBase);
+        panel.setApiBase(await startBackend());
       } catch (err) {
         outputChannel.appendLine(`[Backend] Failed to start: ${err instanceof Error ? err.message : err}`);
       }
@@ -261,37 +316,40 @@ async function compileAndLoad(panel: SimulatorPanel): Promise<boolean> {
     return true;
   }
 
-  // Arduino: compile via the local backend
   try {
-    const files = await config.getSketchFiles();
-    if (!files.some((f) => f.name.endsWith('.ino'))) {
-      throw new Error('No .ino sketch found in the workspace.');
+    let files: Array<{ name: string; content: string }>;
+    let request: Record<string, unknown>;
+    const fqbn = BOARD_FQBN[board] ?? 'arduino:avr:uno';
+    if (language === 'rust') {
+      // Cargo project → the backend's Rust (esp-hal) lane.
+      if (!RUST_BOARDS.has(board)) {
+        throw new Error(`Rust builds target the ESP32-C3/C6; "${board}" is not one of them.`);
+      }
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      if (!folder) throw new Error('No workspace folder open.');
+      files = await readRustFiles(folder);
+      request = { files, board_fqbn: fqbn, board_kind: board, language: 'rust' };
+    } else {
+      files = await config.getSketchFiles();
+      if (!files.some((f) => f.name.endsWith('.ino'))) {
+        throw new Error('No .ino sketch found in the workspace.');
+      }
+      request = { files, board_fqbn: fqbn, board_kind: board };
     }
-    panel.compileStatus('compiling');
-    await backend.start();
 
-    outputChannel.appendLine(`[Compile] Compiling ${files.length} file(s) for ${board} (${getBoardFqbn(board)})...`);
+    panel.compileStatus('compiling');
+    panel.setApiBase(await startBackend());
+    outputChannel.appendLine(
+      `[Compile] ${language} build of ${files.length} file(s) for ${board} (${fqbn}) on the ${backend.host} backend...`,
+    );
 
     const result = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: 'Velxio: Compiling...' },
-      async () => {
-        const response = await fetch(`${backend.apiBase}/compile/`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            files: files.map(f => ({ name: f.name, content: f.content })),
-            board_fqbn: getBoardFqbn(board),
-            board_kind: board,
-          }),
-        });
-        if (!response.ok) {
-          const body = await response.text();
-          let detail = body;
-          try { detail = (JSON.parse(body) as { detail?: string }).detail ?? body; } catch { /* plain text */ }
-          throw new Error(`${detail || 'Compilation failed'} (HTTP ${response.status})`);
-        }
-        return await response.json() as CompileResponse;
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `Velxio: building ${language === 'rust' ? 'Rust' : 'sketch'} for ${BOARD_LABELS[board] ?? board}`,
+        cancellable: true,
       },
+      (progress, token) => runCompileJob(request, progress, token, (s) => panel.compileStatus('compiling', s)),
     );
 
     if (result.stdout) outputChannel.appendLine(result.stdout);
@@ -302,9 +360,12 @@ async function compileAndLoad(panel: SimulatorPanel): Promise<boolean> {
     if (result.hex_content) {
       panel.loadHex(result.hex_content, board);
     } else if (result.binary_content) {
-      panel.loadBinary(result.binary_content, board);
+      panel.loadBinary(result.binary_content, board, result.firmware_kind ?? null);
     } else {
       throw new Error('The backend returned no firmware.');
+    }
+    if (isEsp32Board(board)) {
+      outputChannel.appendLine('[Compile] ESP32 firmware: the board runs in QEMU on the backend (WebSocket).');
     }
     panel.compileStatus('success');
     outputChannel.appendLine('[Compile] Success — firmware loaded into the simulator');
@@ -313,8 +374,9 @@ async function compileAndLoad(panel: SimulatorPanel): Promise<boolean> {
     const msg = err instanceof Error ? err.message : String(err);
     panel.compileStatus('error', msg);
     outputChannel.appendLine(`[Compile] Error: ${msg}`);
-    const choice = await vscode.window.showErrorMessage(`Velxio: compilation failed. ${msg}`, 'Show Output');
-    if (choice === 'Show Output') outputChannel.show(true);
+    void vscode.window.showErrorMessage(`Velxio: compilation failed. ${msg}`, 'Show Output').then((choice) => {
+      if (choice === 'Show Output') outputChannel.show(true);
+    });
     return false;
   }
 }
@@ -323,26 +385,77 @@ interface CompileResponse {
   success: boolean;
   hex_content?: string | null;
   binary_content?: string | null;
+  firmware_kind?: string | null;
   stdout?: string;
   stderr?: string;
   error?: string | null;
+}
+
+interface CompileStatus {
+  state: 'queued' | 'running' | 'done' | 'error' | string;
+  stage?: string;
+  error?: string;
+  stdout?: string;
+  result?: CompileResponse;
+}
+
+/**
+ * Async compile (/compile/start + /compile/status): a cold ESP-IDF or cargo
+ * build takes minutes, which the synchronous endpoint would hold open.
+ * Live build output is streamed into the output channel.
+ */
+async function runCompileJob(
+  request: Record<string, unknown>,
+  progress: vscode.Progress<{ message?: string }>,
+  token: vscode.CancellationToken,
+  onStage: (stage: string) => void,
+): Promise<CompileResponse> {
+  const start = await fetch(`${backend.apiBase}/compile/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  });
+  if (!start.ok) {
+    const body = await start.text();
+    let detail = body;
+    try { detail = JSON.stringify((JSON.parse(body) as { detail?: unknown }).detail ?? body); } catch { /* plain text */ }
+    throw new Error(`${detail || 'Compile request failed'} (HTTP ${start.status})`);
+  }
+  const { job_id } = await start.json() as { job_id?: string };
+  if (typeof job_id !== 'string') throw new Error('Compile response is missing a job ID.');
+
+  const started = Date.now();
+  let shown = 0;
+  let lastStage = '';
+  // ESP-IDF cold builds of a new board/variant can exceed 10 minutes.
+  while (Date.now() - started < 30 * 60_000) {
+    if (token.isCancellationRequested) throw new Error('Cancelled.');
+    const res = await fetch(`${backend.apiBase}/compile/status/${encodeURIComponent(job_id)}`);
+    if (!res.ok) throw new Error(`Compile status failed (HTTP ${res.status})`);
+    const status = await res.json() as CompileStatus & { stdout_buffer?: string };
+    const live = status.stdout ?? status.stdout_buffer ?? '';
+    if (live.length > shown) {
+      outputChannel.append(live.slice(shown));
+      shown = live.length;
+    }
+    const stage = status.stage ?? status.state;
+    if (stage && stage !== lastStage) {
+      lastStage = stage;
+      const secs = Math.round((Date.now() - started) / 1000);
+      progress.report({ message: `${stage} (${secs}s)` });
+      onStage(`Building: ${stage}`);
+    }
+    if (status.state === 'done') {
+      if (!status.result) throw new Error('Compile finished without a result.');
+      return status.result;
+    }
+    if (status.state === 'error') throw new Error(status.error || 'Compile failed.');
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  throw new Error('Compile timed out after 30 minutes.');
 }
 
 function firstErrorLine(stderr?: string): string | undefined {
   return stderr?.split(/\r?\n/).find((l) => /error/i.test(l))?.trim();
 }
 
-function getBoardFqbn(board: BoardKind): string {
-  const fqbnMap: Record<string, string> = {
-    'arduino-uno': 'arduino:avr:uno',
-    'arduino-nano': 'arduino:avr:nano:cpu=atmega328',
-    'arduino-mega': 'arduino:avr:mega',
-    'raspberry-pi-pico': 'rp2040:rp2040:rpipico',
-    'pi-pico-w': 'rp2040:rp2040:rpipicow',
-    'esp32': 'esp32:esp32:esp32',
-    'esp32-s3': 'esp32:esp32:esp32s3',
-    'esp32-c3': 'esp32:esp32:esp32c3',
-    'attiny85': 'ATTinyCore:avr:attinyx5:chip=85,clock=internal16mhz',
-  };
-  return fqbnMap[board] ?? 'arduino:avr:uno';
-}

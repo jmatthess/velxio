@@ -1,8 +1,8 @@
 {
   "name": "velxio-simulator",
   "displayName": "Velxio Simulator",
-  "description": "Offline Arduino Uno/Nano/Mega and Raspberry Pi Pico simulator for VS Code. Compiles with a local Velxio backend and runs the real Velxio canvas in a side panel. Free and open source; no account needed.",
-  "version": "0.3.0",
+  "description": "Offline Arduino, Raspberry Pi Pico and ESP32 (XIAO ESP32-C6, Arduino and Rust) simulator for VS Code. Compiles with a local Velxio backend (in WSL2 on Windows) and runs the real Velxio canvas in a side panel. No account, no Docker.",
+  "version": "0.4.0",
   "publisher": "your-publisher",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -31,7 +31,8 @@
   ],
   "activationEvents": [
     "workspaceContains:velxio.toml",
-    "workspaceContains:diagram.json"
+    "workspaceContains:diagram.json",
+    "workspaceContains:Cargo.toml"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -80,13 +81,25 @@
         "title": "Select Board",
         "category": "Velxio",
         "icon": "$(list-selection)"
+      },
+      {
+        "command": "velxio.setupWslBackend",
+        "title": "Set Up WSL Backend",
+        "category": "Velxio",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "velxio.restartBackend",
+        "title": "Restart Backend",
+        "category": "Velxio",
+        "icon": "$(debug-restart)"
       }
     ],
     "menus": {
       "editor/title": [
         {
           "command": "velxio.run",
-          "when": "resourceExtname == .ino || resourceExtname == .py",
+          "when": "resourceExtname == .ino || resourceExtname == .py || resourceExtname == .rs",
           "group": "navigation"
         }
       ]
@@ -112,6 +125,8 @@
             "esp32",
             "esp32-s3",
             "esp32-c3",
+            "xiao-esp32-c3",
+            "xiao-esp32c6",
             "attiny85"
           ],
           "description": "Default board type for new projects"
@@ -133,9 +148,25 @@
         },
         "velxio.backendPath": {
           "type": "string",
-          "default": "",
+          "default": "E:\\GitRepos\\velxio\\backend",
           "scope": "machine",
-          "description": "Path to the backend/ folder of a Velxio checkout (contains app/main.py). Leave empty to look next to the extension or in the workspace."
+          "description": "Path (Windows path) to the backend/ folder of a Velxio checkout (contains app/main.py). The source is only read; in WSL mode it is reached through /mnt/<drive>. If the path does not exist, the extension looks next to itself and in the workspace."
+        },
+        "velxio.backendHost": {
+          "type": "string",
+          "default": "auto",
+          "enum": ["auto", "wsl", "native"],
+          "enumDescriptions": [
+            "WSL on Windows, native elsewhere",
+            "Run the backend inside a WSL2 distro provisioned by 'Velxio: Set Up WSL Backend' (needed for ESP32/QEMU and Rust)",
+            "Run the backend from its own venv on this OS (AVR/RP2040 only on Windows)"
+          ],
+          "description": "Where the Velxio backend runs."
+        },
+        "velxio.wslDistro": {
+          "type": "string",
+          "default": "Ubuntu-22.04",
+          "description": "WSL distro that hosts the backend when velxio.backendHost is wsl."
         }
       }
     },

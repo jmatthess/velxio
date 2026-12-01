@@ -6,7 +6,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import TOML from '@iarna/toml';
-import { BOARD_LABELS, type VelxioConfig, type DiagramJson, type BoardKind } from './types';
+import { BOARD_LABELS, type VelxioConfig, type DiagramJson, type BoardKind, type LanguageMode } from './types';
 
 export class ProjectConfig {
   private workspaceRoot: string;
@@ -52,6 +52,8 @@ export class ProjectConfig {
     }
     const fromDiagram = this.boardFromDiagram();
     if (fromDiagram) return fromDiagram;
+    // A Cargo project is an esp-hal project; the user's board is the C6.
+    if (this.getLanguageMode() === 'rust') return 'xiao-esp32c6';
     return vscode.workspace.getConfiguration('velxio').get<BoardKind>('defaultBoard') ?? 'arduino-uno';
   }
 
@@ -73,6 +75,8 @@ export class ProjectConfig {
       'board-esp32-devkit-c-v4': 'esp32',
       'board-esp32-s3-devkitc-1': 'esp32-s3',
       'board-esp32-c3-devkitm-1': 'esp32-c3',
+      'board-xiao-esp32-c3': 'xiao-esp32-c3',
+      'board-xiao-esp32-c6': 'xiao-esp32c6',
       'wokwi-attiny85': 'attiny85',
     };
     for (const part of diagram.parts) {
@@ -85,10 +89,12 @@ export class ProjectConfig {
     return null;
   }
 
-  /** Get the language mode (arduino or micropython) */
-  getLanguageMode(): 'arduino' | 'micropython' {
+  /** Language: velxio.toml, else "rust" when the folder is a Cargo project. */
+  getLanguageMode(): LanguageMode {
     const config = this.readVelxioToml();
-    return config?.velxio?.language ?? 'arduino';
+    if (config?.velxio?.language) return config.velxio.language;
+    if (fs.existsSync(path.join(this.workspaceRoot, 'Cargo.toml'))) return 'rust';
+    return 'arduino';
   }
 
   /** Get the pre-compiled firmware path (if specified) */
