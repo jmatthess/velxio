@@ -1,39 +1,58 @@
 # Velxio Simulator for VS Code
 
-Simulate Arduino and Raspberry Pi Pico projects inside VS Code. The extension
-compiles your sketch with a local Velxio backend (FastAPI + `arduino-cli`) and
-runs it in a side panel that hosts the real Velxio canvas: the same board and
-part drawings, wiring and AVR / RP2040 emulators as the Velxio web app. Serial
-output streams to a VS Code terminal, and what you type there goes back to the
-simulated UART.
+Simulate Arduino, Raspberry Pi Pico and ESP32 (including the Seeed XIAO
+ESP32-C6, in Arduino or Rust) inside VS Code. The extension compiles with a
+local Velxio backend and runs the result in a side panel that hosts the real
+Velxio canvas: the same board and part drawings, wiring and emulators as the
+Velxio web app. Serial output streams to a VS Code terminal, and what you type
+there goes back to the simulated UART.
 
-Everything runs on your machine. No account, sign-in or network service is
-involved.
+Everything runs on your machine: no account, no Docker.
 
 ## What runs where
 
-| Board family | In-panel simulation | Notes |
+| Board family | Build | Simulation |
 |---|---|---|
-| Arduino Uno / Nano / Mega, ATtiny85 | Yes (avr8js) | Compiled by `arduino-cli` (`arduino:avr` core). |
-| Raspberry Pi Pico / Pico W | Yes (rp2040js) | Needs the `rp2040:rp2040` core in `arduino-cli`. |
-| ESP32 family, Rust on XIAO ESP32-C6 | No | Use **Open Deployed Simulator** or **Run Rust on XIAO ESP32-C6** with a self-hosted Velxio Docker deployment (QEMU lives there). |
+| Arduino Uno / Nano / Mega, ATtiny85 | `arduino-cli` | avr8js, in the panel |
+| Raspberry Pi Pico / Pico W | `arduino-cli` (`rp2040:rp2040`) | rp2040js, in the panel |
+| ESP32-C3 / XIAO ESP32-C3 / XIAO ESP32-C6 | ESP-IDF 5.5.4 + arduino-esp32 3.3.10 | QEMU (`libqemu-riscv32.so`) in the backend, streamed to the panel over a WebSocket |
+| Rust (esp-hal) on ESP32-C3 / C6 | backend Rust lane (cargo + espflash) | QEMU, as above |
+| ESP32 / ESP32-S3 (Xtensa) | ESP-IDF | QEMU `libqemu-xtensa.so` — see "Known limits" |
 
-## Requirements
+## Backend in WSL2 (Windows, default)
 
-- VS Code 1.85 or newer.
-- A checkout of this repository's `backend/` with its Python environment
-  (`backend/venv` or `backend/.venv`, see the repository README), and
-  `arduino-cli` on `PATH` (or set `velxio.arduinoCliPath`) with the cores for
-  your boards installed:
+On Windows the backend runs inside a WSL2 distro (default `Ubuntu-22.04`),
+because QEMU's libraries and the ESP32/Rust toolchains are Linux-only. WSL2
+forwards `127.0.0.1:<port>` to Windows, so nothing else changes.
 
-  ```bash
-  arduino-cli core update-index
-  arduino-cli core install arduino:avr
-  ```
+1. Run **Velxio: Set Up WSL Backend**. A terminal runs
+   `scripts/setup-wsl.sh`, the no-Docker equivalent of `Dockerfile.standalone`:
+   everything goes under `~/.velxio` in the distro (Python venv,
+   `arduino-cli` + `arduino:avr` / `rp2040:rp2040` / ATTinyCore, ESP-IDF
+   v5.5.4 with the esp32/s3/c3/c6 toolchains, arduino-esp32 3.3.10, Rust
+   1.99.1 + riscv32 targets + espflash 4.7.0, the QEMU libraries copied from
+   `<checkout>/prebuilt/qemu`, and `~/.velxio/env.sh`). It takes 10-20 minutes
+   and ~6 GB the first time; re-running skips finished steps.
+   - It only uses `sudo` when sudo needs no password. Otherwise it prints the
+     one `sudo apt-get install …` line for the Ubuntu packages it would have
+     added (`python3-venv`, `ccache`, `gperf`, `unzip` on a stock 22.04) and
+     carries on without them: a uv-managed CPython 3.12 replaces
+     `python3-venv`, the rest are optional (ccache only speeds up rebuilds).
+2. The backend source is read from `velxio.backendPath` (default
+   `E:\GitRepos\velxio\backend`, reached as `/mnt/e/...`). Nothing is written
+   there; build trees, caches and crates live under `~/.velxio`.
+3. The extension starts `uvicorn` with `scripts/run-backend-wsl.sh` and
+   stops it — with every QEMU worker it spawned — with
+   `scripts/stop-backend-wsl.sh` when VS Code closes or on
+   **Velxio: Restart Backend**.
 
-- When the extension runs from the repository (development host) it finds
-  `../backend` on its own. When installed from a `.vsix`, set
-  `velxio.backendPath` to that `backend/` folder.
+Set `velxio.backendHost` to `native` to run the backend from its own venv on
+Windows instead (AVR / RP2040 only).
+
+The webview talks to the backend through a loopback relay in the extension
+host (`src/WebviewProxy.ts`): the backend refuses the webview's
+`vscode-webview://…` origin, so the relay forwards only webview requests,
+without that origin, to the backend's HTTP API and simulation WebSocket.
 
 ## Getting started
 
@@ -58,6 +77,15 @@ involved.
 Editing `diagram.json` reloads the circuit in the open panel. Edit sources
 and run again to rebuild.
 
+**Rust:** open the folder that contains `Cargo.toml` (an esp-hal project such
+as `backend/app/services/rust-template`). The language becomes `rust`, the
+board defaults to `xiao-esp32c6`, and Run builds with the backend's Rust lane
+and boots the image in QEMU. Wire it with a `diagram.json` (Wokwi part type
+`board-xiao-esp32-c6`, pins `D0`-`D10`, `3V3`, `GND`, `5V`).
+
+**ESP-IDF build times:** the first build of a board variant takes 1-2
+minutes (cold ESP-IDF tree); later builds reuse it.
+
 ## Commands
 
 | Command | Description |
@@ -67,6 +95,8 @@ and run again to rebuild.
 | `Velxio: Run Simulation` | Compile, load and start. |
 | `Velxio: Stop Simulation` | Stop the running board. |
 | `Velxio: Select Board` | Pick the target board (written to `velxio.toml` if the project has one). |
+| `Velxio: Set Up WSL Backend` | Provision `~/.velxio` in the WSL distro (`scripts/setup-wsl.sh`). |
+| `Velxio: Restart Backend` | Stop and start the backend (after setup, or after editing backend code). |
 | `Velxio: Open Deployed Simulator` | Open your self-hosted Velxio web app (`velxio.deployedSimulatorUrl`). |
 | `Velxio: Run Rust on XIAO ESP32-C6` | Build and run the open Cargo project on a local Velxio Docker deployment. |
 | `Velxio: Export Rust Project for XIAO ESP32-C6` | Export the open Cargo project as a `.vlx` file for import into Velxio. |
@@ -76,13 +106,15 @@ and run again to rebuild.
 | Setting | Default | Description |
 |---|---|---|
 | `velxio.defaultBoard` | `arduino-uno` | Board used when neither `velxio.toml` nor `diagram.json` names one. |
-| `velxio.backendPath` | `""` | `backend/` folder of a Velxio checkout. Empty = look next to the extension, then in the workspace. |
+| `velxio.backendHost` | `auto` | `wsl` (default on Windows) or `native`. |
+| `velxio.wslDistro` | `Ubuntu-22.04` | Distro that hosts the backend in WSL mode. |
+| `velxio.backendPath` | `E:\GitRepos\velxio\backend` | `backend/` folder of a Velxio checkout (Windows path). If missing: next to the extension, then the workspace. |
 | `velxio.backendPort` | `0` | Fixed port for the backend (0 = pick a free one). |
 | `velxio.arduinoCliPath` | `""` | `arduino-cli` executable or folder, put first on the backend's `PATH`. |
 | `velxio.autoStartBackend` | `true` | Start the backend when the panel opens. |
 | `velxio.deployedSimulatorUrl` | `http://127.0.0.1:3081` | URL of your Velxio Docker deployment (ESP32 / Rust). |
 
-## Docker deployment (ESP32, Rust)
+## Docker deployment (optional)
 
 **Velxio: Open Deployed Simulator** opens the Velxio web app served by your own
 Docker deployment, `http://127.0.0.1:3081` by default. For a Cargo project,
@@ -97,6 +129,8 @@ cd frontend && npm install          # the webview bundles frontend/src
 cd ../vscode-extension && npm install
 cd webview && npm install && cd ..
 npm run compile                     # type-check + build extension and webview
+# build the webview from another checkout's frontend (e.g. one with C6 work):
+# VELXIO_FRONTEND_DIR=E:\GitRepos\velxio\frontend npm run build
 npm run package                     # writes velxio-simulator-<version>.vsix
 ```
 
@@ -104,6 +138,16 @@ The webview (`webview/`) does not copy the web app: `webview/vite.config.ts`
 imports `frontend/src` through the `@velxio` alias, rewrites the app's
 root-absolute asset URLs to the webview's resource URI, and copies the board
 and part artwork from `frontend/public` into `dist/webview`.
+
+## Known limits
+
+- `libqemu-xtensa.so` in `prebuilt/qemu` (classic ESP32 / ESP32-S3) is built
+  against glibc 2.38 and does not load on Ubuntu 22.04 (glibc 2.35); the
+  RISC-V library (C3 / C6) does. Use a newer distro or rebuild that library
+  on 22.04 for Xtensa boards.
+- `Run Rust on XIAO ESP32-C6` (the stand-alone Rust panel) still targets
+  `velxio.deployedSimulatorUrl`; `Run Simulation` on a Cargo folder is the
+  WSL path.
 
 ## License
 

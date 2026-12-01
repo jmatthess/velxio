@@ -3,6 +3,25 @@
 All notable changes to the **Velxio Simulator** VS Code extension are
 documented here.
 
+## 0.4.0
+
+### Added
+
+- ESP32 family and Rust from VS Code without Docker: the backend runs inside
+  WSL2 (`velxio.backendHost`, `velxio.wslDistro`), provisioned by
+  `scripts/setup-wsl.sh` / **Velxio: Set Up WSL Backend** under `~/.velxio`
+  (ESP-IDF 5.5.4 + arduino-esp32 3.3.10, Rust 1.99.1 + espflash, arduino-cli
+  cores, QEMU libraries), mirroring `Dockerfile.standalone`.
+- ESP32 boards simulate in the panel through the frontend's Esp32Bridge and
+  the backend's QEMU WebSocket; XIAO ESP32-C3 / C6 board kinds.
+- A Cargo folder builds with the backend Rust lane and runs in the panel
+  (`firmware_kind: rust`), wired from `diagram.json`.
+- Compiles go through `/compile/start` + `/compile/status` with live build
+  output in the Velxio channel (ESP-IDF cold builds take minutes).
+- Loopback relay (`WebviewProxy`) so the backend accepts the webview's
+  requests and WebSocket without changing the backend.
+- **Velxio: Restart Backend**; Wokwi `board-xiao-esp32-c6` diagrams import.
+
 ## 0.3.0
 
 ### Breaking

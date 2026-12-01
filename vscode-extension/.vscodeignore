@@ -30,3 +30,4 @@ DEVELOPMENT.md
 
 # Previously-published artefacts
 *.vsix
+test/**
