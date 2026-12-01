@@ -26,11 +26,22 @@ export class BackendManager {
 
   get port(): number { return this._port; }
   get ready(): boolean { return this._ready; }
-  get apiBase(): string { return `http://localhost:${this._port}/api`; }
+  // 127.0.0.1, not localhost: uvicorn binds IPv4 only, and Node's fetch may
+  // resolve localhost to ::1 first.
+  get apiBase(): string { return `http://127.0.0.1:${this._port}/api`; }
 
-  /** Start the backend on a free port. Returns the port number. */
+  private starting: Promise<number> | null = null;
+
+  /** Start the backend on a free port (idempotent, safe to call concurrently). */
   async start(): Promise<number> {
     if (this.process && this._ready) return this._port;
+    if (!this.starting) {
+      this.starting = this.doStart().finally(() => { this.starting = null; });
+    }
+    return this.starting;
+  }
+
+  private async doStart(): Promise<number> {
 
     this._port = await this.findFreePort();
     const configPort = vscode.workspace.getConfiguration('velxio').get<number>('backendPort');
@@ -41,7 +52,7 @@ export class BackendManager {
     // Find the backend directory
     const backendDir = await this.findBackendDir();
     if (!backendDir) {
-      throw new Error('Velxio backend not found. Please install the Velxio backend or set the path in settings.');
+      throw new Error('Velxio backend not found. Set "velxio.backendPath" to the backend/ folder of your Velxio checkout.');
     }
 
     this.outputChannel.appendLine(`[Backend] Starting on port ${this._port}...`);
@@ -49,6 +60,13 @@ export class BackendManager {
 
     // Spawn uvicorn
     const python = this.findPython(backendDir);
+    const env: NodeJS.ProcessEnv = { ...process.env, PYTHONUNBUFFERED: '1' };
+    const cliPath = vscode.workspace.getConfiguration('velxio').get<string>('arduinoCliPath');
+    if (cliPath) {
+      // Put the configured arduino-cli first on PATH for the backend.
+      const dir = fs.existsSync(cliPath) && fs.statSync(cliPath).isFile() ? path.dirname(cliPath) : cliPath;
+      env.PATH = `${dir}${path.delimiter}${env.PATH ?? ''}`;
+    }
     this.process = spawn(python, [
       '-m', 'uvicorn',
       'app.main:app',
@@ -57,7 +75,11 @@ export class BackendManager {
     ], {
       cwd: backendDir,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, PYTHONUNBUFFERED: '1' },
+      env,
+    });
+
+    this.process.on('error', (err) => {
+      this.outputChannel.appendLine(`[Backend] Failed to spawn ${python}: ${err.message}`);
     });
 
     this.process.stdout?.on('data', (data) => {
@@ -107,6 +129,12 @@ export class BackendManager {
 
   /** Find the backend directory (relative to extension or workspace) */
   private async findBackendDir(): Promise<string | null> {
+    // 0. Explicit setting (needed when the extension is installed from a .vsix)
+    const configured = vscode.workspace.getConfiguration('velxio').get<string>('backendPath');
+    if (configured && fs.existsSync(path.join(configured, 'app', 'main.py'))) {
+      return configured;
+    }
+
     // 1. Check relative to the extension (monorepo layout)
     const extensionDir = path.resolve(__dirname, '..');
     const monorepoBackend = path.resolve(extensionDir, '..', 'backend');
@@ -157,8 +185,10 @@ export class BackendManager {
   /** Wait for the backend health endpoint to respond */
   private async waitForReady(maxRetries = 30): Promise<void> {
     for (let i = 0; i < maxRetries; i++) {
+      if (!this.process) throw new Error('Backend process exited during startup (see the Velxio output channel).');
       try {
-        const response = await fetch(`http://127.0.0.1:${this._port}/docs`);
+        // FastAPI docs moved under /api (backend/app/main.py: docs_url="/api/docs").
+        const response = await fetch(`http://127.0.0.1:${this._port}/api/docs`);
         if (response.ok) return;
       } catch {
         // Not ready yet

@@ -1,9 +1,9 @@
 {
   "name": "velxio-simulator",
   "displayName": "Velxio Simulator",
-  "description": "Local Arduino & ESP32 simulator for VS Code — compile, simulate, and debug embedded projects without leaving your editor. Requires a Velxio Pro subscription; 30-day free trial included.",
-  "version": "0.2.0",
-  "publisher": "velxio",
+  "description": "Offline Arduino Uno/Nano/Mega and Raspberry Pi Pico simulator for VS Code. Compiles with a local Velxio backend and runs the real Velxio canvas in a side panel. Free and open source; no account needed.",
+  "version": "0.3.0",
+  "publisher": "your-publisher",
   "license": "MIT",
   "icon": "media/icon.png",
   "repository": {
@@ -31,8 +31,7 @@
   ],
   "activationEvents": [
     "workspaceContains:velxio.toml",
-    "workspaceContains:diagram.json",
-    "onUri"
+    "workspaceContains:diagram.json"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -81,30 +80,6 @@
         "title": "Select Board",
         "category": "Velxio",
         "icon": "$(list-selection)"
-      },
-      {
-        "command": "velxio.signIn",
-        "title": "Sign In",
-        "category": "Velxio",
-        "icon": "$(sign-in)"
-      },
-      {
-        "command": "velxio.pasteLicenseKey",
-        "title": "Paste License Key",
-        "category": "Velxio",
-        "icon": "$(key)"
-      },
-      {
-        "command": "velxio.signOut",
-        "title": "Sign Out",
-        "category": "Velxio",
-        "icon": "$(sign-out)"
-      },
-      {
-        "command": "velxio.showLicenseStatus",
-        "title": "Show License Status",
-        "category": "Velxio",
-        "icon": "$(info)"
       }
     ],
     "menus": {
@@ -154,12 +129,13 @@
         "velxio.arduinoCliPath": {
           "type": "string",
           "default": "",
-          "description": "Path to arduino-cli executable (leave empty to auto-detect)"
+          "description": "Path to the arduino-cli executable or its folder; it is put first on the backend's PATH (leave empty to use PATH)"
         },
-        "velxio.licenseApiBase": {
+        "velxio.backendPath": {
           "type": "string",
-          "default": "https://velxio.dev",
-          "description": "Base URL for license validation. Override only if you're a Velxio developer testing against a staging environment."
+          "default": "",
+          "scope": "machine",
+          "description": "Path to the backend/ folder of a Velxio checkout (contains app/main.py). Leave empty to look next to the extension or in the workspace."
         }
       }
     },
@@ -177,7 +153,9 @@
     "build:webview": "cd webview && npm run build",
     "watch": "esbuild ./src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --target=node18 --sourcemap --watch",
     "lint": "eslint src/",
-    "package": "vsce package"
+    "typecheck": "tsc --noEmit -p . && cd webview && npm run typecheck",
+    "compile": "npm run typecheck && npm run build",
+    "package": "npx --yes @vscode/vsce@3 package --no-dependencies"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",

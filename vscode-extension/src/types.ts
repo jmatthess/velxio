@@ -25,7 +25,8 @@ export type ToWebviewMessage =
   | { type: 'serialInput'; text: string }
   | { type: 'setBoard'; board: BoardKind }
   | { type: 'setDiagram'; diagram: DiagramJson }
-  | { type: 'setApiBase'; apiBase: string };
+  | { type: 'setApiBase'; apiBase: string }
+  | { type: 'compileStatus'; state: 'compiling' | 'success' | 'error'; message?: string };
 
 /** Messages from the WebView → VS Code extension */
 export type FromWebviewMessage =
@@ -33,7 +34,7 @@ export type FromWebviewMessage =
   | { type: 'serialOutput'; text: string }
   | { type: 'simulationState'; running: boolean }
   | { type: 'error'; message: string }
-  | { type: 'requestCompile'; files: Array<{ name: string; content: string }>; board: string; fqbn: string }
+  | { type: 'command'; command: 'run' | 'compile' | 'stop' }
   | { type: 'log'; level: 'info' | 'warn' | 'error'; message: string };
 
 /** diagram.json format (Wokwi-compatible) */

@@ -1,97 +1,112 @@
 # Velxio Simulator for VS Code
 
-## Docker simulator
+Simulate Arduino and Raspberry Pi Pico projects inside VS Code. The extension
+compiles your sketch with a local Velxio backend (FastAPI + `arduino-cli`) and
+runs it in a side panel that hosts the real Velxio canvas: the same board and
+part drawings, wiring and AVR / RP2040 emulators as the Velxio web app. Serial
+output streams to a VS Code terminal, and what you type there goes back to the
+simulated UART.
 
-Run **Velxio: Open Deployed Simulator** from the Command Palette to open the Velxio web app served by Docker. The command defaults to `http://127.0.0.1:3081`. Set `velxio.deployedSimulatorUrl` in your user settings if your deployment uses another URL.
+Everything runs on your machine. No account, sign-in or network service is
+involved.
 
-The browser app uses the Rust compiler and QEMU packaged in that deployment. For a Rust-enabled image, you can open the XIAO ESP32-C6 Rust example in the browser and start the simulation there. Files in your VS Code workspace stay local to VS Code until you import or load them in the browser app.
+## What runs where
 
-For a Cargo project, open its root folder in VS Code and run **Velxio: Export Rust Project for XIAO ESP32-C6**. Import the resulting .vlx file in Velxio, then select Run. The export includes standard Cargo files, source, crates, and linker scripts. It creates a fresh C6 board without circuit wiring.
-
-Local Arduino, RP2040 and ESP32 simulator inside your editor. Compile
-your sketch, watch it run in a side-by-side WebView, and stream serial
-to the integrated terminal — no board, no USB cable, no separate IDE.
+| Board family | In-panel simulation | Notes |
+|---|---|---|
+| Arduino Uno / Nano / Mega, ATtiny85 | Yes (avr8js) | Compiled by `arduino-cli` (`arduino:avr` core). |
+| Raspberry Pi Pico / Pico W | Yes (rp2040js) | Needs the `rp2040:rp2040` core in `arduino-cli`. |
+| ESP32 family, Rust on XIAO ESP32-C6 | No | Use **Open Deployed Simulator** or **Run Rust on XIAO ESP32-C6** with a self-hosted Velxio Docker deployment (QEMU lives there). |
 
 ## Requirements
 
 - VS Code 1.85 or newer.
-- A **Velxio Pro subscription**. A 30-day free trial is included and
-  starts automatically the first time you sign in.
-- An internet connection. The extension validates your subscription
-  before every compile and run; offline use is not supported in the
-  VS Code build. For offline work, use the Velxio Desktop app instead.
+- A checkout of this repository's `backend/` with its Python environment
+  (`backend/venv` or `backend/.venv`, see the repository README), and
+  `arduino-cli` on `PATH` (or set `velxio.arduinoCliPath`) with the cores for
+  your boards installed:
+
+  ```bash
+  arduino-cli core update-index
+  arduino-cli core install arduino:avr
+  ```
+
+- When the extension runs from the repository (development host) it finds
+  `../backend` on its own. When installed from a `.vsix`, set
+  `velxio.backendPath` to that `backend/` folder.
 
 ## Getting started
 
-1. Install the extension from the marketplace.
-2. Open a folder containing `velxio.toml` or `diagram.json` (or
-   create one with `Velxio: Open Simulator`).
-3. Run **`Velxio: Sign In`** from the command palette. Your browser
-   opens `https://velxio.dev/auth/vscode`; sign in (or create an
-   account), then click **Authorise VS Code**. The page hands a
-   license token back to VS Code via the
-   `vscode://velxio.velxio-simulator/auth` URI scheme.
-4. The status bar in the bottom-left shows **`Velxio: Trial 30d`** (or
-   **`Velxio: Pro`** for paid subscribers). Compile and Run are now
-   enabled.
+1. Open a folder that contains your sketch (`*.ino`, plus any `.h` / `.cpp`)
+   and a Wokwi-format `diagram.json` describing the board, parts and wires.
+2. Optionally add a `velxio.toml` to pin the board:
 
-If your browser blocks the deep-link, or if you'd rather paste the key
-manually, run **`Velxio: Paste License Key`** and enter the
-`vlx_pro_...` / `vlx_trial_...` string from
-[Account → My licenses](https://velxio.dev/account/licenses).
+   ```toml
+   [velxio]
+   version = 1
+   board = "arduino-uno"
+   ```
+
+   Without it the board comes from `diagram.json`, then from the
+   `velxio.defaultBoard` setting.
+3. Run **Velxio: Run Simulation** (or the play button in the editor title bar
+   of an `.ino` file). The backend starts on a free local port, the sketch is
+   compiled, the panel loads the circuit and firmware, and the board starts.
+4. Serial output appears in the **Velxio Serial** terminal and in the panel's
+   own serial monitor.
+
+Editing `diagram.json` reloads the circuit in the open panel. Edit sources
+and run again to rebuild.
 
 ## Commands
 
 | Command | Description |
 |---|---|
-| `Velxio: Open Simulator`     | Open the side-by-side simulator panel. |
-| `Velxio: Compile Sketch`     | Build the active project (requires Pro). |
-| `Velxio: Run Simulation`     | Compile and start the simulation. |
-| `Velxio: Stop Simulation`    | Stop the current simulation. |
-| `Velxio: Select Board`       | Pick the target board (Arduino Uno, RP2040, ESP32, …). |
-| `Velxio: Sign In`            | Browser-based sign-in via velxio.dev. |
-| `Velxio: Paste License Key`  | Paste a key manually. |
-| `Velxio: Sign Out`           | Forget the stored key. |
-| `Velxio: Show License Status`| Show plan, trial countdown, renewal date. |
+| `Velxio: Open Simulator` | Open the simulator panel. |
+| `Velxio: Compile Sketch` | Compile the workspace sketch and load it into the panel. |
+| `Velxio: Run Simulation` | Compile, load and start. |
+| `Velxio: Stop Simulation` | Stop the running board. |
+| `Velxio: Select Board` | Pick the target board (written to `velxio.toml` if the project has one). |
+| `Velxio: Open Deployed Simulator` | Open your self-hosted Velxio web app (`velxio.deployedSimulatorUrl`). |
+| `Velxio: Run Rust on XIAO ESP32-C6` | Build and run the open Cargo project on a local Velxio Docker deployment. |
+| `Velxio: Export Rust Project for XIAO ESP32-C6` | Export the open Cargo project as a `.vlx` file for import into Velxio. |
 
 ## Settings
 
 | Setting | Default | Description |
 |---|---|---|
-| `velxio.defaultBoard`     | `arduino-uno`         | Board used when none is configured in `velxio.toml`. |
-| `velxio.autoStartBackend` | `true`                | Auto-start the local compilation backend when needed. |
-| `velxio.backendPort`      | `0`                   | Fixed port for the backend (0 = auto-assign). |
-| `velxio.arduinoCliPath`   | `""`                  | Path to `arduino-cli` (leave empty to auto-detect). |
-| `velxio.licenseApiBase`   | `https://velxio.dev`  | License validation endpoint. **Override only for development.** |
+| `velxio.defaultBoard` | `arduino-uno` | Board used when neither `velxio.toml` nor `diagram.json` names one. |
+| `velxio.backendPath` | `""` | `backend/` folder of a Velxio checkout. Empty = look next to the extension, then in the workspace. |
+| `velxio.backendPort` | `0` | Fixed port for the backend (0 = pick a free one). |
+| `velxio.arduinoCliPath` | `""` | `arduino-cli` executable or folder, put first on the backend's `PATH`. |
+| `velxio.autoStartBackend` | `true` | Start the backend when the panel opens. |
+| `velxio.deployedSimulatorUrl` | `http://127.0.0.1:3081` | URL of your Velxio Docker deployment (ESP32 / Rust). |
 
-## Pricing
+## Docker deployment (ESP32, Rust)
 
-- **Free trial** — 30 days, full Velxio Pro features, no credit card.
-- **Pro $15/mo** — unlocks the VS Code extension, the Velxio Desktop
-  app, and the premium components on velxio.dev.
-- **Pro Max $35/mo** — everything in Pro plus the in-app AI assistant
-  and priority simulation queue.
+**Velxio: Open Deployed Simulator** opens the Velxio web app served by your own
+Docker deployment, `http://127.0.0.1:3081` by default. For a Cargo project,
+**Velxio: Export Rust Project for XIAO ESP32-C6** writes a `.vlx` you can
+import there; it includes the Cargo files, sources, crates and linker scripts
+and creates a fresh C6 board without circuit wiring.
 
-Manage your subscription at <https://velxio.dev/billing>.
+## Building from source
 
-## Troubleshooting
+```bash
+cd frontend && npm install          # the webview bundles frontend/src
+cd ../vscode-extension && npm install
+cd webview && npm install && cd ..
+npm run compile                     # type-check + build extension and webview
+npm run package                     # writes velxio-simulator-<version>.vsix
+```
 
-- **`Velxio requires an internet connection`** — the extension cannot
-  reach `https://velxio.dev/api/pro/license/validate`. Check your
-  network, VPN, and any corporate proxy.
-- **`Your trial has ended`** — start a Pro subscription at
-  <https://velxio.dev/billing>. Existing trial keys re-activate
-  automatically once the subscription is live.
-- **Status bar shows `Velxio: Sign in`** — run **`Velxio: Sign In`** or
-  **`Velxio: Paste License Key`**.
-- **Deep-link doesn't return to VS Code** — some browsers silently
-  block custom URL schemes. The page shows an **Open VS Code** button
-  as a fallback; click it to retry the deep-link.
+The webview (`webview/`) does not copy the web app: `webview/vite.config.ts`
+imports `frontend/src` through the `@velxio` alias, rewrites the app's
+root-absolute asset URLs to the webview's resource URI, and copies the board
+and part artwork from `frontend/public` into `dist/webview`.
 
-## Privacy
+## License
 
-The extension sends only your license key + your VS Code version + OS
-arch to `https://velxio.dev` for validation. No sketch contents, file
-paths, or telemetry leave your machine. See the
-[Velxio privacy policy](https://velxio.dev/privacy) for the full
-picture.
+See [LICENSE](LICENSE). The extension bundles code from the Velxio
+repository's `frontend/src`, so it is distributed under the same terms as
+that repository.

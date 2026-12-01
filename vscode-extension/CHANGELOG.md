@@ -3,6 +3,39 @@
 All notable changes to the **Velxio Simulator** VS Code extension are
 documented here.
 
+## 0.3.0
+
+### Breaking
+
+- The license gate is gone. Compile and Run work offline with no account:
+  `Velxio: Sign In`, `Paste License Key`, `Sign Out`, `Show License Status`,
+  the license status bar item, the `vscode://…/auth` URI handler and the
+  `velxio.licenseApiBase` setting were removed.
+- `publisher` is now the placeholder `your-publisher` (set your own
+  Marketplace publisher ID before publishing).
+
+### Added
+
+- The simulator panel runs the real Velxio canvas, serial monitor and the
+  AVR (avr8js) / RP2040 (rp2040js) engines, bundled from `frontend/src`
+  (the previous panel was a placeholder). `diagram.json` is imported with
+  the web app's own Wokwi importer, so parts and wires land on the right pins.
+- Run / Stop / Reset / Serial buttons in the panel; the circuit reloads when
+  `diagram.json` changes.
+- `velxio.backendPath` setting for installs from a `.vsix`;
+  `velxio.arduinoCliPath` and `velxio.autoStartBackend` are now honoured.
+- Commands from the main checkout: Open Deployed Simulator, Run Rust on XIAO
+  ESP32-C6, Export Rust Project for XIAO ESP32-C6.
+
+### Fixed
+
+- Compilation read `hex` from the backend response (the field is
+  `hex_content`), so nothing was ever loaded; RP2040 `.bin` output was ignored.
+- Backend readiness probed `/docs`, which moved to `/api/docs`; startup always
+  timed out after 30 s.
+- The serial terminal was never opened, so serial output was dropped.
+- The board is taken from `diagram.json` when `velxio.toml` does not set one.
+
 ## 0.2.0
 
 ### Breaking
