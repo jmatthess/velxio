@@ -103,6 +103,10 @@ app.add_middleware(
         "https://tauri.localhost",
         settings.FRONTEND_URL,
     ],
+    # The VS Code extension's simulator webview (vscode-extension/) calls the
+    # backend it spawned on 127.0.0.1 from a per-panel vscode-webview://<id>
+    # origin, which cannot be listed statically.
+    allow_origin_regex=r"^vscode-webview://[A-Za-z0-9-]+$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

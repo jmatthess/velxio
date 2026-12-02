@@ -1,9 +1,9 @@
 {
   "name": "velxio-simulator",
   "displayName": "Velxio Simulator",
-  "description": "Local Arduino & ESP32 simulator for VS Code — compile, simulate, and debug embedded projects without leaving your editor. Requires a Velxio Pro subscription; 30-day free trial included.",
-  "version": "0.2.0",
-  "publisher": "velxio",
+  "description": "Offline Arduino, Raspberry Pi Pico and ESP32 (XIAO ESP32-C6, Arduino and Rust) simulator for VS Code. Compiles with a local Velxio backend (in WSL2 on Windows) and runs the real Velxio canvas in a side panel. No account, no Docker.",
+  "version": "0.6.1",
+  "publisher": "your-publisher",
   "license": "MIT",
   "icon": "media/icon.png",
   "repository": {
@@ -32,7 +32,13 @@
   "activationEvents": [
     "workspaceContains:velxio.toml",
     "workspaceContains:diagram.json",
-    "onUri"
+    "workspaceContains:Cargo.toml",
+    "workspaceContains:*.ino",
+    "workspaceContains:**/*.vlx",
+    "onCustomEditor:velxio.vlxEditor",
+    "onCustomEditor:velxio.diagramEditor",
+    "onLanguage:velxio-project",
+    "onView:velxio.project"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -83,36 +89,163 @@
         "icon": "$(list-selection)"
       },
       {
-        "command": "velxio.signIn",
-        "title": "Sign In",
+        "command": "velxio.setupWslBackend",
+        "title": "Set Up WSL Backend",
         "category": "Velxio",
-        "icon": "$(sign-in)"
+        "icon": "$(tools)"
       },
       {
-        "command": "velxio.pasteLicenseKey",
-        "title": "Paste License Key",
+        "command": "velxio.newProject",
+        "title": "New Project",
         "category": "Velxio",
-        "icon": "$(key)"
+        "icon": "$(new-folder)"
       },
       {
-        "command": "velxio.signOut",
-        "title": "Sign Out",
+        "command": "velxio.refreshIntelliSense",
+        "title": "Refresh IntelliSense",
         "category": "Velxio",
-        "icon": "$(sign-out)"
+        "icon": "$(refresh)"
       },
       {
-        "command": "velxio.showLicenseStatus",
-        "title": "Show License Status",
+        "command": "velxio.restartBackend",
+        "title": "Restart Backend",
         "category": "Velxio",
-        "icon": "$(info)"
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "velxio.openInVelxio",
+        "title": "Open in Velxio",
+        "category": "Velxio",
+        "icon": "$(circuit-board)"
+      },
+      {
+        "command": "velxio.extractVlx",
+        "title": "Extract .vlx to Folder",
+        "category": "Velxio",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "velxio.exportWorkspaceVlx",
+        "title": "Export Workspace as .vlx",
+        "category": "Velxio",
+        "icon": "$(export)"
+      },
+      {
+        "command": "velxio.openExample",
+        "title": "Open Example",
+        "category": "Velxio"
+      },
+      {
+        "command": "velxio.backendMenu",
+        "title": "Backend…",
+        "category": "Velxio",
+        "icon": "$(server-process)"
+      },
+      {
+        "command": "velxio.startBackend",
+        "title": "Start Backend",
+        "category": "Velxio",
+        "icon": "$(play)"
+      },
+      {
+        "command": "velxio.showLog",
+        "title": "Show Log",
+        "category": "Velxio",
+        "icon": "$(output)"
+      },
+      {
+        "command": "velxio.refreshView",
+        "title": "Refresh",
+        "category": "Velxio",
+        "icon": "$(refresh)"
       }
     ],
     "menus": {
       "editor/title": [
         {
+          "command": "velxio.openInVelxio",
+          "when": "(resourceFilename == diagram.json && activeCustomEditorId != velxio.diagramEditor) || (resourceExtname == .vlx && activeCustomEditorId != velxio.vlxEditor)",
+          "group": "navigation@0"
+        },
+        {
           "command": "velxio.run",
-          "when": "resourceExtname == .ino || resourceExtname == .py",
-          "group": "navigation"
+          "when": "(velxio.isProject && resourceScheme == file && (resourceExtname =~ /^\\.(ino|pde|cpp|c|h|hpp|rs|py)$/ || resourceFilename == diagram.json || resourceFilename == velxio.toml || resourceFilename == Cargo.toml)) || (activeCustomEditorId == velxio.vlxEditor || activeCustomEditorId == velxio.diagramEditor)",
+          "group": "navigation@1"
+        },
+        {
+          "command": "velxio.stop",
+          "when": "velxio.running && ((velxio.isProject && resourceScheme == file && (resourceExtname =~ /^\\.(ino|pde|cpp|c|h|hpp|rs|py)$/ || resourceFilename == diagram.json || resourceFilename == velxio.toml || resourceFilename == Cargo.toml)) || (activeCustomEditorId == velxio.vlxEditor || activeCustomEditorId == velxio.diagramEditor))",
+          "group": "navigation@2"
+        },
+        {
+          "command": "velxio.extractVlx",
+          "when": "activeCustomEditorId == velxio.vlxEditor",
+          "group": "1_velxio@1"
+        },
+        {
+          "command": "velxio.openSimulator",
+          "when": "velxio.isProject && resourceScheme == file && (resourceExtname =~ /^\\.(ino|pde|cpp|c|h|hpp|rs|py)$/ || resourceFilename == diagram.json || resourceFilename == velxio.toml || resourceFilename == Cargo.toml)",
+          "group": "1_velxio@2"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "velxio.openInVelxio",
+          "when": "resourceExtname == .vlx || resourceFilename == diagram.json",
+          "group": "navigation@20"
+        },
+        {
+          "command": "velxio.run",
+          "when": "resourceExtname == .vlx || resourceExtname == .ino || resourceFilename == diagram.json || resourceFilename == Cargo.toml || resourceFilename == velxio.toml || (explorerResourceIsFolder && resourcePath in velxio.projectFolders)",
+          "group": "navigation@21"
+        },
+        {
+          "command": "velxio.extractVlx",
+          "when": "resourceExtname == .vlx",
+          "group": "navigation@22"
+        },
+        {
+          "command": "velxio.exportWorkspaceVlx",
+          "when": "resourceFilename == diagram.json || resourceFilename == velxio.toml || (explorerResourceIsFolder && resourcePath in velxio.projectFolders)",
+          "group": "navigation@23"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "velxio.newProject",
+          "when": "view == velxio.project",
+          "group": "navigation@1"
+        },
+        {
+          "command": "velxio.run",
+          "when": "view == velxio.project",
+          "group": "navigation@2"
+        },
+        {
+          "command": "velxio.refreshView",
+          "when": "view == velxio.project",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "velxio.extractVlx",
+          "when": "view == velxio.project && viewItem == velxioVlx",
+          "group": "inline"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "velxio.openExample",
+          "when": "false"
+        },
+        {
+          "command": "velxio.refreshView",
+          "when": "false"
+        },
+        {
+          "command": "velxio.extractVlx",
+          "when": "resourceExtname == .vlx || activeCustomEditorId == velxio.vlxEditor"
         }
       ]
     },
@@ -137,6 +270,8 @@
             "esp32",
             "esp32-s3",
             "esp32-c3",
+            "xiao-esp32-c3",
+            "xiao-esp32c6",
             "attiny85"
           ],
           "description": "Default board type for new projects"
@@ -154,12 +289,38 @@
         "velxio.arduinoCliPath": {
           "type": "string",
           "default": "",
-          "description": "Path to arduino-cli executable (leave empty to auto-detect)"
+          "description": "Path to the arduino-cli executable or its folder; it is put first on the backend's PATH (leave empty to use PATH)"
         },
-        "velxio.licenseApiBase": {
+        "velxio.backendPath": {
           "type": "string",
-          "default": "https://velxio.dev",
-          "description": "Base URL for license validation. Override only if you're a Velxio developer testing against a staging environment."
+          "default": "E:\\GitRepos\\velxio\\backend",
+          "scope": "machine",
+          "description": "Path (Windows path) to the backend/ folder of a Velxio checkout (contains app/main.py). The source is only read; in WSL mode it is reached through /mnt/<drive>. If the path does not exist, the extension looks next to itself and in the workspace."
+        },
+        "velxio.backendHost": {
+          "type": "string",
+          "default": "auto",
+          "enum": [
+            "auto",
+            "wsl",
+            "native"
+          ],
+          "enumDescriptions": [
+            "WSL on Windows, native elsewhere",
+            "Run the backend inside a WSL2 distro provisioned by 'Velxio: Set Up WSL Backend' (needed for ESP32/QEMU and Rust)",
+            "Run the backend from its own venv on this OS (AVR/RP2040 only on Windows)"
+          ],
+          "description": "Where the Velxio backend runs."
+        },
+        "velxio.intellisense.autoGenerate": {
+          "type": "boolean",
+          "default": true,
+          "description": "Write .vscode/c_cpp_properties.json (a \"Velxio\" configuration), .vscode/compile_commands.json and rust-analyzer settings from the real compile flags on open, board change and after each successful build. Off: only 'Velxio: Refresh IntelliSense' writes them."
+        },
+        "velxio.wslDistro": {
+          "type": "string",
+          "default": "Ubuntu-22.04",
+          "description": "WSL distro that hosts the backend when velxio.backendHost is wsl."
         }
       }
     },
@@ -168,16 +329,83 @@
         "fileMatch": "diagram.json",
         "url": "./schemas/diagram.schema.json"
       }
-    ]
+    ],
+    "customEditors": [
+      {
+        "viewType": "velxio.vlxEditor",
+        "displayName": "Velxio Simulator",
+        "selector": [
+          {
+            "filenamePattern": "*.vlx"
+          }
+        ],
+        "priority": "default"
+      },
+      {
+        "viewType": "velxio.diagramEditor",
+        "displayName": "Velxio Simulator (diagram.json)",
+        "selector": [
+          {
+            "filenamePattern": "**/diagram.json"
+          }
+        ],
+        "priority": "option"
+      }
+    ],
+    "languages": [
+      {
+        "id": "velxio-project",
+        "aliases": [
+          "Velxio Project",
+          "vlx"
+        ],
+        "extensions": [
+          ".vlx"
+        ],
+        "configuration": "./syntaxes/vlx.language-configuration.json",
+        "icon": {
+          "light": "./media/vlx-file.svg",
+          "dark": "./media/vlx-file.svg"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "velxio-project",
+        "scopeName": "source.velxio-project",
+        "path": "./syntaxes/vlx.tmLanguage.json"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "velxio",
+          "title": "Velxio",
+          "icon": "media/velxio-activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "velxio": [
+        {
+          "id": "velxio.project",
+          "name": "Project",
+          "icon": "media/velxio-activity.svg",
+          "contextualTitle": "Velxio"
+        }
+      ]
+    }
   },
   "scripts": {
     "vscode:prepublish": "npm run build",
     "build": "npm run build:extension && npm run build:webview",
-    "build:extension": "esbuild ./src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --target=node18 --sourcemap",
+    "build:extension": "esbuild ./src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --target=node18 --sourcemap && node scripts/build-examples-index.mjs",
     "build:webview": "cd webview && npm run build",
     "watch": "esbuild ./src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --target=node18 --sourcemap --watch",
     "lint": "eslint src/",
-    "package": "vsce package"
+    "typecheck": "tsc --noEmit -p . && cd webview && npm run typecheck",
+    "compile": "npm run typecheck && npm run build",
+    "package": "npx --yes @vscode/vsce@3 package --no-dependencies"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",

@@ -52,7 +52,7 @@ export async function runRustSimulation(): Promise<void> {
     if (message.type !== 'ready' || abort.signal.aborted || started) return;
     started = true;
     try {
-      const files = await readRustFiles(folder);
+      const files = await readRustFiles(folder.uri);
       const response = await fetch(new URL('/api/compile/start', base), {
         method: 'POST', redirect: 'error', signal: abort.signal,
         headers: { 'Content-Type': 'application/json' },
