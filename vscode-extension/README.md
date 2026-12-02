@@ -86,11 +86,47 @@ and boots the image in QEMU. Wire it with a `diagram.json` (Wokwi part type
 **ESP-IDF build times:** the first build of a board variant takes 1-2
 minutes (cold ESP-IDF tree); later builds reuse it.
 
+## .vlx files, diagram.json and the Velxio view
+
+- **`.vlx` opens in the Velxio canvas** (the default editor for `*.vlx`): the
+  board, parts, wires and sources of the project, loaded with the web app's
+  own importer. Moving parts, wiring and part properties edit the file:
+  the tab shows unsaved changes, **Ctrl+S** writes the `.vlx` (the web app's
+  exporter, so the file still imports at velxio.dev / your deployment),
+  **Ctrl+Z / Ctrl+Y** undo and redo canvas edits, **File: Revert File** drops
+  them. The toolbar has Run / Stop / Reset / Serial; Run builds the sketch
+  stored in the `.vlx` on the backend and runs it in that editor. **Reopen
+  Editor With… → Text Editor** shows the JSON (language `Velxio Project`).
+- **Extract .vlx to Folder** (editor title `…` menu, explorer context menu)
+  writes the active board's sources, a `diagram.json`, custom-chip sources,
+  `libraries.txt` and `velxio.toml` into a folder named after the file, so
+  the build, IntelliSense and git see plain files. **Export Workspace as
+  .vlx** does the reverse for a folder project.
+- **`diagram.json` stays a text file.** The play button and **Open in
+  Velxio** (circuit-board icon in its title bar) show the folder's circuit on
+  the canvas (`Reopen Editor With… → Velxio Simulator (diagram.json)`).
+  Canvas changes there are not written back to `diagram.json`.
+- **Editor title buttons:** Run (and Stop while running) on `.ino`, `.cpp`,
+  `.h`, `.rs`, `.py`, `diagram.json`, `velxio.toml` and `Cargo.toml` in a
+  Velxio project, and in the canvas editors. Run acts on the project the file
+  belongs to (the nearest folder with `velxio.toml`, `diagram.json`,
+  `Cargo.toml` or a sketch).
+- **Status bar:** the board (click: Select Board) and the backend state
+  (stopped / starting / ready / error; click: start, restart, show log, set up
+  WSL).
+- **Velxio activity bar view:** the project (board, language, backend), its
+  files and `.vlx` files, the example gallery (opens an example as an unsaved
+  `.vlx`), and the common actions.
+
 ## Commands
 
 | Command | Description |
 |---|---|
 | `Velxio: Open Simulator` | Open the simulator panel. |
+| `Velxio: Open in Velxio` | Show a `.vlx`, `diagram.json` or sketch on the Velxio canvas. |
+| `Velxio: Extract .vlx to Folder` | Write a `.vlx` project out as sources + `diagram.json` + `velxio.toml`. |
+| `Velxio: Export Workspace as .vlx` | Save the folder project (circuit and sources) as one `.vlx`. |
+| `Velxio: Backend…` | Start / restart the backend, show its log, set up WSL. |
 | `Velxio: Compile Sketch` | Compile the workspace sketch and load it into the panel. |
 | `Velxio: Run Simulation` | Compile, load and start. |
 | `Velxio: Stop Simulation` | Stop the running board. |

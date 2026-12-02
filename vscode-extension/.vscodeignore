@@ -31,3 +31,4 @@ DEVELOPMENT.md
 # Previously-published artefacts
 *.vsix
 test/**
+scripts/build-examples-index.mjs

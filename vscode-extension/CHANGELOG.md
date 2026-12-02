@@ -3,6 +3,25 @@
 All notable changes to the **Velxio Simulator** VS Code extension are
 documented here.
 
+## 0.6.0
+
+### Added
+
+- `.vlx` custom editor (default for `*.vlx`): the project on the Velxio
+  canvas, loaded and saved with the web app's own `.vlx` importer/exporter.
+  Canvas edits dirty the file; save, revert, hot exit and undo/redo are
+  VS Code's. Run / Stop / Reset / Serial in its toolbar; Run builds the
+  sketch inside the `.vlx`. `Velxio Project` language (JSON highlighting) for
+  the text view, and a file icon.
+- **Extract .vlx to Folder** and **Export Workspace as .vlx**.
+- Optional `diagram.json` editor (**Open in Velxio**), read-only canvas.
+- Editor-title Run / Stop / Open in Velxio buttons, explorer context menu
+  entries (`.vlx`, `diagram.json`, `.ino`, `Cargo.toml`, `velxio.toml`, project
+  folders), a backend status bar item, and the Velxio activity-bar view
+  (project, files, examples, actions).
+- Run acts on the project the active file belongs to, not only the first
+  workspace folder.
+
 ## 0.5.0
 
 ### Added
