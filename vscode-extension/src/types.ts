@@ -28,7 +28,15 @@ export type ToWebviewMessage =
   | { type: 'setBoard'; board: BoardKind }
   | { type: 'setDiagram'; diagram: DiagramJson }
   | { type: 'setApiBase'; apiBase: string }
-  | { type: 'compileStatus'; state: 'compiling' | 'success' | 'error'; message?: string };
+  | { type: 'compileStatus'; state: 'compiling' | 'success' | 'error'; message?: string }
+  /** .vlx editor: (re)load the whole project from the document text. */
+  | { type: 'setProject'; text: string }
+  /** A one-line banner under the toolbar (null hides it). */
+  | { type: 'setNote'; note: string | null }
+  /** Ask the webview for data only it can compute (store → .vlx / diagram.json). */
+  | { type: 'request'; id: number; op: 'vlxPayload' | 'wokwiDiagram' }
+  /** Integration tests only (VELXIO_E2E_HOOKS=1): move the first part as a drag would. */
+  | { type: 'testMove'; dx: number; dy: number };
 
 /** Messages from the WebView → VS Code extension */
 export type FromWebviewMessage =
@@ -37,7 +45,20 @@ export type FromWebviewMessage =
   | { type: 'simulationState'; running: boolean }
   | { type: 'error'; message: string }
   | { type: 'command'; command: 'run' | 'compile' | 'stop' }
-  | { type: 'log'; level: 'info' | 'warn' | 'error'; message: string };
+  | { type: 'log'; level: 'info' | 'warn' | 'error'; message: string }
+  /** .vlx editor: the user changed the circuit; `text` is the new .vlx JSON. */
+  | { type: 'projectEdit'; text: string; label?: string }
+  | { type: 'response'; id: number; ok: boolean; data?: unknown; error?: string };
+
+/** Anything that can receive a compiled program: the side panel or a custom editor. */
+export interface SimTarget {
+  loadHex(hex: string, board: BoardKind): void;
+  loadBinary(firmwareBase64: string, board: BoardKind, firmwareKind?: string | null): void;
+  loadMicroPython(files: Array<{ name: string; content: string }>, board: BoardKind): void;
+  compileStatus(state: 'compiling' | 'success' | 'error', message?: string): void;
+  setApiBase(apiBase: string): void;
+  start(): void;
+}
 
 /** diagram.json format (Wokwi-compatible) */
 export interface DiagramJson {

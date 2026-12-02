@@ -1,0 +1,6 @@
+{
+  "$comment": "A .vlx file is JSON: highlight it with VS Code's JSON grammar.",
+  "name": "Velxio Project",
+  "scopeName": "source.velxio-project",
+  "patterns": [{ "include": "source.json" }]
+}

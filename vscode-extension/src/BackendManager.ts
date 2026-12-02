@@ -22,6 +22,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 
 export type BackendHost = 'wsl' | 'native';
+export type BackendState = 'stopped' | 'starting' | 'ready' | 'error';
 
 export class BackendManager {
   private process: ChildProcess | null = null;
@@ -32,6 +33,10 @@ export class BackendManager {
   private outputChannel: vscode.OutputChannel;
   private readonly extensionPath: string;
   private starting: Promise<number> | null = null;
+  private _state: BackendState = 'stopped';
+  private readonly _onDidChangeState = new vscode.EventEmitter<BackendState>();
+  /** Fired when the backend moves between stopped / starting / ready / error. */
+  readonly onDidChangeState = this._onDidChangeState.event;
 
   constructor(outputChannel: vscode.OutputChannel, extensionPath: string) {
     this.outputChannel = outputChannel;
@@ -41,6 +46,13 @@ export class BackendManager {
   get port(): number { return this._port; }
   get ready(): boolean { return this._ready; }
   get host(): BackendHost { return this._host; }
+  get state(): BackendState { return this._state; }
+
+  private setState(state: BackendState): void {
+    if (state === this._state) return;
+    this._state = state;
+    this._onDidChangeState.fire(state);
+  }
   // 127.0.0.1, not localhost: uvicorn binds IPv4 only, and Node's fetch may
   // resolve localhost to ::1 first.
   get apiBase(): string { return `http://127.0.0.1:${this._port}/api`; }
@@ -60,7 +72,11 @@ export class BackendManager {
   async start(): Promise<number> {
     if (this.process && this._ready) return this._port;
     if (!this.starting) {
-      this.starting = this.doStart().finally(() => { this.starting = null; });
+      this.setState('starting');
+      this.starting = this.doStart().then(
+        (port) => { this.setState('ready'); return port; },
+        (err: unknown) => { this.setState('error'); throw err; },
+      ).finally(() => { this.starting = null; });
     }
     return this.starting;
   }
@@ -123,6 +139,7 @@ export class BackendManager {
       if (this.process === proc) {
         this._ready = false;
         this.process = null;
+        this.setState(code === 0 ? 'stopped' : 'error');
       }
       if (code === 3) {
         void vscode.window.showErrorMessage(
@@ -145,6 +162,7 @@ export class BackendManager {
     const proc = this.process;
     this.process = null;
     this._ready = false;
+    this.setState('stopped');
     if (this._host === 'wsl' && this.wslDistro) {
       this.stopWslSync();
     }

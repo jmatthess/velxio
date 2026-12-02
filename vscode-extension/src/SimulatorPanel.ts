@@ -9,9 +9,10 @@
  */
 
 import * as vscode from 'vscode';
-import type { ToWebviewMessage, FromWebviewMessage, BoardKind } from './types';
+import type { ToWebviewMessage, FromWebviewMessage, BoardKind, SimTarget } from './types';
+import { buildWebviewHtml, webviewOptions } from './webviewHtml';
 
-export class SimulatorPanel {
+export class SimulatorPanel implements SimTarget {
   public static readonly viewType = 'velxio.simulator';
   private static instance: SimulatorPanel | undefined;
 
@@ -42,6 +43,8 @@ export class SimulatorPanel {
   public readonly onDidDispose = this._onDidDispose.event;
 
   public get ready(): boolean { return this._ready; }
+  /** Whether the simulation in this panel runs (last state the webview reported). */
+  public running = false;
 
   /** The open panel, if any (never creates one). */
   public static get current(): SimulatorPanel | undefined { return SimulatorPanel.instance; }
@@ -59,14 +62,7 @@ export class SimulatorPanel {
       SimulatorPanel.viewType,
       'Velxio Simulator',
       { viewColumn: column, preserveFocus: true },
-      {
-        enableScripts: true,
-        retainContextWhenHidden: true,
-        localResourceRoots: [
-          vscode.Uri.joinPath(extensionUri, 'dist', 'webview'),
-          vscode.Uri.joinPath(extensionUri, 'media'),
-        ],
-      },
+      { ...webviewOptions(extensionUri), retainContextWhenHidden: true },
     );
 
     SimulatorPanel.instance = new SimulatorPanel(panel, extensionUri);
@@ -79,7 +75,7 @@ export class SimulatorPanel {
     this.whenInitialized = new Promise<void>((resolve) => { this.resolveInitialized = resolve; });
 
     this.panel.iconPath = vscode.Uri.joinPath(extensionUri, 'media', 'icon.png');
-    this.panel.webview.html = this.getHtmlContent();
+    this.panel.webview.html = buildWebviewHtml(this.panel.webview, extensionUri, 'panel');
 
     this.panel.webview.onDidReceiveMessage(
       (msg: FromWebviewMessage) => this.handleMessage(msg),
@@ -139,6 +135,21 @@ export class SimulatorPanel {
     this.postMessage({ type: 'compileStatus', state, message });
   }
 
+  private nextRequest = 1;
+  private readonly pending = new Map<number, (r: { ok: boolean; data?: unknown; error?: string }) => void>();
+
+  /** Ask the webview for data computed from its stores (the canvas as .vlx / diagram.json). */
+  public request<T>(op: 'vlxPayload' | 'wokwiDiagram'): Promise<T> {
+    const id = this.nextRequest++;
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(id, (r) => (r.ok ? resolve(r.data as T) : reject(new Error(r.error ?? 'Request failed'))));
+      this.postMessage({ type: 'request', id, op });
+      setTimeout(() => {
+        if (this.pending.delete(id)) reject(new Error('The Velxio panel did not answer.'));
+      }, 15000);
+    });
+  }
+
   private handleMessage(msg: FromWebviewMessage): void {
     switch (msg.type) {
       case 'ready':
@@ -155,6 +166,7 @@ export class SimulatorPanel {
         this._onSerialOutput.fire(msg.text);
         break;
       case 'simulationState':
+        this.running = msg.running;
         this._onSimulationState.fire(msg.running);
         break;
       case 'command':
@@ -167,52 +179,15 @@ export class SimulatorPanel {
       case 'log':
         this._onLog.fire({ level: msg.level, message: msg.message });
         break;
+      case 'response': {
+        const done = this.pending.get(msg.id);
+        if (done) {
+          this.pending.delete(msg.id);
+          done(msg);
+        }
+        break;
+      }
     }
-  }
-
-  private getHtmlContent(): string {
-    const webview = this.panel.webview;
-    const distUri = vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview');
-    const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'index.js'));
-    const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(distUri, 'index.css'));
-    // Root of the copied frontend/public assets (boards/, component-svgs/,
-    // components-metadata.json, fonts/, firmware/). The webview bundle
-    // prefixes every root-absolute asset URL with this.
-    const assetBase = webview.asWebviewUri(distUri).toString().replace(/\/$/, '');
-
-    const nonce = getNonce();
-    const csp = [
-      `default-src 'none'`,
-      `style-src ${webview.cspSource} 'unsafe-inline'`,
-      // The bundle and its lazy chunks are ES modules served from dist/webview.
-      // 'wasm-unsafe-eval' lets littlefs / MicroPython instantiate WebAssembly.
-      `script-src 'nonce-${nonce}' ${webview.cspSource} 'wasm-unsafe-eval'`,
-      `img-src ${webview.cspSource} data: blob:`,
-      `font-src ${webview.cspSource} data:`,
-      `media-src ${webview.cspSource} blob:`,
-      `worker-src ${webview.cspSource} blob:`,
-      // Local backend (compile, libraries, simulation websocket) and the
-      // asset fetches (components-metadata.json, board SVGs, firmware).
-      `connect-src ${webview.cspSource} http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:* https://micropython.org`,
-    ].join('; ');
-
-    return `<!DOCTYPE html>
-<html lang="en" data-theme="dark">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="${csp}">
-  <link rel="stylesheet" href="${styleUri}">
-  <title>Velxio Simulator</title>
-  <script nonce="${nonce}">
-    window.__VELXIO_ASSET_BASE__ = ${JSON.stringify(assetBase)};
-  </script>
-</head>
-<body>
-  <div id="root"></div>
-  <script type="module" nonce="${nonce}" src="${scriptUri}"></script>
-</body>
-</html>`;
   }
 
   private dispose(): void {
@@ -227,13 +202,4 @@ export class SimulatorPanel {
     for (const d of this.disposables) d.dispose();
     this.disposables = [];
   }
-}
-
-function getNonce(): string {
-  let text = '';
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  for (let i = 0; i < 32; i++) {
-    text += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return text;
 }

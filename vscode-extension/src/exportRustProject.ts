@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import * as path from 'path';
 
 export async function exportRustProject(): Promise<void> {
   const activeFile = vscode.window.activeTextEditor?.document.uri;
@@ -17,7 +18,7 @@ export async function exportRustProject(): Promise<void> {
     });
     if (!uri) return;
 
-    const files = await readRustFiles(folder);
+    const files = await readRustFiles(folder.uri);
 
     const board = 'xiao-esp32c6';
     const group = `group-${board}`;
@@ -51,10 +52,11 @@ export async function exportRustProject(): Promise<void> {
   }
 }
 
-export async function readRustFiles(folder: vscode.WorkspaceFolder) {
+/** The Cargo project at `root` as backend compile files (names relative to root). */
+export async function readRustFiles(root: vscode.Uri) {
   const include = '{Cargo.toml,Cargo.lock,build.rs,rust-toolchain,rust-toolchain.toml,.clippy.toml,clippy.toml,.rustfmt.toml,rustfmt.toml,.cargo/*.toml,src/**,crates/**,examples/**,tests/**,benches/**,assets/**,**/*.x,**/*.ld}';
   const candidates = await vscode.workspace.findFiles(
-    new vscode.RelativePattern(folder, include),
+    new vscode.RelativePattern(root, include),
     '**/{target,.git,node_modules}/**',
     2001,
   );
@@ -63,7 +65,7 @@ export async function readRustFiles(folder: vscode.WorkspaceFolder) {
   let totalSize = 0;
   if (candidates.length > 2000) throw new Error('The project exceeds the Rust compiler limit of 2,000 files.');
   for (const candidate of candidates) {
-    const name = vscode.workspace.asRelativePath(candidate, false).replaceAll('\\', '/');
+    const name = path.relative(root.fsPath, candidate.fsPath).split(path.sep).join('/');
     const stat = await vscode.workspace.fs.stat(candidate);
     if (stat.type !== vscode.FileType.File) throw new Error('Expected a regular file at ' + name);
     const limit = 1024 * 1024;
