@@ -1,0 +1,40 @@
+{
+  "board": {"x": 520, "y": 220},
+  "components": [
+    {"id": "btn-power", "metadataId": "illuminated-pushbutton-mini-power", "x": 40, "y": 60, "properties": {"color": "blue"}},
+    {"id": "btn-mode", "metadataId": "illuminated-pushbutton-16mm", "x": 120, "y": 40, "properties": {"color": "blue"}},
+    {"id": "btn-event", "metadataId": "illuminated-pushbutton-16mm", "x": 320, "y": 40, "properties": {"color": "white"}},
+    {"id": "led-mode1", "metadataId": "led", "x": 215, "y": 40, "properties": {"color": "green", "label": "1"}},
+    {"id": "led-mode2", "metadataId": "led", "x": 260, "y": 40, "properties": {"color": "yellow", "label": "2"}},
+    {"id": "r-power", "metadataId": "resistor", "x": 200, "y": 330, "properties": {"value": "220"}},
+    {"id": "r-mode", "metadataId": "resistor", "x": 200, "y": 380, "properties": {"value": "220"}},
+    {"id": "r-event", "metadataId": "resistor", "x": 200, "y": 430, "properties": {"value": "220"}},
+    {"id": "r-mode1", "metadataId": "resistor", "x": 200, "y": 480, "properties": {"value": "220"}},
+    {"id": "r-mode2", "metadataId": "resistor", "x": 200, "y": 530, "properties": {"value": "220"}},
+    {"id": "lipo", "metadataId": "power-supply", "x": 720, "y": 220, "properties": {"mode": "dc", "voltage": 3.7, "frequency": 50, "currentLimit": 1}}
+  ],
+  "wires": [
+    ["xiao-esp32c6:D0", "btn-power:SW1", "#e67e22"],
+    ["btn-power:SW2", "xiao-esp32c6:GND", "#2c3e50"],
+    ["xiao-esp32c6:D3", "r-power:2", "#e67e22"],
+    ["r-power:1", "btn-power:LED+", "#e67e22"],
+    ["btn-power:LED-", "xiao-esp32c6:GND", "#2c3e50"],
+    ["xiao-esp32c6:D1", "btn-mode:SW1", "#2980b9"],
+    ["btn-mode:SW2", "xiao-esp32c6:GND", "#2c3e50"],
+    ["xiao-esp32c6:D4", "r-mode:2", "#2980b9"],
+    ["r-mode:1", "btn-mode:LED+", "#2980b9"],
+    ["btn-mode:LED-", "xiao-esp32c6:GND", "#2c3e50"],
+    ["xiao-esp32c6:D2", "btn-event:SW1", "#bdc3c7"],
+    ["btn-event:SW2", "xiao-esp32c6:GND", "#2c3e50"],
+    ["xiao-esp32c6:D5", "r-event:2", "#bdc3c7"],
+    ["r-event:1", "btn-event:LED+", "#bdc3c7"],
+    ["btn-event:LED-", "xiao-esp32c6:GND", "#2c3e50"],
+    ["xiao-esp32c6:D6", "r-mode1:2", "#27ae60"],
+    ["r-mode1:1", "led-mode1:A", "#27ae60"],
+    ["led-mode1:C", "xiao-esp32c6:GND", "#2c3e50"],
+    ["xiao-esp32c6:D7", "r-mode2:2", "#f1c40f"],
+    ["r-mode2:1", "led-mode2:A", "#f1c40f"],
+    ["led-mode2:C", "xiao-esp32c6:GND", "#2c3e50"],
+    ["lipo:GND", "xiao-esp32c6:GND", "#2c3e50"]
+  ]
+}

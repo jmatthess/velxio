@@ -1,0 +1,369 @@
+{
+  "format": "velxio-project",
+  "version": 1,
+  "exportedAt": "2026-11-30T12:00:00.000Z",
+  "name": "DataLens Controller (XIAO ESP32-C6)",
+  "boards": [
+    {
+      "id": "xiao-esp32c6",
+      "name": "XIAO ESP32-C6",
+      "boardKind": "xiao-esp32c6",
+      "x": 380,
+      "y": 160,
+      "activeFileGroupId": "group-xiao-esp32c6",
+      "languageMode": "arduino",
+      "serialBaudRate": 115200
+    }
+  ],
+  "fileGroups": {
+    "group-xiao-esp32c6": [
+      {
+        "name": "sketch.ino",
+        "content": "// DataLens Controller - Seeed XIAO ESP32-C6\n// Wiring only for now; firmware comes next.\n//\n// Illuminated buttons: SW1 -> GPIO, SW2 -> GND (momentary, use INPUT_PULLUP, pressed = LOW):\n//   D0 (GPIO0)  Power button  (mini, blue power symbol) - deep-sleep wake pin\n//   D1 (GPIO1)  Bluetooth pairing button (16mm blue)\n//   D2 (GPIO2)  Event button   (16mm white) - sends an event to the PC\n//\n// Button LEDs (GPIO -> 220R -> LED+, LED- -> GND; no built-in resistor):\n//   D3 (GPIO21) Power button LED\n//   D4 (GPIO22) Bluetooth button LED\n//   D5 (GPIO23) Event button LED\n//\n// Battery: 3.7V LiPo on the JST PH 2-pin cable -> BAT+ / BAT- pads\n// on the underside of the XIAO (BAT- is GND).\n\n#define BTN_POWER 0\n#define BTN_BT    1\n#define BTN_EVENT 2\n#define LED_POWER 21\n#define LED_BT    22\n#define LED_EVENT 23\n\nvoid setup() {\n  Serial.begin(115200);\n  pinMode(BTN_POWER, INPUT_PULLUP);\n  pinMode(BTN_BT, INPUT_PULLUP);\n  pinMode(BTN_EVENT, INPUT_PULLUP);\n  pinMode(LED_POWER, OUTPUT);\n  pinMode(LED_BT, OUTPUT);\n  pinMode(LED_EVENT, OUTPUT);\n  digitalWrite(LED_POWER, HIGH);\n}\n\nvoid loop() {\n  // Wiring test: each button lights its own LED while held.\n  digitalWrite(LED_BT, digitalRead(BTN_BT) == LOW);\n  digitalWrite(LED_EVENT, digitalRead(BTN_EVENT) == LOW);\n  delay(10);\n}\n"
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "btn-power",
+      "metadataId": "illuminated-pushbutton-mini-power",
+      "x": 70,
+      "y": 60,
+      "properties": {
+        "color": "blue"
+      }
+    },
+    {
+      "id": "btn-bt",
+      "metadataId": "illuminated-pushbutton-16mm",
+      "x": 150,
+      "y": 40,
+      "properties": {
+        "color": "blue"
+      }
+    },
+    {
+      "id": "btn-event",
+      "metadataId": "illuminated-pushbutton-16mm",
+      "x": 260,
+      "y": 40,
+      "properties": {
+        "color": "white"
+      }
+    },
+    {
+      "id": "r-power",
+      "metadataId": "resistor",
+      "x": 160,
+      "y": 330,
+      "properties": {
+        "value": "220"
+      }
+    },
+    {
+      "id": "r-bt",
+      "metadataId": "resistor",
+      "x": 160,
+      "y": 390,
+      "properties": {
+        "value": "220"
+      }
+    },
+    {
+      "id": "r-event",
+      "metadataId": "resistor",
+      "x": 160,
+      "y": 450,
+      "properties": {
+        "value": "220"
+      }
+    },
+    {
+      "id": "lipo",
+      "metadataId": "power-supply",
+      "x": 600,
+      "y": 160,
+      "properties": {
+        "mode": "dc",
+        "voltage": 3.7,
+        "frequency": 50,
+        "currentLimit": 1
+      }
+    }
+  ],
+  "wires": [
+    {
+      "id": "w-D0-btn-power",
+      "start": {
+        "componentId": "xiao-esp32c6",
+        "pinName": "D0",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "btn-power",
+        "pinName": "SW1",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#e67e22",
+      "waypoints": []
+    },
+    {
+      "id": "w-btn-power-sw-gnd",
+      "start": {
+        "componentId": "btn-power",
+        "pinName": "SW2",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "xiao-esp32c6",
+        "pinName": "GND",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#2c3e50",
+      "waypoints": []
+    },
+    {
+      "id": "w-D3-r-power",
+      "start": {
+        "componentId": "xiao-esp32c6",
+        "pinName": "D3",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "r-power",
+        "pinName": "2",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#e67e22",
+      "waypoints": []
+    },
+    {
+      "id": "w-r-power-btn-power",
+      "start": {
+        "componentId": "r-power",
+        "pinName": "1",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "btn-power",
+        "pinName": "LED+",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#e67e22",
+      "waypoints": []
+    },
+    {
+      "id": "w-btn-power-led-gnd",
+      "start": {
+        "componentId": "btn-power",
+        "pinName": "LED-",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "xiao-esp32c6",
+        "pinName": "GND",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#2c3e50",
+      "waypoints": []
+    },
+    {
+      "id": "w-D1-btn-bt",
+      "start": {
+        "componentId": "xiao-esp32c6",
+        "pinName": "D1",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "btn-bt",
+        "pinName": "SW1",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#2980b9",
+      "waypoints": []
+    },
+    {
+      "id": "w-btn-bt-sw-gnd",
+      "start": {
+        "componentId": "btn-bt",
+        "pinName": "SW2",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "xiao-esp32c6",
+        "pinName": "GND",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#2c3e50",
+      "waypoints": []
+    },
+    {
+      "id": "w-D4-r-bt",
+      "start": {
+        "componentId": "xiao-esp32c6",
+        "pinName": "D4",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "r-bt",
+        "pinName": "2",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#2980b9",
+      "waypoints": []
+    },
+    {
+      "id": "w-r-bt-btn-bt",
+      "start": {
+        "componentId": "r-bt",
+        "pinName": "1",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "btn-bt",
+        "pinName": "LED+",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#2980b9",
+      "waypoints": []
+    },
+    {
+      "id": "w-btn-bt-led-gnd",
+      "start": {
+        "componentId": "btn-bt",
+        "pinName": "LED-",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "xiao-esp32c6",
+        "pinName": "GND",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#2c3e50",
+      "waypoints": []
+    },
+    {
+      "id": "w-D2-btn-event",
+      "start": {
+        "componentId": "xiao-esp32c6",
+        "pinName": "D2",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "btn-event",
+        "pinName": "SW1",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#bdc3c7",
+      "waypoints": []
+    },
+    {
+      "id": "w-btn-event-sw-gnd",
+      "start": {
+        "componentId": "btn-event",
+        "pinName": "SW2",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "xiao-esp32c6",
+        "pinName": "GND",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#2c3e50",
+      "waypoints": []
+    },
+    {
+      "id": "w-D5-r-event",
+      "start": {
+        "componentId": "xiao-esp32c6",
+        "pinName": "D5",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "r-event",
+        "pinName": "2",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#bdc3c7",
+      "waypoints": []
+    },
+    {
+      "id": "w-r-event-btn-event",
+      "start": {
+        "componentId": "r-event",
+        "pinName": "1",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "btn-event",
+        "pinName": "LED+",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#bdc3c7",
+      "waypoints": []
+    },
+    {
+      "id": "w-btn-event-led-gnd",
+      "start": {
+        "componentId": "btn-event",
+        "pinName": "LED-",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "xiao-esp32c6",
+        "pinName": "GND",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#2c3e50",
+      "waypoints": []
+    },
+    {
+      "id": "w-bat-gnd",
+      "start": {
+        "componentId": "lipo",
+        "pinName": "GND",
+        "x": 0,
+        "y": 0
+      },
+      "end": {
+        "componentId": "xiao-esp32c6",
+        "pinName": "GND",
+        "x": 0,
+        "y": 0
+      },
+      "color": "#2c3e50",
+      "waypoints": []
+    }
+  ],
+  "activeBoardId": "xiao-esp32c6"
+}
