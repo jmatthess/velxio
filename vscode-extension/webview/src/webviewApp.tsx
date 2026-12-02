@@ -42,7 +42,6 @@ import { installSerialTap } from '@velxio/store/serialTap';
 import { importFromWokwiZip, retargetBoardWires } from '@velxio/utils/wokwiZip';
 import { isKnownBoardKind, type BoardKind } from '@velxio/types/board';
 import { markProBoardsSettled } from '@velxio/lib/proBoardRegistry';
-import { runEditorCommand } from '@velxio/lib/editorCommands';
 
 import {
   notifyReady,
@@ -61,10 +60,12 @@ import {
 import {
   checkForEdit,
   currentPayload,
+  fitViewOnce,
   currentWokwiExport,
   loadExampleById,
   loadProjectText,
   startProjectTracking,
+  syncStats,
 } from './projectSync';
 
 // No overlay is coming in this build: the board registry is final now.
@@ -77,6 +78,25 @@ function syncTheme(): void {
 }
 syncTheme();
 new MutationObserver(syncTheme).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+
+// The middle button always pans. On the web app's canvas a middle press that
+// starts on a part or a board reaches that item's mousedown handler (which
+// does not look at the button) and drags the item instead of panning; here
+// that drag is also a document edit. Re-target such presses to the canvas
+// element itself, so only its pan handler sees them. Capture phase on window
+// runs before React's root listener.
+window.addEventListener('mousedown', (e) => {
+  if (e.button !== 1) return;
+  const canvas = document.querySelector('.canvas-world')?.parentElement;
+  if (!canvas || e.target === canvas || !(e.target instanceof Node) || !canvas.contains(e.target)) return;
+  e.stopPropagation();
+  e.preventDefault();
+  canvas.dispatchEvent(new MouseEvent('mousedown', {
+    bubbles: true, cancelable: true, view: window,
+    button: 1, buttons: e.buttons, clientX: e.clientX, clientY: e.clientY, screenX: e.screenX, screenY: e.screenY,
+    ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey,
+  }));
+}, { capture: true });
 
 // ── Store helpers ───────────────────────────────────────────────────────────
 
@@ -154,7 +174,7 @@ async function applyDiagram(diagram: unknown, files: WorkspaceFileMessage[] = []
   // whatever layout it can measure then; a freshly opened panel often has
   // none yet. Diagram coordinates are normalised to start near (60, 60), so
   // the default view (pan 0, zoom 1) shows the whole circuit from its corner.
-  window.setTimeout(() => runEditorCommand('view.reset'), 450);
+  fitViewOnce();
 }
 
 /**
@@ -249,8 +269,10 @@ function App() {
           }
           try {
             const payload = await loadProjectText(msg.text);
-            setTitle(payload.name ?? null);
-            setStatus({ kind: 'idle', text: 'Project loaded' });
+            if (payload) {
+              setTitle(payload.name ?? null);
+              setStatus({ kind: 'idle', text: 'Project loaded' });
+            }
           } catch (err) {
             // A half-typed edit in the text editor: keep the last good canvas.
             const text = err instanceof Error ? err.message : String(err);
@@ -273,9 +295,46 @@ function App() {
           sim().recordMove(c.id, { x: c.x, y: c.y }, to);
           break;
         }
+        case 'testPan': {
+          // Integration tests only: a real middle-button pan gesture on the
+          // canvas element (pointer + mouse events, as Chromium sends them).
+          if (!(window as unknown as { __VELXIO_TEST_HOOKS__?: boolean }).__VELXIO_TEST_HOOKS__) break;
+          // Start on empty canvas, or on the board / first part like a user would.
+          const el = (msg.on === 'board' ? document.querySelector('[data-board-id]')
+            : msg.on === 'part' ? document.querySelector('[data-component-id]')
+            : document.querySelector('.canvas-world')?.parentElement) as HTMLElement | null;
+          if (!el) break;
+          const r = el.getBoundingClientRect();
+          const x0 = r.left + r.width / 2;
+          const y0 = r.top + r.height / 2;
+          const fire = (type: string, x: number, y: number, buttons: number) => {
+            const init = { bubbles: true, cancelable: true, button: 1, buttons, clientX: x, clientY: y, view: window };
+            el.dispatchEvent(type.startsWith('pointer')
+              ? new PointerEvent(type, { ...init, pointerType: 'mouse', pointerId: 1, isPrimary: true })
+              : new MouseEvent(type, init));
+          };
+          fire('pointerdown', x0, y0, 4);
+          fire('mousedown', x0, y0, 4);
+          for (let i = 1; i <= 10; i++) {
+            const x = x0 + (msg.dx * i) / 10;
+            const y = y0 + (msg.dy * i) / 10;
+            fire('pointermove', x, y, 4);
+            fire('mousemove', x, y, 4);
+            await new Promise((res) => setTimeout(res, 16));
+          }
+          fire('pointerup', x0 + msg.dx, y0 + msg.dy, 0);
+          fire('mouseup', x0 + msg.dx, y0 + msg.dy, 0);
+          fire('auxclick', x0 + msg.dx, y0 + msg.dy, 0);
+          break;
+        }
         case 'request': {
           try {
-            const data = msg.op === 'vlxPayload' ? currentPayload() : currentWokwiExport();
+            const data = msg.op === 'vlxPayload' ? currentPayload()
+              : msg.op === 'wokwiDiagram' ? currentWokwiExport()
+              : {
+                transform: (document.querySelector('.canvas-world') as HTMLElement | null)?.style.transform ?? '',
+                ...syncStats,
+              };
             sendResponse(msg.id, true, data);
           } catch (err) {
             sendResponse(msg.id, false, undefined, err instanceof Error ? err.message : String(err));

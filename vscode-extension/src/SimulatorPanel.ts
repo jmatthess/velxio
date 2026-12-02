@@ -139,7 +139,7 @@ export class SimulatorPanel implements SimTarget {
   private readonly pending = new Map<number, (r: { ok: boolean; data?: unknown; error?: string }) => void>();
 
   /** Ask the webview for data computed from its stores (the canvas as .vlx / diagram.json). */
-  public request<T>(op: 'vlxPayload' | 'wokwiDiagram'): Promise<T> {
+  public request<T>(op: 'vlxPayload' | 'wokwiDiagram' | 'testView'): Promise<T> {
     const id = this.nextRequest++;
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, (r) => (r.ok ? resolve(r.data as T) : reject(new Error(r.error ?? 'Request failed'))));

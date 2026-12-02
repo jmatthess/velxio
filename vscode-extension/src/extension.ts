@@ -61,9 +61,11 @@ export interface VelxioApi {
   /** Open canvas editors (for tests): kind, document and whether it runs. */
   canvasSessions(): Array<{ kind: string; uri: string; running: boolean }>;
   /** The canvas of an open custom editor as .vlx payload / Wokwi export (for tests). */
-  canvasRequest(uri: vscode.Uri, op: 'vlxPayload' | 'wokwiDiagram'): Promise<unknown>;
+  canvasRequest(uri: vscode.Uri, op: 'vlxPayload' | 'wokwiDiagram' | 'testView'): Promise<unknown>;
   /** With VELXIO_E2E_HOOKS=1: move the canvas's first part like a drag (for tests). */
   canvasTestMove(uri: vscode.Uri, dx: number, dy: number): void;
+  /** With VELXIO_E2E_HOOKS=1: a middle-button pan gesture on the canvas (for tests). */
+  canvasTestPan(uri: vscode.Uri, dx: number, dy: number, on?: 'canvas' | 'board' | 'part'): void;
 }
 
 let serialLog = '';
@@ -402,7 +404,7 @@ export function activate(context: vscode.ExtensionContext): VelxioApi {
     serialOutput: () => serialLog,
     apiBase: () => (backend.ready ? webviewProxy.apiBase : ''),
     canvasSessions: () => [...CanvasSession.sessions].map((s) => ({
-      kind: s.kind, uri: s.document.uri.toString(), running: s.running,
+      kind: s.kind, uri: s.document.uri.toString(), running: s.running, ...s.stats,
     })),
     canvasRequest: async (uri, op) => {
       const s = CanvasSession.forDocument(uri);
@@ -410,6 +412,7 @@ export function activate(context: vscode.ExtensionContext): VelxioApi {
       return s.request(op);
     },
     canvasTestMove: (uri, dx, dy) => CanvasSession.forDocument(uri)?.post({ type: 'testMove', dx, dy }),
+    canvasTestPan: (uri, dx, dy, on) => CanvasSession.forDocument(uri)?.post({ type: 'testPan', dx, dy, on }),
   };
 }
 

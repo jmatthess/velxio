@@ -2,7 +2,7 @@
   "name": "velxio-simulator",
   "displayName": "Velxio Simulator",
   "description": "Offline Arduino, Raspberry Pi Pico and ESP32 (XIAO ESP32-C6, Arduino and Rust) simulator for VS Code. Compiles with a local Velxio backend (in WSL2 on Windows) and runs the real Velxio canvas in a side panel. No account, no Docker.",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "publisher": "your-publisher",
   "license": "MIT",
   "icon": "media/icon.png",

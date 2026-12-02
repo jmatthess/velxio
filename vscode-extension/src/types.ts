@@ -34,9 +34,10 @@ export type ToWebviewMessage =
   /** A one-line banner under the toolbar (null hides it). */
   | { type: 'setNote'; note: string | null }
   /** Ask the webview for data only it can compute (store → .vlx / diagram.json). */
-  | { type: 'request'; id: number; op: 'vlxPayload' | 'wokwiDiagram' }
+  | { type: 'request'; id: number; op: 'vlxPayload' | 'wokwiDiagram' | 'testView' }
   /** Integration tests only (VELXIO_E2E_HOOKS=1): move the first part as a drag would. */
-  | { type: 'testMove'; dx: number; dy: number };
+  | { type: 'testMove'; dx: number; dy: number }
+  | { type: 'testPan'; dx: number; dy: number; on?: 'canvas' | 'board' | 'part' };
 
 /** Messages from the WebView → VS Code extension */
 export type FromWebviewMessage =

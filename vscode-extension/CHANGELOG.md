@@ -3,6 +3,20 @@
 All notable changes to the **Velxio Simulator** VS Code extension are
 documented here.
 
+## 0.6.1
+
+### Fixed
+
+- `.vlx` editor: the view no longer snaps back to the top-left corner. The
+  canvas's own edits came back as "external" document changes on CRLF files
+  (VS Code converts the edit's line endings), so every edit reloaded the
+  canvas, and every reload reset pan and zoom. Echoes are now recognised by
+  content, a reload of what the canvas already shows is skipped, and only
+  the first load of an editor fits the view.
+- A middle-button drag that starts on a part or a board now pans (it used to
+  drag that item, which also edited the file). Applies to the `diagram.json`
+  editor and the side panel too.
+
 ## 0.6.0
 
 ### Added

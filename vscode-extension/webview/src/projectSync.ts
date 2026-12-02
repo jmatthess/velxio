@@ -44,6 +44,9 @@ let tracking = false;
 let timer: number | undefined;
 let onEdit: ((text: string) => void) | null = null;
 
+/** Counters for the integration tests (and the log): canvas reloads and edits posted. */
+export const syncStats = { loads: 0, edits: 0 };
+
 /** Start reporting canvas edits (vlx mode only). */
 export function startProjectTracking(post: (text: string) => void): void {
   if (tracking) return;
@@ -102,13 +105,42 @@ export function checkForEdit(): void {
   baseline = key;
   if (inputEpoch === consumedEpoch) return;
   consumedEpoch = inputEpoch;
+  syncStats.edits++;
   onEdit?.(JSON.stringify(payload, null, 2));
 }
 
-/** Replace the canvas with the project in `text` (a .vlx document). */
-export async function loadProjectText(text: string): Promise<VlxPayload> {
+let viewFitted = false;
+
+/**
+ * Fit the view to the circuit on the FIRST load of this webview only. A later
+ * reload (undo, revert, an edit in the text editor) keeps the user's pan and
+ * zoom.
+ */
+export function fitViewOnce(): void {
+  if (viewFitted) return;
+  viewFitted = true;
+  window.setTimeout(() => runEditorCommand('view.reset'), 450);
+}
+
+let loadedOnce = false;
+
+/**
+ * Replace the canvas with the project in `text` (a .vlx document), unless the
+ * canvas already shows exactly that project (ignoring formatting, line endings
+ * and exportedAt) — then nothing is reloaded. Returns null when skipped.
+ */
+export async function loadProjectText(text: string): Promise<VlxPayload | null> {
+  if (loadedOnce) {
+    let incoming: unknown = null;
+    try { incoming = JSON.parse(text); } catch { /* importVlxFile reports it */ }
+    if (incoming && typeof incoming === 'object' && keyOf(incoming as VlxPayload) === keyOf(currentPayload())) {
+      return null;
+    }
+  }
   const file = new File([text], 'project.vlx', { type: 'application/json' });
   const payload = await importVlxFile(file);
+  loadedOnce = true;
+  syncStats.loads++;
   projectName = payload.name;
   loadedRuntime = new Map();
   for (const c of payload.components) {
@@ -122,7 +154,7 @@ export async function loadProjectText(text: string): Promise<VlxPayload> {
   // Whatever the stores settle to from here on is the document, not an edit.
   consumedEpoch = inputEpoch;
   baseline = '';
-  window.setTimeout(() => runEditorCommand('view.reset'), 450);
+  fitViewOnce();
   return payload;
 }
 
@@ -137,7 +169,8 @@ export async function loadExampleById(id: string): Promise<string> {
   projectName = example.title;
   loadedRuntime = new Map();
   await loadExample(example);
-  window.setTimeout(() => runEditorCommand('view.reset'), 450);
+  loadedOnce = true;
+  fitViewOnce();
   // The example IS the new content: post it as an edit right away.
   inputEpoch++;
   baseline = '';

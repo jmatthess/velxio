@@ -62,6 +62,48 @@ exports.run = async function run() {
     await sleep(3000);
     step('opening does not dirty the document', doc && !doc.isDirty);
 
+    // 2b. Regression: a middle-button pan (also one that starts on the board
+    // or a part) only pans — no edit, no dirty marker, no reload — and a
+    // later edit + undo keeps the pan. (The canvas's own edit used to come
+    // back as an "external" change on a CRLF .vlx, reloading the canvas and
+    // resetting the view to 0,0.)
+    {
+      const view = () => api.canvasRequest(uri, 'testView');
+      const sess = () => api.canvasSessions().find((s) => s.uri === uri.toString());
+      const xy = (v) => (/translate\(([-\d.]+)px, ([-\d.]+)px\)/.exec(v.transform) || []).slice(1).map(Number);
+      const v0 = await view();
+      const s0 = { ...sess() };
+      let expected = xy(v0);
+      for (const on of ['canvas', 'board', 'part']) {
+        api.canvasTestPan(uri, 120, 60, on);
+        expected = [expected[0] + 120, expected[1] + 60];
+        await sleep(1500);
+        const v = await view();
+        const [x, y] = xy(v);
+        step(`middle-button pan from ${on} pans and stays`, x === expected[0] && y === expected[1] && !doc.isDirty
+          && v.loads === v0.loads && v.edits === v0.edits && sess().documentsSent === s0.documentsSent,
+        { transform: v.transform, expected, loads: v.loads, edits: v.edits, documentsSent: sess().documentsSent, dirty: doc.isDirty });
+      }
+      const pMid = await api.canvasRequest(uri, 'vlxPayload');
+      step('pan moved no board or part', JSON.stringify(pMid.boards.map((b) => [b.x, b.y])) === JSON.stringify(p0.boards.map((b) => [b.x, b.y]))
+        && JSON.stringify(pMid.components.map((c) => [c.x, c.y])) === JSON.stringify(p0.components.map((c) => [c.x, c.y])));
+      api.canvasTestMove(uri, 40, 20);
+      await until(() => doc.isDirty, 10000);
+      await sleep(1500);
+      const vm = await view();
+      step('canvas edit keeps the pan and is not echoed back', xy(vm)[0] === expected[0] && xy(vm)[1] === expected[1]
+        && sess().documentsSent === s0.documentsSent && vm.loads === v0.loads,
+      { transform: vm.transform, documentsSent: sess().documentsSent, loads: vm.loads });
+      await vscode.commands.executeCommand('undo');
+      await until(() => !doc.isDirty, 5000);
+      await sleep(1500);
+      const vu = await view();
+      const pu0 = await api.canvasRequest(uri, 'vlxPayload');
+      step('undo reloads the canvas but keeps the pan', !doc.isDirty && xy(vu)[0] === expected[0] && xy(vu)[1] === expected[1]
+        && pu0.components[0].x === p0.components[0].x,
+      { transform: vu.transform, loads: vu.loads });
+    }
+
     // 3. Canvas edit → dirty; undo → clean; redo → dirty.
     const c0 = p0.components[0];
     api.canvasTestMove(uri, 40, 20);
@@ -150,6 +192,19 @@ exports.run = async function run() {
       }, 30000, 500);
       step('Open in Velxio shows diagram.json on the canvas', !!pd,
         { board: pd && pd.boards[0] && pd.boards[0].boardKind, components: pd && pd.components.length, wires: pd && pd.wires.length });
+      if (pd) {
+        await sleep(1000);
+        const xy = (v) => (/translate\(([-\d.]+)px, ([-\d.]+)px\)/.exec(v.transform) || []).slice(1).map(Number);
+        const before = xy(await api.canvasRequest(d, 'testView'));
+        api.canvasTestPan(d, 100, 50, 'board');
+        await sleep(1500);
+        const after = await api.canvasRequest(d, 'testView');
+        const pAfter = await api.canvasRequest(d, 'vlxPayload');
+        step('diagram editor: middle-button pan from the board pans and stays',
+          xy(after)[0] === before[0] + 100 && xy(after)[1] === before[1] + 50
+          && pAfter.boards[0].x === pd.boards[0].x && pAfter.boards[0].y === pd.boards[0].y,
+          { transform: after.transform, before });
+      }
       await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
     }
 

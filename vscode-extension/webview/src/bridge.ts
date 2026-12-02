@@ -51,8 +51,9 @@ export type ToWebviewMessage =
   | { type: 'compileStatus'; state: 'compiling' | 'success' | 'error'; message?: string }
   | { type: 'setProject'; text: string }
   | { type: 'setNote'; note: string | null }
-  | { type: 'request'; id: number; op: 'vlxPayload' | 'wokwiDiagram' }
-  | { type: 'testMove'; dx: number; dy: number };
+  | { type: 'request'; id: number; op: 'vlxPayload' | 'wokwiDiagram' | 'testView' }
+  | { type: 'testMove'; dx: number; dy: number }
+  | { type: 'testPan'; dx: number; dy: number; on?: 'canvas' | 'board' | 'part' };
 
 /** Which host view this bundle runs in (set by the extension's HTML). */
 export type WebviewMode = 'panel' | 'vlx' | 'diagram';

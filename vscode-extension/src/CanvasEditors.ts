@@ -45,11 +45,19 @@ export class CanvasSession implements SimTarget {
   private nextRequest = 1;
   private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private readonly readyWaiters: Array<() => void> = [];
-  /** Text the canvas last produced: a document change equal to it is our own echo. */
-  private lastFromCanvas: string | null = null;
+  /**
+   * Content keys (see contentKey) of canvas edits whose document change has
+   * not been seen yet, oldest first. A document change matching one of them
+   * is the canvas's own echo and is not sent back. Compared as parsed JSON,
+   * not text: VS Code converts the edit to the document's line endings (a
+   * CRLF .vlx), and several edits can be in flight at once.
+   */
+  private readonly fromCanvas: string[] = [];
   /** The newest edit's application, awaited before a build reads the document. */
   private applying: Thenable<unknown> = Promise.resolve();
   running = false;
+  /** Document → canvas sends and canvas → document edits (log and tests). */
+  readonly stats = { documentsSent: 0, editsReceived: 0 };
 
   /** The custom editor the user is in (or was last in, while it stays visible). */
   static get active(): CanvasSession | undefined {
@@ -84,8 +92,12 @@ export class CanvasSession implements SimTarget {
     }));
     subs.push(vscode.workspace.onDidChangeTextDocument((e) => {
       if (e.document !== document || e.contentChanges.length === 0) return;
-      const text = document.getText();
-      if (text === this.lastFromCanvas) return;
+      const key = contentKey(document.getText());
+      const echo = key === null ? -1 : this.fromCanvas.indexOf(key);
+      if (echo >= 0) {
+        this.fromCanvas.splice(0, echo + 1);
+        return;
+      }
       this.sendDocument();
     }));
     if (panel.active) CanvasSession.lastActive = this;
@@ -111,7 +123,7 @@ export class CanvasSession implements SimTarget {
   }
 
   /** Ask the webview for data computed from its stores. */
-  async request<T>(op: 'vlxPayload' | 'wokwiDiagram'): Promise<T> {
+  async request<T>(op: 'vlxPayload' | 'wokwiDiagram' | 'testView'): Promise<T> {
     await this.whenReady();
     const id = this.nextRequest++;
     return new Promise<T>((resolve, reject) => {
@@ -146,6 +158,8 @@ export class CanvasSession implements SimTarget {
 
   private sendDocument(): void {
     const text = this.document.getText();
+    this.stats.documentsSent++;
+    this.host.log(`[canvas] document → canvas (${this.kind}, #${this.stats.documentsSent})`);
     if (this.kind === 'vlx') {
       this.post({ type: 'setProject', text });
       return;
@@ -180,8 +194,13 @@ export class CanvasSession implements SimTarget {
         for (const w of this.readyWaiters.splice(0)) w();
         break;
       case 'projectEdit': {
-        if (this.kind !== 'vlx' || msg.text === this.document.getText()) break;
-        this.lastFromCanvas = msg.text;
+        this.stats.editsReceived++;
+        this.host.log(`[canvas] canvas → document edit #${this.stats.editsReceived}`);
+        if (this.kind !== 'vlx') break;
+        const key = contentKey(msg.text);
+        if (key === null || key === contentKey(this.document.getText())) break;
+        this.fromCanvas.push(key);
+        if (this.fromCanvas.length > 50) this.fromCanvas.shift();
         const edit = new vscode.WorkspaceEdit();
         const doc = this.document;
         edit.replace(doc.uri, new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length)), msg.text);
@@ -216,6 +235,19 @@ export class CanvasSession implements SimTarget {
         this.host.log(`[canvas:${msg.level}] ${msg.message}`);
         break;
     }
+  }
+}
+
+/** A .vlx's content independent of formatting, line endings and exportedAt; null if not JSON. */
+function contentKey(text: string): string | null {
+  try {
+    const value = JSON.parse(text) as unknown;
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return JSON.stringify({ ...(value as Record<string, unknown>), exportedAt: '' });
+    }
+    return JSON.stringify(value);
+  } catch {
+    return null;
   }
 }
 
