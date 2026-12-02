@@ -31,6 +31,9 @@ export const OWN_POINTER_TAGS: ReadonlySet<string> = new Set([
   'wokwi-membrane-keypad',
   'wokwi-rotary-dialer',
   'wokwi-ir-remote',
+  // Velxio-native: same press/release handlers as wokwi-pushbutton.
+  'velxio-illuminated-pushbutton-16mm',
+  'velxio-illuminated-pushbutton-mini-power',
 ]);
 
 /** True when a mousedown on this tag belongs to the element, not the canvas. */

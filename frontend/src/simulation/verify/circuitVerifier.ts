@@ -959,8 +959,11 @@ export async function verifyCircuit(
 
   // ── Rule 2: LED forward current above absolute max ─────────────────────
   // Every LED emits a 0V sense source: `V_<id>_sense`. The branch current of
-  // that source is the LED forward current.
-  const leds = input.components.filter((c) => c.metadataId === 'led');
+  // that source is the LED forward current. Parts with a built-in LED (the
+  // illuminated pushbuttons) emit the same sense source, so the same rule
+  // covers them: a bare LED+ wired to a GPIO with no resistor is the same
+  // mistake on either part.
+  const leds = input.components.filter((c) => LED_SENSE_PARTS.has(c.metadataId));
   for (const led of leds) {
     if (nonFiniteBranches.has(`v_${led.id}_sense`)) {
       errors.push({
@@ -1180,6 +1183,13 @@ function parseVolts(raw: unknown): number | null {
   const m = /^\s*([0-9]*\.?[0-9]+)/.exec(String(raw));
   return m ? parseFloat(m[1]!) : null;
 }
+
+/** Parts whose SPICE card carries an LED with a `V_<id>_sense` source. */
+const LED_SENSE_PARTS: ReadonlySet<string> = new Set([
+  'led',
+  'illuminated-pushbutton-16mm',
+  'illuminated-pushbutton-mini-power',
+]);
 
 // ── Formatting helpers ────────────────────────────────────────────────────
 

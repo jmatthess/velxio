@@ -19,7 +19,12 @@ interface BindableComponent {
 }
 
 /** Component metadata ids that support a keyboard binding. */
-const KEY_BINDABLE = new Set(['pushbutton', 'pushbutton-6mm']);
+const KEY_BINDABLE = new Set([
+  'pushbutton',
+  'pushbutton-6mm',
+  'illuminated-pushbutton-16mm',
+  'illuminated-pushbutton-mini-power',
+]);
 
 export function isKeyBindable(metadataId: string): boolean {
   return KEY_BINDABLE.has(metadataId);

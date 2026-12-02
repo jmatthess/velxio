@@ -65,6 +65,10 @@ const KEYWORDS: Record<string, string> = {
   // ── Input ───────────────────────────────────────────────────────────────
   pushbutton: 'push button switch tactile momentary input',
   'pushbutton-6mm': 'push button switch tactile momentary small input',
+  'illuminated-pushbutton-16mm':
+    'push button switch momentary illuminated lit led light panel mount 16mm arcade adafruit 1477 input',
+  'illuminated-pushbutton-mini-power':
+    'push button switch momentary illuminated lit led light power symbol on off mini tactile adafruit 3105 input',
   'slide-switch': 'slide switch toggle spdt on off',
   'dip-switch-8': 'dip switch toggle settings 8 way',
   potentiometer: 'potentiometer pot knob dial variable resistor analog input trimmer volume',

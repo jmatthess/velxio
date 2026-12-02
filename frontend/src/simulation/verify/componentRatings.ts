@@ -61,6 +61,18 @@ export const COMPONENT_RATINGS: Record<string, ComponentRating> = {
   mpu6050: { label: 'MPU6050 IMU', supplyPins: [{ name: 'VCC', absMaxVoltage: 6 }], gndPins: ['GND'] },
   servo: { label: 'servo motor', supplyPins: [{ name: 'V+', absMaxVoltage: 7.2 }], gndPins: ['GND'] },
   neopixel: { label: 'NeoPixel', supplyPins: [{ name: 'VDD', absMaxVoltage: 6 }], gndPins: ['VSS', 'GND'] },
+  // Mini illuminated pushbutton (Adafruit #3105): the tactile switch is rated
+  // 12 V (and 50 mA, which this voltage-only check does not cover). Checked as
+  // the voltage across the open contacts. The 16 mm part (#1477) publishes no
+  // switch rating, so it is not listed.
+  'illuminated-pushbutton-mini-power': {
+    label: 'Mini illuminated pushbutton (switch rated 12 V)',
+    supplyPins: [
+      { name: 'SW1', absMaxVoltage: 12 },
+      { name: 'SW2', absMaxVoltage: 12 },
+    ],
+    gndPins: ['SW2'],
+  },
   // Op-amps: the supply across V+ and V- (V- unwired is circuit ground), from
   // the datasheets' absolute maximum ratings: 32 V single supply for the
   // LM358 / LM324, ±18 V (36 V) for the LM741 and TL072.

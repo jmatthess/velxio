@@ -1604,6 +1604,45 @@
       ]
     },
     {
+      "thumbnail": "<svg width=\"64\" height=\"64\" xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"64\" height=\"64\" fill=\"#1a2332\" rx=\"4\"/><g fill=\"#c9ccd1\"><rect x=\"14\" y=\"48\" width=\"4\" height=\"12\"/><rect x=\"25\" y=\"48\" width=\"4\" height=\"12\"/><rect x=\"36\" y=\"48\" width=\"4\" height=\"12\"/><rect x=\"47\" y=\"48\" width=\"4\" height=\"12\"/></g><circle cx=\"32\" cy=\"28\" r=\"22\" fill=\"#4da3ff\" opacity=\"0.25\"/><circle cx=\"32\" cy=\"28\" r=\"19\" fill=\"#b8bcc3\" stroke=\"#5c6168\"/><circle cx=\"32\" cy=\"28\" r=\"15\" fill=\"#3b3f45\"/><circle cx=\"32\" cy=\"28\" r=\"13\" fill=\"#4da3ff\"/><ellipse cx=\"28\" cy=\"23\" rx=\"5\" ry=\"3\" fill=\"#fff\" opacity=\"0.3\"/></svg>",
+      "tags": [
+        "pushbutton",
+        "illuminated",
+        "led",
+        "momentary",
+        "switch",
+        "16mm",
+        "panel mount",
+        "adafruit 1477",
+        "input"
+      ],
+      "properties": [
+        {
+          "name": "color",
+          "type": "string",
+          "defaultValue": "blue",
+          "control": "select",
+          "options": [
+            "blue",
+            "white",
+            "red",
+            "green",
+            "yellow"
+          ],
+          "description": "LED colour (the real part is sold in several colours; the LED has no built-in resistor)"
+        }
+      ],
+      "defaultValues": {
+        "color": "blue"
+      },
+      "pinCount": 4,
+      "id": "illuminated-pushbutton-16mm",
+      "tagName": "velxio-illuminated-pushbutton-16mm",
+      "name": "Illuminated Pushbutton 16mm",
+      "category": "input",
+      "description": "16 mm panel-mount momentary pushbutton with a built-in LED (Adafruit #1477, sold by The Pi Hut). The switch is normally open: SW1 and SW2 connect only while held. The LED (LED+ / LED-) is separate from the switch and has NO built-in resistor: forward voltage about 3 V, add a 220 to 1000 ohm series resistor. Max dimensions 18.06 x 18 x 29.4 mm. Switch rating and LED current are not published by the vendor."
+    },
+    {
       "id": "ky-040",
       "tagName": "wokwi-ky-040",
       "name": "KY-040 Rotary Encoder",
@@ -1721,6 +1760,46 @@
         "membrane",
         "keypad"
       ]
+    },
+    {
+      "thumbnail": "<svg width=\"64\" height=\"64\" xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"64\" height=\"64\" fill=\"#1a2332\" rx=\"4\"/><g fill=\"#c9ccd1\"><rect x=\"18\" y=\"46\" width=\"2\" height=\"12\"/><rect x=\"27\" y=\"46\" width=\"2\" height=\"12\"/><rect x=\"36\" y=\"46\" width=\"2\" height=\"12\"/><rect x=\"45\" y=\"46\" width=\"2\" height=\"12\"/></g><rect x=\"13\" y=\"10\" width=\"38\" height=\"38\" rx=\"4\" fill=\"#222428\"/><circle cx=\"32\" cy=\"29\" r=\"15\" fill=\"#383c42\" stroke=\"#08090a\"/><path d=\"M 26.5 23.5 A 8 8 0 1 0 37.5 23.5\" fill=\"none\" stroke=\"#4da3ff\" stroke-width=\"2.5\" stroke-linecap=\"round\"/><line x1=\"32\" y1=\"19\" x2=\"32\" y2=\"29\" stroke=\"#4da3ff\" stroke-width=\"2.5\" stroke-linecap=\"round\"/></svg>",
+      "tags": [
+        "pushbutton",
+        "illuminated",
+        "led",
+        "momentary",
+        "switch",
+        "power",
+        "power symbol",
+        "mini",
+        "adafruit 3105",
+        "input"
+      ],
+      "properties": [
+        {
+          "name": "color",
+          "type": "string",
+          "defaultValue": "blue",
+          "control": "select",
+          "options": [
+            "blue",
+            "white",
+            "red",
+            "green",
+            "yellow"
+          ],
+          "description": "LED colour (the real part is sold in several colours; the LED has no built-in resistor)"
+        }
+      ],
+      "defaultValues": {
+        "color": "blue"
+      },
+      "pinCount": 4,
+      "id": "illuminated-pushbutton-mini-power",
+      "tagName": "velxio-illuminated-pushbutton-mini-power",
+      "name": "Mini Illuminated Pushbutton (Power Symbol)",
+      "category": "input",
+      "description": "Mini breadboard-friendly momentary pushbutton (9.8 mm diameter, 8 mm tall) with a power-symbol LED shining through the cap (Adafruit #3105, sold by The Pi Hut). The switch is normally open: SW1 and SW2 connect only while held; rated 12 V / 50 mA. The LED (LED+ / LED-) is separate from the switch and has NO built-in resistor: about 10 mA, add your own ~1k series resistor. LED forward voltage is not published by the vendor."
     },
     {
       "id": "potentiometer",

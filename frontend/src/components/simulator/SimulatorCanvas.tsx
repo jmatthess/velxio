@@ -1626,14 +1626,19 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
           }
 
           // Potentiometer: forward analog value as ADC millivolts
-          if (tag === 'wokwi-potentiometer' && selfEndpoint.pinName === 'SIG') {
+          if (tag === 'wokwi-potentiometer' && selfEndpoint.pinName === 'SIG' && !spiceDriven) {
             // Per CHIP: the S3's ADC pins are absent from the classic map (knob did
             // nothing) and the C3/C6 would have pushed GPIO0 to channel 9 instead of 0.
             const adcInfo = adcPinMapFor(lookupKey)[gpioPin];
             if (adcInfo) {
               const onInput = (e: Event) => {
-                const pct = parseFloat((e.target as any).value ?? '0'); // 0–100
-                bridge.setAdc(adcInfo.chn, Math.round((pct / 100) * 3300));
+                const pot = e.target as HTMLElement & { value: number; min?: number; max?: number };
+                const min = Number(pot.min ?? 0);
+                const max = Number(pot.max ?? 1023);
+                const fraction = (Number(pot.value) - min) / (max - min);
+                if (Number.isFinite(fraction)) {
+                  bridge.setAdc(adcInfo.chn, Math.round(Math.min(1, Math.max(0, fraction)) * 3300));
+                }
               };
               el.addEventListener('input', onInput);
               cleanups.push(() => el.removeEventListener('input', onInput));

@@ -379,8 +379,10 @@ Every component id, grouped by category. `[x]` = already has a datasheet,
 - [ ] `motor-driver-l293d` — L293D (Dual H-Bridge Motor Driver)
 - [x] `relay` — Relay (SPDT)
 
-#### input (6)
+#### input (8)
 - [ ] `dip-switch-8` — DIP Switch 8
+- [x] `illuminated-pushbutton-16mm` — Illuminated Pushbutton 16mm
+- [x] `illuminated-pushbutton-mini-power` — Mini Illuminated Pushbutton (Power Symbol)
 - [ ] `ky-040` — KY-040 Rotary Encoder
 - [ ] `membrane-keypad` — Membrane Keypad
 - [x] `potentiometer` — Potentiometer

@@ -187,6 +187,59 @@ const LED_MODELS: Record<string, { name: string; Is: string; n: string }> = {
 /** Colours already reported as missing from LED_MODELS (one warning each). */
 const unknownLedColours = new Set<string>();
 
+/**
+ * An LED between `anode` and `cathode`, with the zero-volt sense source in
+ * series that BasicParts reads as `i(v_<id>_sense)` to set the glow. Shared by
+ * `led` and every part with a built-in LED, so a colour gets one diode curve.
+ */
+function emitLed(
+  comp: ComponentForSpice,
+  anode: string,
+  cathode: string,
+  defaultColour: string,
+): SpiceEmission {
+  const color = String(comp.properties.color ?? defaultColour).toLowerCase();
+  let model = LED_MODELS[color];
+  if (!model) {
+    // An imported project can name any colour. Say which curve it gets
+    // instead of handing it the red one in silence.
+    if (!unknownLedColours.has(color)) {
+      unknownLedColours.add(color);
+      // eslint-disable-next-line no-console
+      console.warn(`[spice] LED colour "${color}" has no diode model; simulated as red (1.8 V).`);
+    }
+    model = LED_MODELS.red;
+  }
+  const midNet = `${comp.id}_sense_mid`;
+  return {
+    cards: [
+      `V_${comp.id}_sense ${anode} ${midNet} DC 0`,
+      `D_${comp.id} ${midNet} ${cathode} ${model.name}`,
+    ],
+    modelsUsed: new Set([`.model ${model.name} D(Is=${model.Is} N=${model.n})`]),
+  };
+}
+
+/** Switch (SW1–SW2, open/closed by `pressed`) + separate LED (LED+ → LED-). */
+function illuminatedPushbutton(comp: ComponentForSpice, netLookup: NetLookup): SpiceEmission | null {
+  const cards: string[] = [];
+  const modelsUsed = new Set<string>();
+  const sw1 = netLookup('SW1');
+  const sw2 = netLookup('SW2');
+  if (sw1 && sw2) {
+    const R = comp.properties.pressed ? 0.01 : 1e9;
+    cards.push(`R_${comp.id}_sw ${sw1} ${sw2} ${R}`);
+  }
+  const anode = netLookup('LED+');
+  const cathode = netLookup('LED-');
+  if (anode && cathode) {
+    const led = emitLed(comp, anode, cathode, 'blue');
+    cards.push(...led.cards);
+    for (const m of led.modelsUsed) modelsUsed.add(m);
+  }
+  return cards.length ? { cards, modelsUsed } : null;
+}
+
 // ── NTC β-model ────────────────────────────────────────────────────────────
 function ntcResistance(Tc: number, R0 = 10_000, T0 = 298.15, beta = 3950): number {
   const T = Tc + 273.15;
@@ -301,27 +354,18 @@ const MAPPERS: Record<string, Mapper> = {
   led: (comp, netLookup) => {
     const pins = twoPin(comp, netLookup, 'A', 'C');
     if (!pins) return null;
-    const color = String(comp.properties.color ?? 'red').toLowerCase();
-    let model = LED_MODELS[color];
-    if (!model) {
-      // An imported project can name any colour. Say which curve it gets
-      // instead of handing it the red one in silence.
-      if (!unknownLedColours.has(color)) {
-        unknownLedColours.add(color);
-        // eslint-disable-next-line no-console
-        console.warn(`[spice] LED colour "${color}" has no diode model; simulated as red (1.8 V).`);
-      }
-      model = LED_MODELS.red;
-    }
-    const midNet = `${comp.id}_sense_mid`;
-    return {
-      cards: [
-        `V_${comp.id}_sense ${pins[0]} ${midNet} DC 0`,
-        `D_${comp.id} ${midNet} ${pins[1]} ${model.name}`,
-      ],
-      modelsUsed: new Set([`.model ${model.name} D(Is=${model.Is} N=${model.n})`]),
-    };
+    return emitLed(comp, pins[0], pins[1], 'red');
   },
+
+  // Illuminated momentary pushbuttons (Adafruit #1477 16 mm, #3105 mini
+  // power-symbol). Both real parts are a normally-open SPST switch plus an LED
+  // that is electrically SEPARATE from the switch and has NO built-in series
+  // resistor (Adafruit: "add your own ~1K resistor" / "220 to 1000 ohm"), so
+  // the netlist is the same switch card as `pushbutton` (SW1–SW2) and the same
+  // sense-source + diode as `led` (LED+ → LED-), with no internal resistor.
+  // Either half is emitted on its own when only that half is wired.
+  'illuminated-pushbutton-16mm': (comp, netLookup) => illuminatedPushbutton(comp, netLookup),
+  'illuminated-pushbutton-mini-power': (comp, netLookup) => illuminatedPushbutton(comp, netLookup),
 
   // Generic diode
   diode: (comp, netLookup) => {

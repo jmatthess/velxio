@@ -93,6 +93,10 @@ const MINIMAL_FIXTURES: Record<string, Fixture> = {
   // so it takes the same fixture. It reached the catalog without one and, with
   // no model, stood down for a circuit that never modelled it — dead button.
   'pushbutton-6mm': { pins: ['A', 'B'] },
+  // Switch (SW1-SW2) + separate LED (LED+ -> LED-), no internal resistor:
+  // SW1 on VCC, SW2 and LED+ observed through 1 MΩ, LED- on GND.
+  'illuminated-pushbutton-16mm': { pins: ['SW1', 'SW2', 'LED+', 'LED-'] },
+  'illuminated-pushbutton-mini-power': { pins: ['SW1', 'SW2', 'LED+', 'LED-'] },
   // SPDT: pin 2 is the common wiper; at value=1 it shorts to pin 3, so pin 3
   // must be wired or the mapper emits no card.
   'slide-switch': { pins: ['1', '2', '3'], properties: { value: 1 } },
