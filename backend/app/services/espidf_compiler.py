@@ -2723,7 +2723,11 @@ class ESPIDFCompiler:
             candidates.append(base / 'libraries')
 
         for c in candidates:
-            if c.is_dir():
+            try:
+                found = c.is_dir()
+            except OSError:  # e.g. /root/... when running as a normal user
+                continue
+            if found:
                 logger.info(f'[espidf] Arduino libraries dir: {c}')
                 return c
         logger.warning('[espidf] Arduino libraries dir not found')

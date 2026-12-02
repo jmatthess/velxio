@@ -117,6 +117,12 @@ the C3's FSPICS3-5 (71-73), were all read as LEDC before.
 
 ## Expectations: xfail and skip
 
+**C3 SPI cells follow the loaded library.** `velxio_cap_c3_spi >= 1` removes
+its historical SPI expected failures. The unreleased shared SPI/GDMA draft
+passes the display-write and interrupt-driven IDF cells on both C3 and C6;
+the historical support table above still describes its recorded build.
+See [the current candidate status](../ESP32C6_CHARACTERISATION.md#shared-c3c6-spi--gdma-draft).
+
 **C6 cells that wait for a QEMU model** (`pending_q2(key, label)` in the row's
 `expect`) follow the library under test. They are expected to pass when
 `libqemu-riscv32`'s `velxio_cap_c6` is 2 or more, which means the LEDC,
@@ -195,7 +201,7 @@ prefix docker commands with `MSYS_NO_PATHCONV=1`.)
 | `VELXIO_API_BASE` | Backend that compiles the sketches (`POST /api/compile/`). Default: `http://127.0.0.1:80`, then `:3080`. |
 | `VELXIO_MATRIX_CACHE` | Hash-keyed image cache, written on compile. Default: `<tmp>/velxio-matrix-cache`. |
 | `VELXIO_MATRIX_PREBUILT` | Read-only directory of prebuilt images, looked at first. Use it to skip compiling entirely. |
-| `VELXIO_LIBQEMU_XTENSA` / `VELXIO_LIBQEMU_RISCV32` | The library to test, with the chip ROM beside it. Default: `/app/lib`, then `backend/app/services`. Point `VELXIO_LIBQEMU_RISCV32` at a new C3/C6 build. |
+| `VELXIO_LIBQEMU_XTENSA` / `VELXIO_LIBQEMU_RISCV32` | The library to test, with the chip ROM beside it. Default: `/app/lib`, then `backend/app/services`. Point `VELXIO_LIBQEMU_RISCV32` at a new C3/C6 build. An explicit path with a missing library or ROM fails prerequisites instead of falling back to an installed build. |
 | `VELXIO_ESP32_WORKER` | Worker script under test. Default: the repo's, then `/app/app/services`. |
 | `VELXIO_MATRIX_STRICT` | `1`: every skip is a failure. |
 | `VELXIO_MATRIX_C6_HAS` | Comma list (`ledc,i2c,spi,rmt`) overriding what `velxio_cap_c6 >= 2` says about the C6 library. |

@@ -447,8 +447,9 @@ class TestC6Signals(unittest.TestCase):
         for cs in range(6):
             self.assertEqual(sig.spi_cs_index(C6, ev(cs)), cs)
             self.assertEqual(sig.spi_cs_index('xiao-esp32c6', ev(cs, 1)), cs)
+            self.assertEqual(sig.spi_cs_index(C3, ev(cs)), cs)
         # Classic and S3 keep the two-bit field exactly as before.
-        for machine in ('esp32-picsimlab', 'esp32s3-picsimlab', C3):
+        for machine in ('esp32-picsimlab', 'esp32s3-picsimlab'):
             for cs in range(4):
                 self.assertEqual(sig.spi_cs_index(machine, ev(cs)), cs)
             self.assertEqual(sig.spi_cs_index(machine, ev(4)), 0)

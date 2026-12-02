@@ -1846,7 +1846,16 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         _clear_internal_nets.argtypes = []
     else:
         _set_internal_net = _clear_internal_nets = None
-    _has_internal_nets = _set_internal_nets is not None or _set_internal_net is not None
+    # The shared RISC-V library exports the C6 net API even for a C3 run.
+    # C3 has no native graph: its levels and ADC codes still need relaying.
+    _has_internal_nets = (chip_family(machine) != 'esp32c3' and
+                          (_set_internal_nets is not None or _set_internal_net is not None))
+    _set_spi_wave_pads = (getattr(lib, 'qemu_picsimlab_set_spi_waveform_pads', None)
+                          if chip_family(machine) == 'esp32c3' else None)
+    if _set_spi_wave_pads is not None:
+        _set_spi_wave_pads.restype = None
+        _set_spi_wave_pads.argtypes = [ctypes.c_uint32]
+    _spi_wave_mask = [0]
 
     # A pad voltage in mV (0030): the library applies the channel's attenuation,
     # saturation and eFuse calibration, as the chip does. Without it set_adc
@@ -1896,6 +1905,9 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                 if mask != _ledc_wave_mask[0]:
                     _set_ledc_wave_pads(mask)
                 _ledc_wave_mask[0] = mask
+            if _set_spi_wave_pads is not None and mask != _spi_wave_mask[0]:
+                _set_spi_wave_pads(mask)
+                _spi_wave_mask[0] = mask
         finally:
             if _unlock_iothread:
                 _unlock_iothread()
@@ -2423,6 +2435,11 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                     _sync_handlers[:] = [h for h in _sync_handlers if not h.step()]
                 return  # always return for GPIO_IN syncs (fast path)
             marker = direction & 0xF000
+            if marker == 0x4000 and _board_nets:
+                # IO_MUX changed a pull. ADC conversions sample the pad in
+                # QEMU without a GPIO_IN read, so settle the released net
+                # here too, before the firmware's next conversion.
+                _board_nets.resolve_undriven(_pad_pull_now, _pad_has_peripheral)
             if marker == 0x5000:  # LEDC duty change (from esp32_ledc.c)
                 ledc_ch = (direction >> 8) & 0x0F
                 intensity: float = direction & 0xFF  # 0-100 percentage
@@ -2474,6 +2491,10 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             # A pad released to an input takes its net's driver; one that
             # became an output drives its net (board_nets.py).
             _board_nets.on_dir(gpio, direction == 1)
+            if direction == 0 and _board_nets:
+                # An output was released after its pull was configured.
+                # analogRead() must see the pull without a digitalRead().
+                _board_nets.resolve_undriven(_pad_pull_now, _pad_has_peripheral)
             # A released pad goes where a module's pull takes it, before the
             # guest's next read; one the guest drives stops being the host's.
             _pads.guest_dir(gpio, direction == 1)
@@ -2917,6 +2938,24 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         into one-byte frames.
         """
         _hw_cs[(unit, index)] = level == 0
+        # Native pad waveforms do not make host GPIO callbacks. Feed the
+        # routed CS pad to legacy custom chips as well as bus-map models.
+        # Cache its physical level so pin-based selects see the same wire.
+        notified = set()
+        out_sel = _read_out_sel()
+        sigs = _cs_signals(unit, index)
+        if out_sel is not None:
+            for gpio, word in enumerate(out_sel[:]):
+                if (int(word) & _sel_mask) not in sigs:
+                    continue
+                pad_level = level ^ int(bool(int(word) & (_sel_mask + 1)))
+                _pin_state[gpio] = pad_level
+                for rt in list(_chip_pin_watch_runtimes):
+                    try:
+                        rt.notify_pin_change(gpio, pad_level)
+                        notified.add((id(rt), gpio))
+                    except Exception as e:  # noqa: BLE001
+                        _log(f'[custom-chip hardware CS] error: {e!r}')
         for r in _spi_models:
             cs = r.get('cs') or {}
             if cs.get('kind') != 'hw' or int(cs.get('index', 0)) != index:
@@ -2928,6 +2967,8 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             if gpio is None or rt is None:
                 continue
             if not _cs_follows_peripheral(cs, unit):
+                continue
+            if (id(rt), int(gpio)) in notified:
                 continue
             try:
                 rt.notify_pin_change(int(gpio), level)

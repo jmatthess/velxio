@@ -28,7 +28,8 @@ Rules:
     open-drain 1 releases the line, any 0 wins, and every pad that is not a
     push-pull output reads the line, the open-drain ones too.
   - A net no output drives is settled from the pads' pulls when the guest
-    samples its inputs (resolve_undriven): pull-down wins, then pull-up, else
+    changes a pull, releases an output or samples its inputs
+    (resolve_undriven): pull-down wins, then pull-up, else
     the floating net reads 0, as on the XIAO ESP32-C6.
   - Writes made by this model never re-enter it: a write that makes QEMU call
     back is ignored while the relay is running.
@@ -164,8 +165,8 @@ class BoardNets:
         real pads do: any pull-down wins (the XIAO C6 reads 0 with a pull-up
         on one side and a pull-down on the other), else any pull-up gives 1,
         else the floating net reads 0. `pull_of(pin)` is 0 none, 1 up, 2 down,
-        read from IO_MUX when the guest samples its inputs, so a pinMode()
-        that only changed a pull is seen by the next digitalRead.
+        read from IO_MUX when the guest changes a pull, releases an output
+        or samples its inputs, so both digitalRead and analogRead see it.
         A net with an output on it is settled by the output's own relay; so is
         one where `drives(pin)` says a peripheral drives a pad (an LEDC
         waveform, a UART TX: the matrix routes a signal there, which the

@@ -503,11 +503,11 @@ SPI_CS_OUT_IDX_BY_CHIP = {
 # report CS0-CS2 and the decode has always been `(event >> 9) & 0x3`; the C6
 # GPSPI2 (docs/qemu-patches, round 3) reports CS0-CS5, and CS4/CS5 need the
 # wider field: with `& 3` a CS4 edge read as CS0 and selected the wrong device.
-# The C3 machine attaches no SPI shim; its row keeps the classic width.
+# The C3 GPSPI2 shim also reports all six chip selects.
 SPI_CS_INDEX_MASK_BY_CHIP = {
     'esp32': 0x3,
     'esp32-s3': 0x3,
-    'esp32-c3': 0x3,
+    'esp32-c3': 0x7F,
     'esp32-c6': 0x7F,
 }
 

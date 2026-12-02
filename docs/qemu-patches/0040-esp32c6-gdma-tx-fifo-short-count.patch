@@ -1,0 +1,51 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local QEMU patch, based on patches 0001-0039.
+
+Report the measured C6 TX FIFO short-count flags, including the empty state.
+
+--- a/hw/dma/esp_gdma.c
++++ b/hw/dma/esp_gdma.c
+@@ -887,6 +887,7 @@
+  * expose the prefetched FIFO occupancy without consuming the descriptor twice. */
+ static uint32_t esp_gdma_tx_fifo_status(ESPGdmaState *s, unsigned chan)
+ {
++    unsigned capacity = ESP_GDMA_GET_CLASS(s)->tx_fifo_capacity;
+     DmaConfigState *c = &s->ch_conf[ESP_GDMA_OUT_IDX][chan];
+     if (c->link & (R_GDMA_OUT_LINK_START_MASK | R_GDMA_OUT_LINK_RESTART_MASK)) {
+         uint32_t words[3];
+@@ -896,18 +897,21 @@
+             unsigned length = (le32_to_cpu(words[0]) >> 12) & 0xfff;
+             bool owner = le32_to_cpu(words[0]) >> 31;
+             if (length && (owner || !(c->conf1 & R_GDMA_OUT_CONF1_CHECK_OWNER_MASK))) {
+-                unsigned capacity = ESP_GDMA_GET_CLASS(s)->tx_fifo_capacity;
+                 if (capacity) {
+                     /* C6 reports the L1 prefetch count in bytes and sets FULL
+                      * once the idle peripheral's FIFO reaches capacity. */
+                     unsigned count = MIN(length, capacity);
+-                    return (count << 2) | (count == capacity);
++                    uint32_t status = (count << 2) | (count == capacity);
++                    for (unsigned threshold = 1; threshold <= 4; threshold++) {
++                        status |= (count < threshold) << (22 + threshold);
++                    }
++                    return status;
+                 }
+                 return MIN(length, 32) << 2;
+             }
+         }
+     }
+-    return R_GDMA_INFIFO_STATUS_FIFO_EMPTY_MASK;
++    return R_GDMA_INFIFO_STATUS_FIFO_EMPTY_MASK | (capacity ? 0x07800000 : 0);
+ }
+ 
+ uint64_t esp_gdma_read_chan_register(ESPGdmaState* state, uint32_t dir, uint32_t chan, DmaRegister reg)
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -110,7 +110,7 @@
+  * resolved in QEMU for peripheral pad waveforms; 6 adds the RMT TX waveform
+  * on the pads and the RMT RX channels. */
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_c6 = 11;
++const int velxio_cap_c6 = 12;
+ 
+ struct Esp32C6PicsimlabState {
+     MachineState parent;

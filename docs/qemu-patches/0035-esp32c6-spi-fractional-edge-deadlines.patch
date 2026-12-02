@@ -1,0 +1,200 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-83a944ce archive plus docs/qemu-patches/0001-0034.
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file> (see docs/BUILD-QEMU.md section 7)
+
+From 6b6646fee4bdc59e4d49d0edd0b262d2aa8fc932 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <velxio@localhost>
+Date: Fri, 13 Nov 2026 19:37:36 +0000
+Subject: [PATCH 35/35] esp32c6: precise SPI half periods and RMT edge
+ deadlines (0035)
+
+Keep fractional nanoseconds between SCLK edges instead of truncating each
+half period. Carry the scheduled physical edge deadline into RMT capture:
+-icount 3 dispatches on CPU instruction boundaries, so timestamping callbacks
+at qemu_clock_get_ns injected artificial jitter into a hardware-clocked
+capture (8.889/10 MHz instead of the board's exact 8 MHz).
+
+A dedicated real-firmware regression fails on 0034 and passes here. Full
+SPI characterisation is 64/71, with all data, mode, DMA and wire-time checks
+passing; physical capture limits and the IDF setup gap remain explicit.
+27 C6 boot/IRQ/USB/loopback gates pass; fresh RMT checks add no regression.
+velxio_cap_c6 is 8. The independent unfinished I2C draft is excluded.
+---
+ hw/misc/esp32c6_rmt.c          |  8 ++++++--
+ hw/riscv/esp32c6_picsimlab.c   | 19 +++++++++++++++++--
+ hw/ssi/esp32c6_gpspi.c         | 15 +++++++++++----
+ include/hw/misc/esp32c6_rmt.h  |  3 +++
+ include/hw/ssi/esp32c6_gpspi.h |  5 ++++-
+ 5 files changed, 41 insertions(+), 9 deletions(-)
+
+diff --git a/hw/misc/esp32c6_rmt.c b/hw/misc/esp32c6_rmt.c
+index 9becd95..587e7f9 100644
+--- a/hw/misc/esp32c6_rmt.c
++++ b/hw/misc/esp32c6_rmt.c
+@@ -657,7 +657,7 @@ static void esp32c6_rmt_rx_filt3(void *opaque)
+     esp32c6_rmt_rx_filt(opaque, 1);
+ }
+ 
+-void esp32c6_rmt_pad_changed(Esp32C6RmtState *s, int gpio)
++void esp32c6_rmt_pad_changed_at(Esp32C6RmtState *s, int gpio, int64_t now)
+ {
+     if (!s->in_sel) {
+         return;
+@@ -672,7 +672,6 @@ void esp32c6_rmt_pad_changed(Esp32C6RmtState *s, int gpio)
+         if (l == x->raw) {
+             continue;
+         }
+-        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+         int64_t f = esp32c6_rmt_rx_filter_ns(s, r);
+         x->raw = l;
+         x->raw_ns = now;
+@@ -686,6 +685,11 @@ void esp32c6_rmt_pad_changed(Esp32C6RmtState *s, int gpio)
+     }
+ }
+ 
++void esp32c6_rmt_pad_changed(Esp32C6RmtState *s, int gpio)
++{
++    esp32c6_rmt_pad_changed_at(s, gpio, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++}
++
+ void esp32c6_rmt_pad_resync(Esp32C6RmtState *s, int ch)
+ {
+     if (ch >= 0 && ch < ESP32C6_RMT_TX_CHANNELS) {
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index c98608b..9676208 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -109,7 +109,7 @@
+  * resolved in QEMU for peripheral pad waveforms; 6 adds the RMT TX waveform
+  * on the pads and the RMT RX channels. */
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_c6 = 7;
++const int velxio_cap_c6 = 8;
+ 
+ struct Esp32C6PicsimlabState {
+     MachineState parent;
+@@ -173,6 +173,8 @@ static const struct MemmapEntry {
+ /* ------------------------------------------------------------------ */
+ 
+ static Esp32C6PicsimlabState *c6_s;
++/* Synchronous pad propagation of a peripheral's exact edge deadline. */
++static int64_t c6_pad_event_ns = -1;
+ static qemu_irq c6_pin_irq[ESP32C6_GPIO_COUNT + 1];
+ 
+ #define QEMU_INTERNAL_STRAP 0
+@@ -539,7 +541,11 @@ static void c6_pad_apply(int gpio, int level)
+ static void c6_pad_input(void *opaque, int n, int level)
+ {
+     esp32c6_pcnt_pad_changed(&c6_s->pcnt, n);
+-    esp32c6_rmt_pad_changed(&c6_s->rmt, n);
++    if (c6_pad_event_ns >= 0) {
++        esp32c6_rmt_pad_changed_at(&c6_s->rmt, n, c6_pad_event_ns);
++    } else {
++        esp32c6_rmt_pad_changed(&c6_s->rmt, n);
++    }
+ }
+ 
+ /* Is a peripheral output signal (RMT TX 71 + ch) looked at on any pad the
+@@ -567,6 +573,14 @@ static void c6_rmt_pad_out(void *opaque, int sig, int level)
+     }
+ }
+ 
++static void c6_spi_pad_out_at(void *opaque, int sig, int level, int64_t ns)
++{
++    int64_t previous = c6_pad_event_ns;
++    c6_pad_event_ns = ns;
++    c6_rmt_pad_out(opaque, sig, level);
++    c6_pad_event_ns = previous;
++}
++
+ static void c6_glitch_timer_cb(void *opaque)
+ {
+     int gpio = (intptr_t) opaque;
+@@ -1232,6 +1246,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+         ms->spi2.pcr = &ms->pcr;
+         ms->spi2.gdma = ESP_GDMA(&ms->gdma);
+         ms->spi2.pad_out = c6_rmt_pad_out;
++        ms->spi2.pad_out_at = c6_spi_pad_out_at;
+         ms->spi2.pad_wanted = c6_sig_wanted;
+         sysbus_realize(SYS_BUS_DEVICE(&ms->spi2), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi2), 0);
+diff --git a/hw/ssi/esp32c6_gpspi.c b/hw/ssi/esp32c6_gpspi.c
+index e8d6945..34a2d32 100644
+--- a/hw/ssi/esp32c6_gpspi.c
++++ b/hw/ssi/esp32c6_gpspi.c
+@@ -138,11 +138,17 @@ static void esp32c6_gpspi_sclk_cb(void *opaque)
+     }
+     s->sclk_level ^= 1;
+     s->sclk_edges--;
+-    if (s->pad_out) {
++    if (s->pad_out_at) {
++        s->pad_out_at(s->pad_opaque, C6SPI_SIG_CLK, s->sclk_level, s->sclk_next);
++    } else if (s->pad_out) {
+         s->pad_out(s->pad_opaque, C6SPI_SIG_CLK, s->sclk_level);
+     }
+     if (s->sclk_edges) {
+-        s->sclk_next += (s->sclk_level != idle) ? s->sclk_active_ns : s->sclk_idle_ns;
++        /* Keep fractional nanoseconds between edges (e.g. 62.5 ns at
++         * 8 MHz); truncating every half accumulated phase/frequency error. */
++        s->sclk_phase_ps += (s->sclk_level != idle) ? s->sclk_active_ps : s->sclk_idle_ps;
++        s->sclk_next += s->sclk_phase_ps / 1000;
++        s->sclk_phase_ps %= 1000;
+         timer_mod_ns(&s->sclk_timer, s->sclk_next);
+     }
+ }
+@@ -193,8 +199,9 @@ static void esp32c6_gpspi_wire(Esp32C6GpspiState *s, uint32_t bits)
+         s->pad_out(s->pad_opaque, C6SPI_SIG_CLK, idle);
+         s->sclk_edges = 2 * bits;
+         /* the half away from the idle level first: high for CPOL 0 */
+-        s->sclk_active_ns = (int64_t) (idle ? low_ns : bit_ns - low_ns);
+-        s->sclk_idle_ns = (int64_t) (idle ? bit_ns - low_ns : low_ns);
++        s->sclk_active_ps = (int64_t) (1000 * (idle ? low_ns : bit_ns - low_ns) + 0.5);
++        s->sclk_idle_ps = (int64_t) (1000 * (idle ? bit_ns - low_ns : low_ns) + 0.5);
++        s->sclk_phase_ps = 0;
+         s->sclk_next = now;
+         timer_mod_ns(&s->sclk_timer, now);
+     }
+diff --git a/include/hw/misc/esp32c6_rmt.h b/include/hw/misc/esp32c6_rmt.h
+index 0da03e9..5afaffc 100644
+--- a/include/hw/misc/esp32c6_rmt.h
++++ b/include/hw/misc/esp32c6_rmt.h
+@@ -97,6 +97,9 @@ void esp32c6_rmt_clock_changed(Esp32C6RmtState *s);
+ 
+ /* The input level of pad `gpio` changed (BQL held) */
+ void esp32c6_rmt_pad_changed(Esp32C6RmtState *s, int gpio);
++/* A hardware waveform's intended virtual-time edge, independent of vCPU
++ * dispatch granularity. Host/guest GPIO writes keep the ordinary entry point. */
++void esp32c6_rmt_pad_changed_at(Esp32C6RmtState *s, int gpio, int64_t ns);
+ 
+ /* TX channel ch's signal was (re)routed to a pad: put its current level there */
+ void esp32c6_rmt_pad_resync(Esp32C6RmtState *s, int ch);
+diff --git a/include/hw/ssi/esp32c6_gpspi.h b/include/hw/ssi/esp32c6_gpspi.h
+index 8205f93..8b3948c 100644
+--- a/include/hw/ssi/esp32c6_gpspi.h
++++ b/include/hw/ssi/esp32c6_gpspi.h
+@@ -47,6 +47,8 @@ typedef struct Esp32C6GpspiState {
+     ESP32C6PcrState *pcr;
+     ESPGdmaState *gdma;
+     void (*pad_out)(void *opaque, int sig, int level);
++    /* Captures use the physical edge deadline, not a late vCPU dispatch. */
++    void (*pad_out_at)(void *opaque, int sig, int level, int64_t ns);
+     bool (*pad_wanted)(void *opaque, int sig);  /* anything looking at sig? */
+     void *pad_opaque;
+ 
+@@ -58,7 +60,8 @@ typedef struct Esp32C6GpspiState {
+     QEMUTimer sclk_timer;
+     uint32_t sclk_edges;
+     int sclk_level;
+-    int64_t sclk_active_ns, sclk_idle_ns;
++    int64_t sclk_active_ps, sclk_idle_ps;
++    int64_t sclk_phase_ps;
+     int64_t sclk_next;
+     bool cs0_low;
+ } Esp32C6GpspiState;
+-- 
+2.34.1
+

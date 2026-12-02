@@ -252,6 +252,35 @@ def test_adc_pad_on_a_net_reads_the_driven_level(make):
     assert calls(w, 'set_apin')[-1] == [1, 0]
 
 
+def test_pull_changes_settle_an_adc_net_without_a_digital_read(make, monkeypatch):
+    """ADC reads do not issue GPIO_IN syncs: IO_MUX writes must settle the
+    released jumper before analogRead samples the pad inside QEMU."""
+    monkeypatch.setenv('BB_FAKE_INTERNAL_NETS', '1')
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[0, 1]]})
+    drive(w, 0, 1)
+    w.guest('dir', slot=1, value=0)
+    for word, expected in ((1 << 8, 1), (1 << 7, 0), (1 << 8, 1), (0, 0)):
+        w.guest('iomux', iomux={'1': word})
+        # IO_MUX's existing psync callback, not a GPIO_IN read.
+        w.guest('dir', slot=-1, value=0x4000 | 1)
+        last = dict(calls(w, 'set_pin'))
+        assert last.get(1) == expected and last.get(2) == expected
+    assert calls(w, 'set_apin') == []  # QEMU samples the netted ADC pad itself
+
+
+def test_releasing_output_settles_adc_net_without_a_digital_read(make):
+    """The pull is set while a driver holds the line high; releasing that
+    output must expose the pull-down before an ADC conversion."""
+    w = make(C6, bus_map={'spi': [], 'board_nets': [[0, 1]]})
+    drive(w, 0, 1)
+    w.guest('iomux', iomux={'1': 1 << 7})
+    w.guest('dir', slot=-1, value=0x4000 | 1)
+    assert dict(calls(w, 'set_pin'))[2] == 1
+    w.guest('dir', slot=1, value=0)
+    assert dict(calls(w, 'set_pin')) == {1: 0, 2: 0}
+    assert calls(w, 'set_apin')[-1] == [1, 0]
+
+
 
 # ── UART0 on its IO_MUX pads, open drain from GPIO_PINn ──────────────────────
 
@@ -386,3 +415,12 @@ def test_netted_adc_pad_is_left_to_qemu_with_internal_nets(make, monkeypatch):
     drive(w, 0, 1)
     assert [2, 1] in calls(w, 'set_pin')
     assert calls(w, 'set_apin') == []
+
+
+def test_c3_relays_adc_when_shared_library_exports_c6_native_nets(make, monkeypatch):
+    monkeypatch.setenv('BB_FAKE_INTERNAL_NETS', 'atomic')
+    w = make(C3, bus_map={'spi': [], 'board_nets': [[0, 1]]})
+    drive(w, 0, 1)
+    assert [2, 1] in calls(w, 'set_pin')
+    assert [1, 4095] in calls(w, 'set_apin')
+    assert calls(w, 'internal_nets') == []

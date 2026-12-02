@@ -184,7 +184,25 @@ into `backend/app/lib/`.
 You can also skip the container copy entirely: drop your `.so` files
 plus the five ROM blobs into `prebuilt/qemu/` before
 `docker compose build`, and the image build will use them instead of
-downloading anything.
+downloading anything. Both shared libraries must match the Docker
+target platform (`linux/amd64` or `linux/arm64`). For a multi-platform
+build using the download endpoints, keep the ROMs in `prebuilt/qemu/`
+and move any local `.so` files out of that directory so Docker fetches
+the libraries for each target.
+
+For Docker releases, set the GitHub Actions repository variables
+`QEMU_RISCV32_SHA256_AMD64` and `QEMU_RISCV32_SHA256_ARM64` to the
+lowercase SHA-256 values of the approved hosted RISC-V libraries. The
+build verifies the library bytes for each target before packaging. A
+change to either checksum also invalidates the download layer. Local
+builds can pass the same values as optional Docker build arguments.
+The release and packaged Rust workflows also set `QEMU_REQUIRE_C6=1`
+so the build fails if the C6 boot ROM is missing or fails its checksum.
+
+For a local standalone build using the gated download, export
+`VELXIO_LICENSE_KEY` in the shell and run
+`docker build --secret id=VELXIO_LICENSE_KEY -f Dockerfile.standalone .`.
+BuildKit mounts the credential only for the download steps.
 
 ## 5. ESP32 ROM blobs
 
@@ -231,6 +249,9 @@ built from an upstream clone rather than the source archive. See the
 warning at the top of this document.
 
 ## 7. Local patches (libqemu-riscv32, ESP32-C3 and ESP32-C6)
+
+See [ESP32-C6 characterisation status](ESP32C6_CHARACTERISATION.md) for the
+latest hardware comparisons, confirmed fixes and remaining model gaps.
 
 The Rust (esp-hal) lane needs ESP32-C3 interrupts that the distributed
 `libqemu-riscv32` does not model. `docs/qemu-patches/` holds the patches. They
@@ -289,19 +310,29 @@ the C3 does not use.
 | `0031-esp32c6-usj-sof-frame-boundaries.patch` | USB-Serial-JTAG SOF on fixed 1 ms frame boundaries, so IDF's connection check sees the host connected and HWCDC no longer truncates long lines to 256 bytes. | Velxio |
 | `0032-esp32c6-rmt-loop-stop-no-tx-end.patch` | C6 RMT loop stop (`LOOP_STOP_EN`) raises `TX_LOOP` only, not also `TX_END`: IDF finishes on `TX_LOOP` and never clears `TX_END`, so the stale raw bit fired the next run's interrupt before its channel was registered (NULL dereference, the characterise rmt run-2 panic). | Velxio |
 | `0033-esp32c6-i2c-general-call-nack.patch` | I2C general call (address 0) is NACKed on the C6 (default-off flag in the shared `esp32_i2c.c`, set by the C6 machine; C3 and Xtensa unchanged); NACK-with-data and `requestFrom`-to-nobody timings match the board within ~5 %. SCL/SDA on the pads and bus timing are not modelled yet. | Velxio |
+| `0034-esp32c6-uart-pad-edges-fifo-reset.patch` | C6 UART TX pad edges through the matrix/internal nets, scheduled only for watched pads and quantised to the PCR source clock; routing/direction changes restore the current UART level after the host latch relay. CONF1 FIFO thresholds reset to the hardware value 96, fixing the ~11 ms versus ~2.7 ms delay for 130-byte writes. `velxio_cap_c6` = 7. UART characterisation: 22/24 comparisons match; 921600-baud fractional-divider phase remains a gap. | Velxio |
+| `0035-esp32c6-spi-fractional-edge-deadlines.patch` | Preserve fractional SPI half periods and pass scheduled physical edge timestamps through nets to RMT, removing CPU-dispatch jitter from capture. Capability revision 8. SPI: 64/71 hardware comparisons match; 27 boot/IRQ/USB/loopback gates pass. The unfinished I2C wire draft is excluded. | Velxio |
+| `0036-riscv-spi-gdma.patch` | Add C3 GP-SPI2 and fix C3/C6 GDMA register banks, active-channel selection, FIFO status, EOF and interrupt handling. Route watched SPI clock and hardware chip-select edges, including held chip selects. Exports `velxio_cap_c3_spi=1`. Exact TX FIFO occupancy remains unverified on hardware. | Velxio |
+| `0037-esp32c6-i2c-wire-sequencer.patch` | Sequence C6 I2C pad edges, fractional clock periods, FIFO continuations and repeated starts. Capability revision 9. Hardware comparisons pass at 100/400 kHz. At 1 MHz open-drain rise time and SCL feedback remain unmodelled. The Rust ACK status check remains unresolved. | Velxio |
+| `0038-esp32c6-i2c-received-ack.patch` | Latch the received ACK at the ninth write clock. On the C6, `SR.RESP_REC` is set on ACK and cleared on NACK, as measured through JTAG. Capability revision 10. The Rust I2C probe and six Arduino I2C wire tests pass. | Velxio |
+| `0039-esp32c6-gdma-tx-fifo-capacity.patch` | Report the measured 24-byte C6 GDMA TX prefetch capacity and full flag. Capability revision 11. | Velxio |
+| `0040-esp32c6-gdma-tx-fifo-short-count.patch` | Match the measured C6 GDMA TX FIFO short-count bits and empty status on all three channels. Capability revision 12. | Velxio |
+| `0041-esp32c6-uart-fractional-pad-edges.patch` | Match the measured UART fractional cycle positions on C6 TX pad edges. Capability revision 13. | Velxio |
+| `0042-esp32c6-uart-queued-frame-timing.patch` | Schedule consecutive UART frames with the measured two prescaled clock cycles after the stop bits. Capability revision 14. | Velxio |
+| `0043-esp32c6-uart-frame-completion.patch` | Use the measured fractional bit widths for UART frame completion with whole stop bits. Capability revision 15. | Velxio |
+| `0044-esp32c6-uart-clock-gating.patch` | Hold UART TX pad state and pause pending transmit deadlines while the peripheral clock is gated. Capability revision 16. | Velxio |
 
-What the ESP32-C6 machine does not model yet: the RMT receive channels,
-carrier and `TX_SIM`; GPSPI2 GDMA transfers (IDF `spi_master` above 64 bytes;
-Arduino's `SPIClass` uses the CPU buffer) and SPI slave mode; the LP_I2C and
+What the ESP32-C6 machine does not model yet: RMT carrier demodulation and
+`TX_SIM`; SPI slave mode; the LP_I2C and
 I2C slave mode; LEDC timer overflow interrupts and stepped fades (a fade
 ends on its target at once; the pad waveform, when asked for, is the
-target's); the LEDC waveform on pads outside the host's mask (those get the
-duty only); the GPIO NMI interrupt source (`GPIO_PCPU_NMI_INT` reads back, nothing is raised); PARLIO (FastLED 3.10 picks it on the C6 unless the sketch defines
-`FASTLED_ESP32_HAS_PARLIO 0`, and then hangs in `show()`), MCPWM, PCNT,
+target's); the GPIO NMI interrupt source (`GPIO_PCPU_NMI_INT` reads back, nothing is raised); PARLIO (FastLED 3.10 picks it on the C6 unless the sketch defines
+`FASTLED_ESP32_HAS_PARLIO 0`, and then hangs in `show()`), MCPWM,
 TWAI, I2S, the WiFi / BLE / 802.15.4 radios (`-nic` is never attached),
-deep / light sleep and the LP core. Those registers fall into the
-unimplemented region (reads 0, writes ignored). The UART baud the host is
-told follows the clock PCR selects (0017).
+and the LP core. Deep/light sleep have not been validated. RMT RX, PCNT,
+GPSPI2 GDMA and watched LEDC/RMT/SPI/UART pad waveforms are implemented;
+remaining precision differences are recorded in the characterisation status.
+The UART baud the host is told follows the clock PCR selects (0017).
 
 Espressif's `40edccac4156` (interrupts lost when MIE=0) is already in the
 83a944ce tree (`esp32c3_intmatrix_update_line`, `EspRISCVCPU.irq_lines`), so
@@ -338,7 +369,7 @@ echo "65169f892030e5487ee5358280ce53dc89f89725d24ce795195df2fa771368a7  qemu-sou
 mkdir -p ~/velxio-qemu && tar xzf qemu-source-83a944ce.tar.gz -C ~/velxio-qemu
 cd ~/velxio-qemu/velxio-qemu-83a944ce
 for p in "$VELXIO"/docs/qemu-patches/0*.patch; do
-  patch -p1 --forward --batch --dry-run < "$p" > /dev/null && patch -p1 --forward --batch < "$p" \
+  patch -p1 --forward --batch --fuzz=0 --dry-run < "$p" > /dev/null && patch -p1 --forward --batch --fuzz=0 < "$p" \
     || { echo "FAILED $p"; exit 1; }   # stop: do not build a half-patched tree
 done
 
@@ -360,6 +391,23 @@ and the ROM blobs from the distributed set. To try the library without
 rebuilding the image: `docker cp build/libqemu-riscv32.so velxio-dev:/app/lib/`
 (and `docker cp prebuilt/qemu/esp32c6-rom.bin velxio-dev:/app/lib/` once).
 
+A fresh WSL AMD64 build from the staged archive and patches 0001–0044
+produced a RISC-V library with SHA-256
+`ff60dd8e50ef4ceb88f8585c85d6770909e7d79500fd49092cbaf5661f48cd69`.
+The library exported the C6 capability symbol and passed the five queued
+UART integration cases using the packaged ROM. Its hash differs from
+the staged AMD64 library. The staged binary matches the original WSL build
+output. The two source trees compared equal outside build directories,
+Git metadata, and Python caches. Both binaries identify GCC 11.4.0 and
+list the same dynamic dependencies. Their debug records embed different
+build directories, and their executable and data sections also differ.
+A fresh build mounted at the original path produced identical `.rodata`
+and `.data` sections. Its `.text` still differed. The first differing
+instructions came from generated RISC-V decoder code whose field
+assignments appeared in a different order. QEMU’s decoder generator uses
+Python sets in its dependency ordering. Set `PYTHONHASHSEED=0` for future
+builds that need consistent decoder generation.
+
 ### Reference build
 
 2026-11-12, Ubuntu 22.04 (WSL), GCC 11.4, glib 2.72:
@@ -376,6 +424,20 @@ rebuilding the image: `docker cp build/libqemu-riscv32.so velxio-dev:/app/lib/`
 | 83a944ce + docs/qemu-patches 0001-0027 (adds C6 PCNT, RMT RX and internal nets; Fable-reviewed) | `528ee5f9c33e542dd291541ef6814aaecd0c09aff4dda828ca8459fb7e39e4d0` |
 | 83a944ce + docs/qemu-patches 0001-0031 (adds C6 SPI wire time/GDMA, ADC attenuation/calibration, USJ SOF cadence) | `a97b3b3d813276394550b42bb39cb0a511cabb089fe916f187f55ed8bc1aa3bb` |
 | 83a944ce + docs/qemu-patches 0001-0033 (RMT loop-stop fix, I2C general-call NACK) | `58c5d5729d1d4c66eee9ebbdf4d7a4b6e27bd144fa4581ea5249e21fd39650cb` |
+| 83a944ce + docs/qemu-patches 0001-0034 (UART TX pad edges and hardware FIFO reset thresholds, capability revision 7) | `e07317dfee55f2c606aa7c7450a12dec314103440e9593172718055b10d0f860` |
+| 83a944ce + docs/qemu-patches 0001-0035 (fractional SPI half periods and RMT edge deadlines, capability revision 8) | `2bfc1ceacfb0fdfa79a47783a91268740e56c6ca754d1dd59f679ffaa33cf974` |
+| 83a944ce + docs/qemu-patches 0001-0037 (C3/C6 SPI and GDMA, C6 I2C wire sequencer, capability revision 9) | `c546bb1a3cf7b94669c198f1dc80e4e0f4694648b7ed7e26c92fcef068349a8b` |
+| 83a944ce + docs/qemu-patches 0001-0038 (C6 I2C received ACK, capability revision 10) | `81435b21fd84d29b18cfa2a26a952dff98be2ddf9b7adcee320bbf0445896756` |
+| 83a944ce + docs/qemu-patches 0001-0039 (C6 GDMA 24-byte TX FIFO, capability revision 11) | `39513ee34fe70f610364df750f1e49aca6640f85c64cff245492728b77aabefe` |
+| 83a944ce + docs/qemu-patches 0001-0040 (C6 GDMA TX FIFO short-count flags, capability revision 12) | `c070440ca3ee476b4e2adc04fcce287ce7a880d56564762bd872ee3d612868ca` |
+
+An Ubuntu 22.04 Linux ARM64 development build of the same source and
+patch stack produced these files:
+
+| File | sha256 |
+|---|---|
+| `libqemu-riscv32.so` | `2615b3f0fe9ac5f25e75c9f95465af37102dd1e8088da453a46d0f36d2322d86` |
+| `libqemu-xtensa.so` | `e679079923210d244df775e2b75377a3e14de3132d345f5714186ced0a88568f` |
 
 These hashes do not reproduce on another machine: the library embeds build
 paths and debug info, and links static glib/slirp from the build host. The

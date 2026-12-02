@@ -101,8 +101,7 @@ FAMILIES = {
 # ── Expectations ─────────────────────────────────────────────────────────────
 # Why a cell is not supported. Keep these concrete: a reader must be able to
 # tell from the reason what to build to flip the cell.
-C3_NO_SPI = ('C3 picsimlab machine: GP-SPI2 is an unimplemented device (no picsimlab_spi shim, '
-             'CS handler commented out; picsimlab_spi.c is built for CONFIG_XTENSA_ESP32 only)')
+C3_NO_SPI = 'C3 library has no GP-SPI2 model (velxio_cap_c3_spi is absent)'
 C3_NO_RMT = 'C3 picsimlab machine: RMT is an unimplemented device (esp32_rmt.c is Xtensa-only)'
 S3_NO_RMT = 'S3 picsimlab machine: no RMT model (esp32_rmt.c is the classic-ESP32 layout only)'
 
@@ -133,18 +132,22 @@ def pending_q2(key: str, label: str, revision: int = 2) -> C6Pending:
     return C6Pending(key, label, revision)
 
 
-def c6_revision(lib: Path) -> int:
-    """`velxio_cap_c6` of a library: 0 when absent or not readable here. Read in
+def library_capability(lib: Path, symbol: str) -> int:
+    """A library capability: 0 when absent or not readable here. Read in
     a child process, so libqemu (and its global state) is never loaded into
     the pytest process that also runs the workers."""
     probe = ('import ctypes, sys; '
-             'print(ctypes.c_int.in_dll(ctypes.CDLL(sys.argv[1]), "velxio_cap_c6").value)')
+             'print(ctypes.c_int.in_dll(ctypes.CDLL(sys.argv[1]), sys.argv[2]).value)')
     try:
-        out = subprocess.run([sys.executable, '-c', probe, str(lib)], capture_output=True,
+        out = subprocess.run([sys.executable, '-c', probe, str(lib), symbol], capture_output=True,
                              text=True, timeout=60)
         return int(out.stdout.strip()) if out.returncode == 0 else 0
     except (OSError, ValueError, subprocess.SubprocessError):
         return 0
+
+
+def c6_revision(lib: Path) -> int:
+    return library_capability(lib, 'velxio_cap_c6')
 
 
 def _c6_supports():
@@ -819,7 +822,12 @@ def find_lib(family: Family) -> Path | None:
     name = f'libqemu-{family.arch}.so'
     env = os.environ.get('VELXIO_LIBQEMU_XTENSA' if family.arch == 'xtensa'
                          else 'VELXIO_LIBQEMU_RISCV32')
-    for lib in (env, *(d / name for d in LIB_DIRS)):
+    # An explicit candidate must not silently fall back to the installed
+    # library when its file or ROM is missing: that validates the wrong build.
+    if env:
+        candidate = Path(env)
+        return candidate if candidate.is_file() and (candidate.parent / family.rom).is_file() else None
+    for lib in (d / name for d in LIB_DIRS):
         if lib and Path(lib).is_file() and (Path(lib).parent / family.rom).is_file():
             return Path(lib)
     return None
@@ -901,11 +909,15 @@ def _cells():
     to READY: a missing library, a failed compile or a boot that never reaches
     READY is a skip or a failure on every cell, never an expected failure."""
     supports = _c6_supports()
+    c3_lib = find_lib(FAMILIES['esp32-c3'])
+    c3_spi = c3_lib is not None and library_capability(c3_lib, 'velxio_cap_c3_spi') >= 1
     for case in CASES:
         for fam in FAMILIES.values():
             reason = case.expect.get(fam.name)
             if isinstance(reason, C6Pending):
                 reason = None if supports(reason) else reason.reason()
+            if fam.name == 'esp32-c3' and reason == C3_NO_SPI and c3_spi:
+                reason = None
             yield pytest.param(case, fam, reason, id=f'{case.id}-{fam.name}')
 
 

@@ -1,0 +1,505 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32).
+Base: Velxio's qemu-source-83a944ce archive plus docs/qemu-patches/0001-0036.
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file> (see docs/BUILD-QEMU.md section 7)
+
+Schedule C6 I2C pad edges from the configured clock with fractional
+cycle carry, preserve repeated START across commands and expose FIFO
+continuations without reading back the write-only FSM reset strobe.
+Hardware comparison passes at 100 and 400 kHz. Open-drain rise time,
+SCL feedback and SR.RESP_REC remain unmodelled.
+
+diff --git a/hw/i2c/esp32_i2c.c b/hw/i2c/esp32_i2c.c
+index 24e14c0..96bb30f 100644
+--- a/hw/i2c/esp32_i2c.c
++++ b/hw/i2c/esp32_i2c.c
+@@ -13,6 +13,10 @@ static void esp32_i2c_reset_hold(Object *obj, ResetType type)
+ {
+     Esp32I2CState * s = Esp32_I2C(obj);
+ 
++    if (s->wire_reset) {
++        s->wire_reset(s->wire_opaque);
++    }
++    s->filter_cfg_reg = s->general_call_nack ? 0x300 : 0;
+     fifo8_reset(&s->rx_fifo);
+     fifo8_reset(&s->tx_fifo);
+     s->trans_ongoing = false;
+@@ -37,7 +41,7 @@ static void esp32_i2c_reset_hold(Object *obj, ResetType type)
+ static uint32_t esp32_i2c_get_status_reg(Esp32I2CState* s)
+ {
+     uint32_t res = 0;
+-    res = FIELD_DP32(res, I2C_STATUS, BUS_BUSY, s->trans_ongoing);
++    res = FIELD_DP32(res, I2C_STATUS, BUS_BUSY, s->trans_ongoing || s->wire_busy);
+     res = FIELD_DP32(res, I2C_STATUS, RXFIFO_CNT, fifo8_num_used(&s->rx_fifo));
+     res = FIELD_DP32(res, I2C_STATUS, TXFIFO_CNT, fifo8_num_used(&s->tx_fifo));
+     return res;
+@@ -49,11 +53,19 @@ static void esp32_i2c_update_irq(Esp32I2CState * s)
+     qemu_set_irq(s->irq, irq_state);
+ }
+ 
++void esp32_i2c_raise(Esp32I2CState *s, uint32_t mask)
++{
++    s->int_raw_reg |= mask;
++    esp32_i2c_update_irq(s);
++}
++
+ static uint64_t esp32_i2c_read(void * opaque, hwaddr addr, unsigned int size)
+ {
+     Esp32I2CState * s = Esp32_I2C(opaque);
+ 
+     switch(addr) {
++    case 0x50:
++        return s->filter_cfg_reg;
+     case A_I2C_CTR:
+         return s->ctr_reg;
+     case A_I2C_STATUS:
+@@ -102,12 +114,28 @@ static void esp32_i2c_write(void * opaque, hwaddr addr, uint64_t value, unsigned
+     Esp32I2CState * s = Esp32_I2C(opaque);
+ 
+     switch(addr) {
++    case 0x50:
++        s->filter_cfg_reg = value & 0x3FF;
++        break;
+     case A_I2C_CTR:
++        if (s->wire_reset) {
++            if (value & (1u << 10)) {
++                s->wire_reset(s->wire_opaque);
++            }
++            /* FSM_RST and CONF_UPGATE are write-only strobes. esp-hal
++             * sets FSM_RST once, then uses CTR read/modify/write to start
++             * FIFO continuations. Reading it back as 1 reset the bus before
++             * every continuation and interpreted payload bytes as addresses. */
++            value &= ~((1u << 10) | (1u << 11));
++        }
+         if (FIELD_EX32(value, I2C_CTR, MS_MODE) != 1) {
+             error_report("esp32_i2c: slave mode not implemented");
+         }
+         if (FIELD_EX32(value, I2C_CTR, TRANS_START)) {
+-            if(s->model == I2C_MODEL_ESP32){
++            if (s->wire_start) {
++               s->wire_start(s->wire_opaque);
++            }
++            else if(s->model == I2C_MODEL_ESP32){
+                esp32_i2c_do_transaction(s);
+             }
+             else{
+diff --git a/hw/i2c/esp32c6_i2c_wire.c b/hw/i2c/esp32c6_i2c_wire.c
+new file mode 100644
+index 0000000..6975f33
+--- /dev/null
++++ b/hw/i2c/esp32c6_i2c_wire.c
+@@ -0,0 +1,284 @@
++/*
++ * ESP32-C6 I2C wire sequencer (Velxio local patch).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/error-report.h"
++#include "hw/core/cpu.h"
++#include "sysemu/cpu-timers.h"
++#include "hw/i2c/esp32c6_i2c_wire.h"
++
++#define C6_I2C_SCL 45
++#define C6_I2C_SDA 46
++#define C6_I2C_NACK (1u << 10)
++#define C6_I2C_TIMEOUT (1u << 8)
++#define C6_I2C_COMPLETE (1u << 7)
++#define C6_I2C_END (1u << 3)
++
++enum { RESTART_SDA_RELEASE, RESTART_SCL_RELEASE, START_SETUP, START_HOLD, BIT_SETUP, BIT_HIGH, BIT_LOW,
++       STOP_LOW, STOP_HIGH, STOP_RELEASE, COMPLETE };
++
++static void next_command(Esp32C6I2CWire *w);
++
++void esp32c6_i2c_wire_resync(Esp32C6I2CWire *w)
++{
++    if (w->initialized && w->pad_out) {
++        w->pad_out(w->opaque, C6_I2C_SCL, w->scl);
++        w->pad_out(w->opaque, C6_I2C_SDA, w->sda);
++    }
++}
++
++static void lines(Esp32C6I2CWire *w, int scl, int sda)
++{
++    w->scl = scl;
++    w->sda = sda;
++    esp32c6_i2c_wire_resync(w);
++}
++
++static void after(Esp32C6I2CWire *w, unsigned phase, unsigned cycles)
++{
++    w->phase = phase;
++    /* Carry the fractional nanosecond across successive phases. */
++    uint64_t elapsed = 1000000000ULL * MAX(cycles, 1) + w->clock_remainder;
++    w->deadline += elapsed / w->clock_hz;
++    w->clock_remainder = elapsed % w->clock_hz;
++    timer_mod_ns(&w->timer, w->deadline);
++    if (current_cpu && icount_enabled()) {
++        cpu_exit(current_cpu);
++    }
++}
++
++static void finish(Esp32C6I2CWire *w, uint32_t irq)
++{
++    w->busy = w->bus->wire_busy = false;
++    timer_del(&w->timer);
++    esp32_i2c_raise(w->bus, irq);
++}
++
++static void stop(Esp32C6I2CWire *w, uint32_t irq)
++{
++    w->completion = irq;
++    after(w, STOP_LOW, w->hold_cycles);
++}
++
++static void byte(Esp32C6I2CWire *w)
++{
++    Esp32I2CState *s = w->bus;
++    w->bit = 0;
++    if (w->reading) {
++        w->data = i2c_recv(s->bus);
++    } else if (fifo8_num_used(&s->tx_fifo)) {
++        w->data = fifo8_pop(&s->tx_fifo);
++    } else {
++        stop(w, C6_I2C_TIMEOUT);
++        return;
++    }
++    after(w, BIT_SETUP, w->hold_cycles);
++}
++
++static void next_command(Esp32C6I2CWire *w)
++{
++    Esp32I2CState *s = w->bus;
++    while (w->cmd < ESP32_I2C_CMD_COUNT) {
++        uint32_t cmd = s->cmd_reg[w->cmd];
++        unsigned op = (cmd >> 11) & 7;
++        switch (op) {
++        case I2C_C3_OPCODE_RSTART:
++            i2c_end_transfer(s->bus);
++            s->trans_ongoing = false;
++            if (!w->scl) {
++                /* Release SDA while SCL is low. Releasing both together
++                 * raises SCL first and can expose a false STOP. */
++                after(w, RESTART_SDA_RELEASE, w->hold_cycles);
++            } else {
++                lines(w, 1, 1);
++                after(w, START_SETUP, w->setup_cycles);
++            }
++            return;
++        case I2C_C3_OPCODE_WRITE:
++        case I2C_C3_OPCODE_READ:
++            w->left = cmd & 0xFF;
++            w->reading = op == I2C_C3_OPCODE_READ;
++            w->address = !s->trans_ongoing && !w->reading;
++            if (w->left) {
++                byte(w);
++                return;
++            }
++            break;
++        case I2C_C3_OPCODE_STOP:
++            s->cmd_reg[w->cmd] |= 1u << 31;
++            stop(w, C6_I2C_COMPLETE);
++            return;
++        case I2C_C3_OPCODE_END:
++            s->cmd_reg[w->cmd] |= 1u << 31;
++            finish(w, C6_I2C_END);
++            return;
++        default:
++            stop(w, C6_I2C_TIMEOUT);
++            return;
++        }
++        s->cmd_reg[w->cmd++] |= 1u << 31;
++    }
++    finish(w, C6_I2C_END);
++}
++
++static void tick(void *opaque)
++{
++    Esp32C6I2CWire *w = opaque;
++    Esp32I2CState *s = w->bus;
++    uint32_t cmd = s->cmd_reg[w->cmd];
++    switch (w->phase) {
++    case RESTART_SDA_RELEASE:
++        lines(w, 0, 1);
++        after(w, RESTART_SCL_RELEASE, w->low_cycles - w->hold_cycles);
++        break;
++    case RESTART_SCL_RELEASE:
++        lines(w, 1, 1);
++        after(w, START_SETUP, w->setup_cycles);
++        break;
++    case START_SETUP:
++        lines(w, 1, 0);
++        after(w, START_HOLD, w->start_cycles);
++        break;
++    case START_HOLD:
++        lines(w, 0, 0);
++        s->cmd_reg[w->cmd++] |= 1u << 31;
++        next_command(w);
++        break;
++    case BIT_SETUP: {
++        int level;
++        if (w->bit < 8) {
++            level = (w->data >> (7 - w->bit)) & 1;
++        } else if (w->reading) {
++            level = (cmd >> 10) & 1;
++            if (level) {
++                i2c_nack(s->bus);
++            }
++        } else {
++            int nack;
++            if (w->address) {
++                uint8_t addr = w->data >> 1;
++                nack = (s->general_call_nack && addr == 0) ||
++                       i2c_start_transfer(s->bus, addr, w->data & 1);
++                s->trans_ongoing = !nack;
++                w->address = false;
++            } else {
++                nack = i2c_send(s->bus, w->data);
++            }
++            level = !!nack;
++            if ((cmd & (1u << 8)) && level != ((cmd >> 9) & 1)) {
++                w->error = C6_I2C_NACK;
++            }
++        }
++        lines(w, 0, level);
++        after(w, BIT_HIGH, w->low_cycles - w->hold_cycles);
++        break;
++    }
++    case BIT_HIGH:
++        lines(w, 1, w->sda);
++        after(w, BIT_LOW, w->high_cycles);
++        break;
++    case BIT_LOW:
++        lines(w, 0, w->sda);
++        if (++w->bit < 9) {
++            after(w, BIT_SETUP, w->hold_cycles);
++        } else if (w->error) {
++            s->cmd_reg[w->cmd] |= 1u << 31;
++            stop(w, w->error);
++        } else {
++            if (w->reading) {
++                if (!fifo8_num_free(&s->rx_fifo)) {
++                    stop(w, C6_I2C_TIMEOUT);
++                    break;
++                }
++                fifo8_push(&s->rx_fifo, w->data);
++            }
++            if (--w->left) {
++                byte(w);
++            } else {
++                s->cmd_reg[w->cmd++] |= 1u << 31;
++                next_command(w);
++            }
++        }
++        break;
++    case STOP_LOW:
++        lines(w, 0, 0);
++        after(w, STOP_HIGH, w->low_cycles - w->hold_cycles);
++        break;
++    case STOP_HIGH:
++        lines(w, 1, 0);
++        after(w, STOP_RELEASE, w->stop_setup_cycles);
++        break;
++    case STOP_RELEASE:
++        lines(w, 1, 1);
++        after(w, COMPLETE, w->stop_cycles);
++        break;
++    case COMPLETE:
++        i2c_end_transfer(s->bus);
++        s->trans_ongoing = false;
++        finish(w, w->completion);
++        break;
++    }
++}
++
++static void reset(void *opaque)
++{
++    Esp32C6I2CWire *w = opaque;
++    timer_del(&w->timer);
++    w->busy = w->bus->wire_busy = false;
++    w->clock_remainder = 0;
++    w->bus->trans_ongoing = false;
++    i2c_end_transfer(w->bus->bus);
++    lines(w, 1, 1);
++}
++
++static void start(void *opaque)
++{
++    Esp32C6I2CWire *w = opaque;
++    Esp32I2CState *s = w->bus;
++    uint32_t hz = esp32c6_pcr_get_clock_hz(w->pcr, ESP32C6_PCR_CLK_I2C0);
++    if (w->busy) {
++        return;
++    }
++    if (!hz) {
++        esp32_i2c_raise(s, C6_I2C_TIMEOUT);
++        return;
++    }
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    if (w->clock_hz != hz || now != w->deadline) {
++        w->clock_remainder = 0;
++    }
++    w->clock_hz = hz;
++    /* Rising SCL must pass the controller's input filter: its delay moves
++     * from the nominal high phase to the low phase. */
++    unsigned filter = (s->filter_cfg_reg & (1u << 8)) ? (s->filter_cfg_reg & 15) + 1 : 0;
++    w->low_cycles = ((s->low_period_reg & 511) + 1 + filter);
++    w->high_cycles = MAX(1, (int) ((s->high_period_reg & 511) +
++                     ((s->high_period_reg >> 9) & 127)) - (int) filter);
++    w->hold_cycles = MIN(((s->sda_hold_reg & 511) + 1), w->low_cycles - 1);
++    w->setup_cycles = ((s->rstart_setup_reg & 511) + 1);
++    w->stop_setup_cycles = ((s->stop_setup_reg & 511) + 1);
++    w->start_cycles = ((s->start_hold_reg & 511) + 1);
++    w->stop_cycles = ((s->stop_hold_reg & 511) + 1);
++    w->cmd = 0;
++    w->error = 0;
++    w->busy = s->wire_busy = true;
++    w->deadline = now;
++    next_command(w);
++}
++
++void esp32c6_i2c_wire_init(Esp32C6I2CWire *w, Esp32I2CState *bus,
++                         ESP32C6PcrState *pcr,
++                         void (*pad_out)(void *, int, int), void *opaque)
++{
++    w->bus = bus;
++    w->pcr = pcr;
++    w->pad_out = pad_out;
++    w->opaque = opaque;
++    w->scl = w->sda = 1;
++    timer_init_ns(&w->timer, QEMU_CLOCK_VIRTUAL, tick, w);
++    w->initialized = true;
++    bus->wire_start = start;
++    bus->wire_reset = reset;
++    bus->wire_opaque = w;
++}
+diff --git a/hw/i2c/meson.build b/hw/i2c/meson.build
+index 179b93b..0ede2f1 100644
+--- a/hw/i2c/meson.build
++++ b/hw/i2c/meson.build
+@@ -23,4 +23,6 @@ i2c_ss.add(when: 'CONFIG_PMBUS', if_true: files('pmbus_device.c'))
+ i2c_ss.add(when: 'CONFIG_BCM2835_I2C', if_true: files('bcm2835_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_PICSIMLAB_I2C', if_true: files('picsimlab_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_STM32_I2C', if_true: files('stm32_i2c.c'))
++
++i2c_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp32c6_i2c_wire.c'))
+ system_ss.add_all(when: 'CONFIG_I2C', if_true: i2c_ss)
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 61f77c9..d5753d8 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -56,6 +56,7 @@
+ #include "hw/misc/esp32c6_rmt.h"
+ #include "hw/misc/esp32c6_pcnt.h"
+ #include "hw/i2c/esp32_i2c.h"
++#include "hw/i2c/esp32c6_i2c_wire.h"
+ #include "hw/ssi/esp32c6_gpspi.h"
+ #include "hw/misc/unimp.h"
+ #include "hw/char/esp32c6_uart.h"
+@@ -109,7 +110,7 @@
+  * resolved in QEMU for peripheral pad waveforms; 6 adds the RMT TX waveform
+  * on the pads and the RMT RX channels. */
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_c6 = 8;
++const int velxio_cap_c6 = 9;
+ 
+ struct Esp32C6PicsimlabState {
+     MachineState parent;
+@@ -126,6 +127,7 @@ struct Esp32C6PicsimlabState {
+     Esp32c3SarAdcState saradc;
+     Esp32C6LEDCState ledc;
+     Esp32I2CState i2c;
++    Esp32C6I2CWire i2c_wire;
+     Esp32C6GpspiState spi2;
+     Esp32C6RmtState rmt;
+     Esp32C6PcntState pcnt;
+@@ -810,6 +812,7 @@ static void c6_pdir_irq_handler(void *opaque, int n, int dir)
+         }
+     }
+     picsimlab_dir_pin(n, dir);
++    esp32c6_i2c_wire_resync(&c6_s->i2c_wire);
+     esp32c6_gpspi_pad_resync(&c6_s->spi2);
+     /* The host may relay the GPIO latch from the direction callback. The
+      * peripheral owns this pad: restore its level after that relay. */
+@@ -841,6 +844,9 @@ static void c6_psync_irq_handler(void *opaque, int n, int dir)
+             esp32c6_uart_pad_resync(&c6_s->uart[u]);
+         }
+     }
++    if (dir != -1 && ((dir & 0xF000) == 0x2000 || (dir & 0xF000) == 0x4000)) {
++        esp32c6_i2c_wire_resync(&c6_s->i2c_wire);
++    }
+     picsimlab_dir_pin(-1, dir);
+     if (dir != -1 && ((dir & 0xf000) == 0x2000 || (dir & 0xf000) == 0x4000)) {
+         esp32c6_gpspi_pad_resync(&c6_s->spi2);
+@@ -1253,6 +1259,8 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_I2C_EXT0_BASE, mr, 0);
+         sysbus_connect_irq(SYS_BUS_DEVICE(&ms->i2c), 0,
+                            qdev_get_gpio_in(intmatrix_dev, C6_ETS_I2C_EXT0_INTR_SOURCE));
++        esp32c6_i2c_wire_init(&ms->i2c_wire, &ms->i2c, &ms->pcr,
++                             c6_rmt_pad_out, NULL);
+         I2CBus *i2c_bus = I2C_BUS(qdev_get_child_bus(DEVICE(&ms->i2c), "i2c"));
+         i2c_slave_create_simple(i2c_bus, "picsimlab_i2c", 0x00);
+     }
+diff --git a/include/hw/i2c/esp32_i2c.h b/include/hw/i2c/esp32_i2c.h
+index fc5c9d4..24e3c78 100644
+--- a/include/hw/i2c/esp32_i2c.h
++++ b/include/hw/i2c/esp32_i2c.h
+@@ -24,6 +24,13 @@ typedef struct Esp32I2CState {
+     Fifo8 rx_fifo;
+     Fifo8 tx_fifo;
+     bool trans_ongoing;
++    /* Optional asynchronous wire engine. Other machines keep the existing
++     * synchronous command interpreter. */
++    bool wire_busy;
++    void (*wire_start)(void *opaque);
++    void (*wire_reset)(void *opaque);
++    void *wire_opaque;
++    uint32_t filter_cfg_reg;
+ 
+     uint32_t ctr_reg;
+     uint32_t timeout_reg;
+@@ -127,4 +134,7 @@ typedef enum {
+ #define I2C_MODEL_ESP32C3 1
+ 
+ 
++/* Latch completion/error from an asynchronous wire engine. */
++void esp32_i2c_raise(Esp32I2CState *s, uint32_t mask);
++
+ #endif /* ESP32_I2C_H */
+diff --git a/include/hw/i2c/esp32c6_i2c_wire.h b/include/hw/i2c/esp32c6_i2c_wire.h
+new file mode 100644
+index 0000000..5e0f365
+--- /dev/null
++++ b/include/hw/i2c/esp32c6_i2c_wire.h
+@@ -0,0 +1,30 @@
++/*
++ * ESP32-C6 I2C wire sequencer (Velxio local patch).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#pragma once
++#include "hw/i2c/esp32_i2c.h"
++#include "hw/misc/esp32c6_pcr.h"
++#include "qemu/timer.h"
++
++typedef struct Esp32C6I2CWire {
++    Esp32I2CState *bus;
++    ESP32C6PcrState *pcr;
++    QEMUTimer timer;
++    bool initialized, busy, reading, address;
++    unsigned cmd, left, bit, phase;
++    uint8_t data;
++    uint32_t error, completion;
++    int scl, sda;
++    int64_t deadline;
++    uint32_t clock_hz, clock_remainder;
++    unsigned low_cycles, high_cycles, hold_cycles, start_cycles, setup_cycles;
++    unsigned stop_setup_cycles, stop_cycles;
++    void (*pad_out)(void *opaque, int signal, int level);
++    void *opaque;
++} Esp32C6I2CWire;
++
++void esp32c6_i2c_wire_init(Esp32C6I2CWire *w, Esp32I2CState *bus,
++                         ESP32C6PcrState *pcr,
++                         void (*pad_out)(void *, int, int), void *opaque);
++void esp32c6_i2c_wire_resync(Esp32C6I2CWire *w);

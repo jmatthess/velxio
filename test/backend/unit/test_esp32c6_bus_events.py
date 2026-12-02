@@ -43,6 +43,7 @@ try:
         I2C_START_SEND,
         I2C_WRITE,
         Worker,
+        spi_chip,
     )
 except pytest.skip.Exception as _no_rig:  # wasmtime missing: the rig module skips
     pytest.skip(str(_no_rig), allow_module_level=True)
@@ -272,11 +273,13 @@ def test_c6_spi_cs1_is_signal_101_not_69(chip_worker):
 
 
 @pytest.mark.parametrize('index,signal', [(4, 104), (5, 105)])
-def test_c6_cs4_cs5_decode_to_their_own_index(chip_worker, index, signal):
+@pytest.mark.parametrize('machine', [C3, C6])
+def test_c3_c6_cs4_cs5_decode_to_their_own_index(chip_worker, index, signal, machine):
     """The C6 GPSPI2 reports CS0-CS5; CS4/CS5 need more than the classic two
     bits ((event >> 9) & 3 read CS4 as CS0 and CS5 as CS1)."""
-    w = chip_worker(C6)
-    w.guest('matrix', out_sel={'7': OEN | signal})
+    w = chip_worker(machine)
+    signal = 68 + index if machine == C3 else signal
+    w.guest('matrix', out_sel={'7': CHIPS[machine]['oen'] | signal})
     w.cs(index, 0)
     w.cs(index, 1)
     assert w.wait_for(lambda: len(w.events('spi_event')) >= 2)
@@ -297,6 +300,17 @@ def test_c6_cs4_edge_is_not_cs0(chip_worker):
     w.cs(0, 0)
     assert w.wait_for(lambda: w.events('spi_event'))
     assert [(e['cs'], e['level']) for e in w.events('spi_event')] == [(0, 0)]
+
+
+@pytest.mark.parametrize('machine', [C3, C6])
+def test_hardware_cs_reaches_legacy_custom_chip_watches(chip_worker, machine):
+    w = chip_worker(machine, sensors=[spi_chip(100, 5, 0xA0, 'hw-probe')])
+    w.guest('matrix', out_sel={'5': CHIPS[machine]['oen'] | 68})
+    w.cs(0, 1)  # The controller establishes its idle level before the frame.
+    w.cs(0, 0)
+    assert w.spi([0x11, 0x22]) == [0xA0, 0xA1]
+    w.cs(0, 1)
+    assert w.wait_for(lambda: 'probe a0 rx=11 22' in w.chip_log())
 
 
 def test_c6_unrouted_cs1_to_cs5_toggles_are_silent(chip_worker):
