@@ -24,7 +24,10 @@ The chip table (backend owns the target; the user's files are never rewritten):
 | chip | target triple | espflash `--chip` | emulated |
 |---|---|---|---|
 | `esp32c3` | `riscv32imc-unknown-none-elf` | `esp32c3` | yes |
-| `esp32c6` | `riscv32imac-unknown-none-elf` | `esp32c6` | no (download only) |
+| `esp32c6` | `riscv32imac-unknown-none-elf` | `esp32c6` | yes, with a C6-capable RISC-V QEMU library and the C6 ROM |
+
+Simulation uses the canvas board's chip. A `rust_chip` override that
+targets a different chip produces an image for download.
 
 Any other board chip (classic ESP32, S3, P4...) without a `rust_chip` fails
 with "Rust builds support ESP32-C3 and ESP32-C6 only ...".
@@ -258,3 +261,102 @@ compile result, so the frontend loads it the same way.
 polls `/status`; it returns `success`, `error`, `error_kind`, `diagnostics`,
 `stderr`, a `stdout` tail and `image_size` (bytes), never `binary_content`.
 See `docs/MCP.md`.
+
+## Cargo cache and offline builds
+
+The Docker image includes the Rust toolchain and ESP targets. The Cargo
+registry cache lives in the volume mounted at `/var/cache/cargo`. A fresh
+cache needs access to the registries used by the project. Run
+`cargo fetch --locked` in the project with the image's toolchain and the
+same Cargo cache before disconnecting. A target-specific build can leave
+out dependencies that Velxio's Cargo metadata step needs. Keep the
+populated volume and set `CARGO_NET_OFFLINE=true` on the backend.
+
+The AMD64 standalone image passed the C3 and C6 starter compile and
+simulation checks plus the C6 download override with external networking
+disabled and a cache prepared this way.
+
+## Verification
+
+The `Rust Build Lane` workflow (`.github/workflows/rust-lane-tests.yml`)
+builds the production Dockerfile's `rust-builder` stage and uses its pinned
+Rust toolchain, both RISC-V targets, and checksum-verified espflash binary.
+It checks frontend/backend seed synchronisation, builds native C3 and C6
+projects plus the C6 download override, and converts a real compiled ELF.
+`VELXIO_REQUIRE_RUST=1` makes missing tools fail instead of skipping the job.
+The workflow's manual `check_packaged_runtime` option builds the standalone
+image using the release build credential and the approved AMD64 RISC-V
+library checksum. It logs the packaged RISC-V library
+and ROM hashes, then builds each chip's starter, verifies the merged image
+headers and application chip ID, and logs its SHA-256. It checks the
+greeting and LED messages over the simulation WebSocket for native
+builds, and requires high and low events from GPIO10 on C3 and GPIO18
+on C6. Two simulated button presses must switch to fast and then slow
+blink, with one interrupt report per press during the observed loops.
+It also validates the C6 download image requested from a C3
+board. The workflow then runs the C3 and C6 Rust SPI regressions across
+all three DMA channels and the C6 Rust I²C regression at 100, 400 and
+1000 kHz against the same image. Missing QEMU capabilities fail these
+checks. The workflow retains the source revision, Docker image ID,
+hashes and test output in the `rust-runtime-report` artifact for 14 days.
+To validate an existing Docker image from a Bash shell, run
+`bash scripts/check-rust-runtime-image.sh IMAGE`. The script starts a
+temporary container from the resolved image ID with no published ports
+and removes it and its anonymous volumes when the check ends.
+Add `--peripherals` to run the Rust SPI and I²C regressions from the
+same image ID in a second temporary container.
+The Docker publish workflow pushes the Linux AMD64 and ARM64 image index
+under run-specific candidate tags. Native AMD64 and ARM64 runners pull
+their images from GHCR by the same candidate digest and save reports as
+`candidate-rust-runtime-report-amd64` and `candidate-rust-runtime-report-arm64`.
+Use a manual run of the Docker publish workflow to build and test
+run-specific candidate tags on both hosted runners. Release tag promotion
+runs only on pushes to `master` after both runners pass the starter and
+peripheral tests. It promotes the existing index by digest in GHCR and
+Docker Hub. A locally built Linux ARM64 image with
+QEMU patches 0001–0040 passed the starter smoke and all seven peripheral
+cases on an AMD64 host using Docker's ARM64 emulation. The peripheral
+tests use bounded waits for firmware result lines so boot time on a
+slower host does not consume a fixed three-second probe window.
+To run the same smoke test
+against a running development container:
+
+```bash
+docker exec -i velxio-dev python - < scripts/check-rust-runtime.py
+```
+
+```bash
+node scripts/sync-rust-template.mjs --check
+VELXIO_REQUIRE_RUST=1 python -m pytest test/backend/integration/test_rust_lane_real.py -v
+python -m pytest test/backend/unit/test_rust_compiler.py test/backend/unit/test_rust_build_isolation.py test/backend/unit/test_rust_run_group_posix.py
+```
+
+Local verification on 13 November 2026 passed all 154 backend Rust unit tests,
+all four real build/image-conversion cases, and 41 Rust-related frontend
+tests. The new workflow has been checked locally but has not been run on
+GitHub in this session.
+
+The real esp-hal I2C runtime probe is
+`test/backend/integration/test_esp32c6_rust_i2c.py`. It exercises a NACK,
+96-byte writes, register write/read-back and 64-byte repeated-start reads.
+It passes on QEMU patch 0038 (C6 capability revision 10), which implements
+the measured `SR.RESP_REC` polarity.
+On installed patch 0040, the probe passed functional transfers at
+100, 400 and 1000 kHz. The separate 1 MHz board waveform comparison
+still reports a shorter SCL high phase in the emulator.
+See [C6 characterisation status](ESP32C6_CHARACTERISATION.md).
+
+The C3/C6 esp-hal SPI runtime probe is
+`test/backend/integration/test_esp32c6_rust_spi.py`. It builds the actual Rust
+project for both chips and all three DMA channels: six runs, each transferring
+128 FIFO and 32 DMA patterned buffers over a MOSI/MISO pad net. Checks cover
+all four modes, both FIFO bit orders, 1/8 MHz, and lengths through 4097 bytes.
+It also verifies C6's separate interrupt-enable banks, C3's combined banks
+bit by bit, and that clearing either C3 DMA direction retains its pending peer.
+
+The 0035 library hangs at the first C6 DMA transfer and lacks C3 SPI2.
+Patch 0036 adds C3 SPI2 and fixes DMA layout, channel selection, prefetch,
+EOF and interrupt handling. All six Rust SPI cases pass with the local
+0037 library. Exact TX FIFO occupancy still needs hardware confirmation.
+See [the characterisation status](ESP32C6_CHARACTERISATION.md) for verified
+build hashes, C3 pad waveform coverage, and remaining hardware checks.

@@ -5,12 +5,13 @@ Every unit test replaces cargo and espflash with a fake (FakeRunner), so a
 change in cargo's `--locked` wording, an espflash flag or an esp-hal release
 that breaks the seed would pass them all. This builds the seed template
 (backend/app/services/rust-template) through RustCompiler exactly as the
-route does, for the C3 (emulated) and the C6 (download only), and runs
+route does, for native C3/C6 boards and a C6 download override, and runs
 `espflash save-image` through the elf-to-image path on the ELF it produced.
 
 Needs cargo with the pinned toolchain (rust_compiler.RUST_TOOLCHAIN, both
 riscv32 targets) and espflash, on PATH or in VELXIO_CARGO_BIN. Network on the
-first run (crates). Skipped when cargo or espflash is missing.
+first run (crates). Skipped when cargo or espflash is missing, unless
+VELXIO_REQUIRE_RUST=1 (CI), which makes missing tools a failure.
 
     pytest test/backend/integration/test_rust_lane_real.py -v
 
@@ -64,8 +65,15 @@ def _toolchain_ready() -> str | None:
 
 
 _why_not = _toolchain_ready()
-pytestmark = [pytest.mark.integration,
-              pytest.mark.skipif(_why_not is not None, reason=_why_not or '')]
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(scope='module', autouse=True)
+def require_tools():
+    if _why_not is not None:
+        if os.environ.get('VELXIO_REQUIRE_RUST', '') not in ('', '0'):
+            pytest.fail(f'VELXIO_REQUIRE_RUST=1: {_why_not}')
+        pytest.skip(_why_not)
 
 
 def _template_files() -> list[dict[str, str]]:
@@ -106,6 +114,7 @@ def _merged_image_ok(image: bytes) -> None:
 
 @pytest.mark.parametrize('chip,board,rust_chip', [
     ('esp32c3', 'esp32:esp32:XIAO_ESP32C3', None),
+    ('esp32c6', 'esp32:esp32:XIAO_ESP32C6', None),
     ('esp32c6', 'esp32:esp32:XIAO_ESP32C3', 'esp32c6'),   # the download-only C6 image
 ])
 def test_seed_template_builds(build_root, env_patch, chip, board, rust_chip):

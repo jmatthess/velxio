@@ -80,11 +80,15 @@ def _first_dir(cands) -> Path | None:
     return None
 
 
-def _find_lib() -> Path | None:
-    lib = _first_file([os.environ.get('VELXIO_LIBQEMU_RISCV32'), '/app/lib/libqemu-riscv32.so',
-                       *(d / 'libqemu-riscv32.so' for d in SERVICE_DIRS)])
-    if lib and (lib.parent / 'esp32c6-rom.bin').is_file():
-        return lib
+def _find_lib(chip: str = 'esp32c6') -> Path | None:
+    explicit = os.environ.get('VELXIO_LIBQEMU_RISCV32')
+    candidates = [Path(explicit)] if explicit else [
+        Path('/app/lib/libqemu-riscv32.so'),
+        *(d / 'libqemu-riscv32.so' for d in SERVICE_DIRS),
+    ]
+    for lib in candidates:
+        if lib.is_file() and (lib.parent / f'{chip}-rom.bin').is_file():
+            return lib
     return None
 
 
@@ -163,13 +167,16 @@ class Run:
     def __init__(self, firmware: bytes, seconds: float = RUN_SECONDS, presses=(),
                  button: bool = False, sensors=None, firmware_kind: str | None = None,
                  led_gpio: int = LED_GPIO, rx: list | None = None,
-                 anchor: str | None = None) -> None:
+                 anchor: str | None = None, board_nets: list | None = None,
+                 stop_line: str | None = None) -> None:
         need_lib()
         cfg = {'lib_path': str(LIB), 'machine': MACHINE,
                'firmware_b64': base64.b64encode(firmware.rstrip(b'\xff')).decode(),
                'sensors': sensors or []}
         if firmware_kind:
             cfg['firmware_kind'] = firmware_kind
+        if board_nets:
+            cfg['board_nets'] = board_nets
         self.led_gpio = led_gpio
         self.seconds = seconds
         self.toggles: list[tuple[float, int]] = []
@@ -177,9 +184,11 @@ class Run:
         self.by_uart: dict[int, list[tuple[float, str]]] = {}
         self.raw: dict[int, bytearray] = {}
         self.stderr: list[str] = []
+        self.i2c_transactions: list[dict] = []
         self.press_at: float | None = None
         self.pins: dict[int, list[tuple[float, int]]] = {}
         self.anchor = anchor
+        self.stop_line = stop_line
         self.anchor_at: float | None = None if anchor else 0.0
         self._buf: dict[int, bytearray] = {}
         self._proc = subprocess.Popen([sys.executable, str(WORKER)], stdin=subprocess.PIPE,
@@ -222,6 +231,8 @@ class Run:
                 self.pins.setdefault(int(evt.get('pin', -1)), []).append(change)
                 if evt.get('pin') == self.led_gpio:
                     self.toggles.append(change)
+            elif evt.get('type') == 'i2c_transaction':
+                self.i2c_transactions.append(evt)
             elif evt.get('type') == 'uart_tx':
                 uart = int(evt.get('uart', 0))
                 b = int(evt.get('byte', 0))
@@ -245,6 +256,8 @@ class Run:
         if button:
             self._send({'cmd': 'set_pin', 'pin': BUTTON_GPIO, 'value': 1})  # released
         while self._now() < self.seconds and self._proc.poll() is None:
+            if self.stop_line is not None and any(line == self.stop_line for _, line in self.lines):
+                break
             if self.anchor_at is None:
                 time.sleep(0.02)
                 continue

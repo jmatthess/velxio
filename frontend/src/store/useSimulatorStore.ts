@@ -1549,7 +1549,7 @@ function isRiscVEsp32Kind(kind: BoardKind): boolean {
 }
 
 // ── Component type ────────────────────────────────────────────────────────
-interface Component {
+export interface Component {
   id: string;
   metadataId: string;
   x: number;
@@ -2949,6 +2949,10 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
           b.languageMode as LanguageMode | undefined,
         );
         if (loadedMode !== 'arduino') patch.languageMode = loadedMode;
+        if (typeof b.activeFileGroupId === 'string' &&
+            Object.hasOwn(payload.fileGroups, b.activeFileGroupId)) {
+          patch.activeFileGroupId = b.activeFileGroupId;
+        }
         if (b.name && b.name.trim()) patch.name = b.name;
         if (b.rotation) patch.rotation = normalizeRotation(b.rotation);
         // P2.4 — restore per-board persisted fields that ride in boards_json.

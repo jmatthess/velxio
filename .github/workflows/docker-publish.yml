@@ -3,6 +3,7 @@ name: Publish Docker Image
 on:
   push:
     branches: [ "master" ]
+  workflow_dispatch:
   # Uncomment to also trigger on release tags:
   # tags: [ 'v*.*.*' ]
 
@@ -11,15 +12,29 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  build-and-push-image:
+  build-candidate:
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.candidate.outputs.digest }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Require approved QEMU RISC-V checksums
+        env:
+          QEMU_RISCV32_SHA256_AMD64: ${{ vars.QEMU_RISCV32_SHA256_AMD64 }}
+          QEMU_RISCV32_SHA256_ARM64: ${{ vars.QEMU_RISCV32_SHA256_ARM64 }}
+        run: |
+          for name in QEMU_RISCV32_SHA256_AMD64 QEMU_RISCV32_SHA256_ARM64; do
+            if [[ ! "${!name}" =~ ^[0-9a-f]{64}$ ]]; then
+              printf '::error::Set %s to the lowercase SHA-256 of the approved hosted QEMU library.\n' "$name"
+              exit 1
+            fi
+          done
 
       - name: Set up QEMU (for multi-arch builds)
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130  # v3.7.0
@@ -48,9 +63,11 @@ jobs:
             ${{ env.REGISTRY_GHCR }}/${{ env.IMAGE_NAME }}
             docker.io/${{ secrets.DOCKERHUB_USERNAME }}/velxio
 
-      - name: Build and push Docker image
+      - name: Build and push candidate image
+        id: candidate
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6.19.2
         env:
+          VELXIO_LICENSE_KEY: ${{ secrets.VELXIO_BUILD_LICENSE_KEY }}
           # v6 uploads a .dockerbuild provenance artifact per build with NO
           # expiry — 768 of them silently exhausted the account's Actions
           # artifact-storage quota (which then broke artifact uploads in
@@ -61,11 +78,17 @@ jobs:
           file: Dockerfile.standalone
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: |
+            ${{ env.REGISTRY_GHCR }}/${{ env.IMAGE_NAME }}:candidate-${{ github.run_id }}-${{ github.run_attempt }}
+            docker.io/${{ secrets.DOCKERHUB_USERNAME }}/velxio:candidate-${{ github.run_id }}-${{ github.run_attempt }}
           labels: ${{ steps.meta.outputs.labels }}
+          secret-envs: |
+            VELXIO_LICENSE_KEY=VELXIO_LICENSE_KEY
           build-args: |
             ESPIDF_IMAGE=ghcr.io/davidmonterocrespo24/velxio-espidf-toolchain:latest
-            VELXIO_LICENSE_KEY=${{ secrets.VELXIO_BUILD_LICENSE_KEY }}
+            QEMU_RISCV32_SHA256_AMD64=${{ vars.QEMU_RISCV32_SHA256_AMD64 }}
+            QEMU_RISCV32_SHA256_ARM64=${{ vars.QEMU_RISCV32_SHA256_ARM64 }}
+            QEMU_REQUIRE_C6=1
           cache-from: type=gha
           # mode=min only stores the layers used in the final image. mode=max
           # also stores all intermediate layers, which doubles or triples the
@@ -74,6 +97,106 @@ jobs:
           # Actions storage quota burns through fast with max; min is enough
           # to make incremental rebuilds fast on the layers that matter.
           cache-to: type=gha,mode=min
+
+  verify-candidate:
+    needs: build-candidate
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY_GHCR }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify candidate Rust runtime
+        timeout-minutes: 30
+        env:
+          CANDIDATE_DIGEST: ${{ needs.build-candidate.outputs.digest }}
+          EXPECTED_PLATFORM: linux/${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          (
+            image="$REGISTRY_GHCR/${IMAGE_NAME,,}@${CANDIDATE_DIGEST:?Missing candidate digest}"
+            printf 'Source revision: %s\nCandidate image: %s\n' "$GITHUB_SHA" "$image"
+            docker pull --platform "$EXPECTED_PLATFORM" "$image"
+            platform=$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')
+            if [[ "$platform" != "$EXPECTED_PLATFORM" ]]; then
+              printf 'Expected %s, found %s\n' "$EXPECTED_PLATFORM" "$platform" >&2
+              exit 1
+            fi
+            bash scripts/check-rust-runtime-image.sh "$image" --peripherals
+          ) 2>&1 | tee rust-runtime-report.txt
+
+      - name: Upload candidate Rust runtime report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-rust-runtime-report-${{ matrix.arch }}
+          path: rust-runtime-report.txt
+          retention-days: 14
+          if-no-files-found: ignore
+
+  promote-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [build-candidate, verify-candidate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3.12.0
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY_GHCR }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3.7.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract release tags
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051  # v5.10.0
+        with:
+          images: |
+            ${{ env.REGISTRY_GHCR }}/${{ env.IMAGE_NAME }}
+            docker.io/${{ secrets.DOCKERHUB_USERNAME }}/velxio
+
+      - name: Promote verified candidate to release tags
+        env:
+          CANDIDATE_DIGEST: ${{ needs.build-candidate.outputs.digest }}
+          RELEASE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          : "${CANDIDATE_DIGEST:?Missing candidate digest}" "${RELEASE_TAGS:?Missing release tags}"
+          while IFS= read -r tag; do
+            repository="${tag%:*}"
+            docker buildx imagetools create --tag "$tag" "$repository@$CANDIDATE_DIGEST"
+          done <<< "$RELEASE_TAGS"
 
       - name: Ping search engines with sitemap
         if: success()

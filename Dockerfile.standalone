@@ -8,7 +8,7 @@
 #      for the full build-from-source guide) and they win — no network
 #      access required.
 #
-#   2. velxio.dev gated download endpoint, when VELXIO_LICENSE_KEY is set.
+#   2. velxio.dev gated download endpoint, with a VELXIO_LICENSE_KEY build secret.
 #      Free personal-tier keys at https://velxio.dev/license/signup.
 #
 #   3. Build fails with a clear error telling you which of the two paths
@@ -18,11 +18,10 @@
 # so forks pointing at a private mirror of the binaries keep working.
 FROM ubuntu:22.04 AS qemu-provider
 
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates binutils \
     && rm -rf /var/lib/apt/lists/*
 
 ARG TARGETARCH
-ARG VELXIO_LICENSE_KEY=
 ARG VELXIO_BINARY_BASE_URL=https://velxio.dev/api/pro/license/downloads
 # Legacy escape hatch — set this to keep using the old GitHub Release
 # mirror (or any other CDN you proxy from). When set, takes precedence
@@ -35,7 +34,8 @@ COPY prebuilt/qemu/ /qemu/
 
 # Resolve which fetch path the build will use and fail-fast with a
 # friendly message if neither prebuilt files nor a key were provided.
-RUN cd /qemu \
+RUN --mount=type=secret,id=VELXIO_LICENSE_KEY \
+    cd /qemu \
  && have_libs=1 && for base in libqemu-xtensa libqemu-riscv32; do \
       [ -f "${base}.so" ] || have_libs=0 ; \
     done \
@@ -43,7 +43,7 @@ RUN cd /qemu \
       echo "[qemu-provider] using local prebuilt/qemu/ files — no download" ; \
     elif [ -n "${QEMU_RELEASE_URL}" ]; then \
       echo "[qemu-provider] using legacy QEMU_RELEASE_URL: ${QEMU_RELEASE_URL}" ; \
-    elif [ -n "${VELXIO_LICENSE_KEY}" ]; then \
+    elif [ -s /run/secrets/VELXIO_LICENSE_KEY ]; then \
       echo "[qemu-provider] using velxio.dev gated download with provided license key" ; \
     else \
       echo "" ; \
@@ -51,7 +51,7 @@ RUN cd /qemu \
       echo "" ; \
       echo "Pick one:" ; \
       echo "  a) Free personal key from https://velxio.dev/license/signup ," ; \
-      echo "     then re-build with --build-arg VELXIO_LICENSE_KEY=vlx_personal_..." ; \
+      echo "     then export VELXIO_LICENSE_KEY and re-build with --secret id=VELXIO_LICENSE_KEY" ; \
       echo "  b) Build QEMU yourself (see docs/BUILD-QEMU.md) and drop the .so" ; \
       echo "     files plus the esp32*-rom.bin files into prebuilt/qemu/." ; \
       echo "" ; \
@@ -68,11 +68,21 @@ RUN cd /qemu \
 # 2026-10-31: 1.2.10 gives the ESP32-S3 its own GPIO register map, so an I2C
 # device answers on the S3 and attachInterrupt() reaches its ISR, #405).
 ARG QEMU_ASSETS_REV=xtensa-1.2.10
+ARG QEMU_RISCV32_SHA256_AMD64
+ARG QEMU_RISCV32_SHA256_ARM64
+ARG QEMU_REQUIRE_C6=0
 # Download arch-specific .so and arch-independent ROM files.
 # The gated endpoint serves the same byte-for-byte content as the legacy
 # GitHub Release path; asset paths just drop the .so extension since the
 # license module's manifest carries the real filename.
-RUN echo "[qemu-provider] assets rev ${QEMU_ASSETS_REV}" && cd /qemu \
+RUN --mount=type=secret,id=VELXIO_LICENSE_KEY \
+    license_key="$(cat /run/secrets/VELXIO_LICENSE_KEY 2>/dev/null || true)" \
+ && echo "[qemu-provider] assets rev ${QEMU_ASSETS_REV}" && cd /qemu \
+ && case "$TARGETARCH" in \
+      amd64) expected_machine="Advanced Micro Devices X86-64"; riscv_sha="${QEMU_RISCV32_SHA256_AMD64:-}" ;; \
+      arm64) expected_machine="AArch64"; riscv_sha="${QEMU_RISCV32_SHA256_ARM64:-}" ;; \
+      *) echo "ERROR: unsupported QEMU target architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
  && for base in libqemu-xtensa libqemu-riscv32; do \
       f="${base}.so" ; \
       if [ -f "$f" ]; then \
@@ -82,19 +92,29 @@ RUN echo "[qemu-provider] assets rev ${QEMU_ASSETS_REV}" && cd /qemu \
         curl -fSL -o "$f" "${QEMU_RELEASE_URL}/${base}-${TARGETARCH}.so" ; \
       else \
         echo "Downloading ${base}-${TARGETARCH} → $f (velxio.dev) ..." ; \
-        curl -fSL -o "$f" "${VELXIO_BINARY_BASE_URL}/${base}-${TARGETARCH}?key=${VELXIO_LICENSE_KEY}" ; \
+        curl -fSL -o "$f" "${VELXIO_BINARY_BASE_URL}/${base}-${TARGETARCH}?key=${license_key}" ; \
+      fi ; \
+      header=$(LC_ALL=C readelf -h "$f") || exit 1 ; \
+      machine=$(printf '%s\n' "$header" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p') ; \
+      if [ "$machine" != "$expected_machine" ]; then \
+        printf 'ERROR: %s is for %s, expected %s for linux/%s\n' \
+          "$f" "$machine" "$expected_machine" "$TARGETARCH" >&2 ; \
+        exit 1 ; \
       fi ; \
     done \
+ && if [ -n "$riscv_sha" ]; then \
+      printf '%s  libqemu-riscv32.so\n' "$riscv_sha" | sha256sum --check --strict ; \
+    fi \
  && for f in esp32-v3-rom.bin esp32-v3-rom-app.bin esp32c3-rom.bin esp32s3_rev0_rom.bin; do \
       asset="${f%.bin}" ; \
       if [ -f "$f" ]; then \
         echo "Using local $f ($(stat -c%s "$f") bytes)" ; \
       elif [ -n "${QEMU_RELEASE_URL}" ]; then \
         echo "Downloading $f (legacy URL) ..." ; \
-        curl -fSL -o "$f" "${QEMU_RELEASE_URL}/$f" ; \
+        curl -fSL -o "$f" "${QEMU_RELEASE_URL}/$f" || exit 1 ; \
       else \
         echo "Downloading $asset → $f (velxio.dev) ..." ; \
-        curl -fSL -o "$f" "${VELXIO_BINARY_BASE_URL}/${asset}?key=${VELXIO_LICENSE_KEY}" ; \
+        curl -fSL -o "$f" "${VELXIO_BINARY_BASE_URL}/${asset}?key=${license_key}" || exit 1 ; \
       fi ; \
     done \
  && for f in esp32c6-rom.bin; do \
@@ -106,9 +126,12 @@ RUN echo "[qemu-provider] assets rev ${QEMU_ASSETS_REV}" && cd /qemu \
         curl -fSL -o "$f" "${QEMU_RELEASE_URL}/$f" || { rm -f "$f" ; echo "WARNING: no $f, ESP32-C6 boards will not boot" ; } ; \
       else \
         echo "Downloading $asset → $f (velxio.dev, optional) ..." ; \
-        curl -fSL -o "$f" "${VELXIO_BINARY_BASE_URL}/${asset}?key=${VELXIO_LICENSE_KEY}" || { rm -f "$f" ; echo "WARNING: no $f, ESP32-C6 boards will not boot" ; } ; \
+        curl -fSL -o "$f" "${VELXIO_BINARY_BASE_URL}/${asset}?key=${license_key}" || { rm -f "$f" ; echo "WARNING: no $f, ESP32-C6 boards will not boot" ; } ; \
       fi ; \
     done \
+ && if [ "$QEMU_REQUIRE_C6" = 1 ]; then \
+      printf '%s  esp32c6-rom.bin\n' '91db14c2419391308b108bac0b15fe3442a9c411cdd7f3fb088767c9fbc4b713' | sha256sum --check --strict ; \
+    fi \
  && ls -lh /qemu/
 
 
@@ -156,14 +179,28 @@ RUN git clone --branch 3.3.10 --depth=1 --recursive --shallow-submodules \
 # silently returns None and ships a blank SPIFFS region, so SPIFFS.begin() fails and
 # auto-formats and user-uploaded files never appear (GH #162). Installed at the exact
 # path the runtime locates via IDF_TOOLS_PATH (tools/mkspiffs/*/mkspiffs/mkspiffs).
-RUN mkdir -p /root/.espressif/tools/mkspiffs/0.2.3/mkspiffs \
- && wget -qO /tmp/mkspiffs.tgz \
-      https://github.com/igrr/mkspiffs/releases/download/0.2.3/mkspiffs-0.2.3-arduino-esp32-linux64.tar.gz \
- && tar -xzf /tmp/mkspiffs.tgz -C /tmp \
- && cp /tmp/mkspiffs-0.2.3-arduino-esp32-linux64/mkspiffs \
-       /root/.espressif/tools/mkspiffs/0.2.3/mkspiffs/mkspiffs \
- && chmod +x /root/.espressif/tools/mkspiffs/0.2.3/mkspiffs/mkspiffs \
- && rm -rf /tmp/mkspiffs.tgz /tmp/mkspiffs-0.2.3-arduino-esp32-linux64
+ARG TARGETARCH
+RUN set -eu; \
+    dest=/root/.espressif/tools/mkspiffs/0.2.3/mkspiffs; \
+    mkdir -p "$dest"; \
+    if [ "$TARGETARCH" = arm64 ]; then \
+      apt-get update; \
+      apt-get install -y --no-install-recommends g++ make; \
+      rm -rf /var/lib/apt/lists/*; \
+      git clone --branch 0.2.3 --depth=1 --recurse-submodules \
+        https://github.com/igrr/mkspiffs.git /tmp/mkspiffs-src; \
+      make -C /tmp/mkspiffs-src -j"$(nproc)" BUILD_CONFIG_NAME=-arduino-esp32 \
+        CPPFLAGS=-DSPIFFS_OBJ_META_LEN=4; \
+      install -m 0755 /tmp/mkspiffs-src/mkspiffs "$dest/mkspiffs"; \
+      rm -rf /tmp/mkspiffs-src; \
+    else \
+      wget -qO /tmp/mkspiffs.tgz \
+        https://github.com/igrr/mkspiffs/releases/download/0.2.3/mkspiffs-0.2.3-arduino-esp32-linux64.tar.gz; \
+      tar -xOzf /tmp/mkspiffs.tgz mkspiffs-0.2.3-arduino-esp32-linux64/mkspiffs > "$dest/mkspiffs"; \
+      chmod +x "$dest/mkspiffs"; \
+      rm /tmp/mkspiffs.tgz; \
+    fi; \
+    "$dest/mkspiffs" --version
 
 
 # ---- Stage 0c: Rust toolchain for the esp-hal build lane ----
@@ -387,8 +424,7 @@ RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
 # esp32-v3-rom*.bin    → boot/app ROM images required by esp32-picsimlab machine
 # esp32c3-rom.bin      → ROM image required by esp32c3-picsimlab machine
 # esp32c6-rom.bin      → ROM image required by esp32c6-picsimlab machine
-#                        (optional in the fetch: an image without it builds,
-#                        only the C6 boards cannot boot)
+#                        (release builds require its known checksum)
 # esp32s3_rev0_rom.bin → ROM image required by esp32s3-picsimlab machine
 # NOTE: ROM files must live in the same directory as the .so (worker passes -L
 #       to QEMU pointing at os.path.dirname(lib_path))
