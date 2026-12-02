@@ -345,6 +345,22 @@ describe('NetlistBuilder — aux supply rails (off-voltage supply pins, B16)', (
     expect(pinNetMap.get('oled:VCC')).toBe('aux_rail_5');
     expect(pinNetMap.get('esp32:VIN')).toBe('aux_rail_5');
   });
+
+  it('XIAO ESP32-C6 BAT- is ground and BAT+ is left to the wired battery', () => {
+    const { pinNetMap } = buildNetlist({
+      components: [{ id: 'r1', metadataId: 'resistor', properties: { value: '10k' } }],
+      wires: [
+        wire('w1', 'xiao', 'BAT+', 'r1', '1'),
+        wire('w2', 'r1', '2', 'xiao', 'BAT-'),
+      ],
+      boards: [boardFromGroup('xiao', 'xiao-esp32c6')],
+      analysis: { kind: 'op' },
+    });
+    expect(pinNetMap.get('xiao:BAT-')).toBe('0');
+    const bat = pinNetMap.get('xiao:BAT+');
+    expect(bat).not.toBe('vcc_rail');
+    expect(bat?.startsWith('aux_rail_')).toBe(false);
+  });
 });
 
 describe('NetlistBuilder — a board names its supply and ground nets (velxio-prod#21)', () => {

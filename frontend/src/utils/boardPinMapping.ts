@@ -141,7 +141,7 @@ export const PI3_BCM_TO_PHYSICAL: Record<number, number> = Object.fromEntries(
  * WirePin (and the ground check in SimulatorCanvas) to skip them silently.
  */
 const POWER_PAD_RE =
-  /^(gnd|vss|vee|3v3|3v|3\.3v|5v|vcc|vdd|vin|vbus|vbat|bat|en|rst|reset|chip_pu)([._]?\d+)?$/i;
+  /^(gnd|vss|vee|3v3|3v|3\.3v|5v|vcc|vdd|vin|vbus|vbat|bat[+-]?|en|rst|reset|chip_pu)([._]?\d+)?$/i;
 
 /**
  * ESP32 DevKit-C GPIO pin names → GPIO numbers, classic ESP32 only.

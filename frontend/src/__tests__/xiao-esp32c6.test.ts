@@ -16,6 +16,7 @@ import {
 } from '../types/board';
 import { toQemuBoardType } from '../simulation/Esp32Bridge';
 import { boardPinToNumber } from '../utils/boardPinMapping';
+import { railOf } from '../simulation/buses/storeResolver';
 import { boardSize } from '../utils/boardGeometry';
 import { exampleProjects } from '../data/examples';
 import { isOnlineOnlyAdSuppressed, ONLINE_ONLY_BOARD_ADS } from '../lib/onlineOnlyBoards';
@@ -95,7 +96,7 @@ describe('XIAO ESP32-C6 pins', () => {
     const info = pinInfoOf();
     const names = info.map((p) => p.name);
     for (const pad of Object.keys(PADS)) expect(names).toContain(pad);
-    for (const rail of ['3V3', 'GND', '5V']) expect(names).toContain(rail);
+    for (const rail of ['3V3', 'GND', '5V', 'BAT+', 'BAT-']) expect(names).toContain(rail);
     for (const p of info) {
       expect(p.x).toBeGreaterThan(0);
       expect(p.x).toBeLessThan(91);
@@ -110,6 +111,29 @@ describe('XIAO ESP32-C6 pins', () => {
     }
     expect(boardPinToNumber(KIND, 'GND')).toBe(-1);
     expect(boardPinToNumber(KIND, '3V3')).toBe(-1);
+    expect(boardPinToNumber(KIND, 'BAT+')).toBe(-1);
+    expect(boardPinToNumber(KIND, 'BAT-')).toBe(-1);
+  });
+
+  it('the battery pads are drawn and the fabric sees BAT- as ground, BAT+ as supply', () => {
+    const el = document.createElement('velxio-esp32');
+    el.setAttribute('board-kind', KIND);
+    document.body.appendChild(el);
+    const drawn = [...el.shadowRoot!.querySelectorAll('[data-pad]')].map((d) =>
+      d.getAttribute('data-pad'),
+    );
+    el.remove();
+    expect(drawn).toEqual(['BAT+', 'BAT-']);
+    expect(railOf('BAT-')).toBe('gnd');
+    expect(railOf('BAT+')).toBe('vcc');
+  });
+
+  it('other XIAO boards gain no battery pads', () => {
+    const el = document.createElement('velxio-esp32');
+    el.setAttribute('board-kind', 'xiao-esp32-c3');
+    document.body.appendChild(el);
+    expect(el.shadowRoot!.querySelectorAll('[data-pad]').length).toBe(0);
+    el.remove();
   });
 });
 

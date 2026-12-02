@@ -310,8 +310,17 @@ const PINS_XIAO_ESP32_C3 = PINS_XIAO_ESP32_S3;
 
 // Seeed XIAO ESP32-C6: same 21 x 17.8 mm XIAO footprint and D0-D10/3V3/GND/5V
 // pad order as the C3 / S3, so the pin tips are identical (the GPIO behind
-// each D-name differs; see boardPinMapping).
-const PINS_XIAO_ESP32_C6 = PINS_XIAO_ESP32_S3;
+// each D-name differs; see boardPinMapping). Plus the LiPo pads BAT+ / BAT-:
+// on the real board they sit on the underside, here they are drawn on the
+// front (dashed = back-side pad, see XIAO_C6_BAT_PADS) so they can be wired.
+const XIAO_C6_BAT_PADS: ExtraPad[] = [
+  { name: 'BAT+', x: 38, y: 109, label: '+' },
+  { name: 'BAT-', x: 53, y: 109, label: '−' },
+];
+const PINS_XIAO_ESP32_C6 = [
+  ...PINS_XIAO_ESP32_S3,
+  ...XIAO_C6_BAT_PADS.map(({ name, x, y }) => ({ name, x, y })),
+];
 
 // Aitewinrobot ESP32-C3 SuperMini: 18.0 mm × 24.576 mm → 90 × 123 px
 // Left col: x = 1.46 mm → 7 px  |  Right col: x = 16.70 mm → 84 px
@@ -461,11 +470,20 @@ export type OnboardLedVisual = boolean | { r: number; g: number; b: number };
 
 // ─── Board config by variant ──────────────────────────────────────────────────
 
+/** A pad the board picture does not draw (a back-side pad), drawn over it. */
+interface ExtraPad {
+  name: string;
+  x: number;
+  y: number;
+  label: string;
+}
+
 interface BoardConfig {
   svgUrl: string;
   w: number;
   h: number;
   pins: { name: string; x: number; y: number }[];
+  extraPads?: ExtraPad[];
 }
 
 const BOARD_CONFIGS: Record<string, BoardConfig> = {
@@ -488,7 +506,13 @@ const BOARD_CONFIGS: Record<string, BoardConfig> = {
     pins: PINS_ARDUINO_NANO_ESP32,
   },
   'xiao-esp32-c3': { svgUrl: xiaoEsp32C3SvgUrl, w: 91, h: 117, pins: PINS_XIAO_ESP32_C3 },
-  'xiao-esp32c6': { svgUrl: xiaoEsp32C6SvgUrl, w: 91, h: 117, pins: PINS_XIAO_ESP32_C6 },
+  'xiao-esp32c6': {
+    svgUrl: xiaoEsp32C6SvgUrl,
+    w: 91,
+    h: 117,
+    pins: PINS_XIAO_ESP32_C6,
+    extraPads: XIAO_C6_BAT_PADS,
+  },
   'aitewinrobot-esp32c3-supermini': {
     svgUrl: aitewinC3SvgUrl,
     w: 90,
@@ -584,6 +608,21 @@ class Esp32Element extends HTMLElement {
           `opacity:0;transition:opacity 40ms linear;pointer-events:none;"></div>`,
       )
       .join('');
+    // Back-side pads: a gold pad with a dashed outline (it is on the other
+    // face) and its polarity beside it. Clicks go to the canvas pin overlay.
+    const PAD = 6;
+    const padDivs = (this.config.extraPads ?? [])
+      .map(
+        (p) =>
+          `<div data-pad="${p.name}" title="${p.name} (back side)" style="position:absolute;` +
+          `left:${p.x - PAD / 2}px;top:${p.y - PAD / 2}px;width:${PAD}px;height:${PAD}px;` +
+          `box-sizing:border-box;border-radius:1px;background:#d4a640;` +
+          `outline:1px dashed #fff3c4;outline-offset:1px;pointer-events:none;"></div>` +
+          `<div style="position:absolute;left:${p.x - 4}px;top:${p.y - PAD / 2 - 9}px;` +
+          `width:8px;text-align:center;font:bold 7px/7px sans-serif;color:#fff3c4;` +
+          `pointer-events:none;">${p.label}</div>`,
+      )
+      .join('');
     this.shadowRoot.innerHTML = `
       <style>
         :host { display: inline-block; line-height: 0; position: relative; }
@@ -596,6 +635,7 @@ class Esp32Element extends HTMLElement {
         draggable="false"
         alt="ESP32 board"
       />
+      ${padDivs}
       ${ledDivs}
     `;
     // A re-render (board-kind change) rebuilds the dots dark; put back what
