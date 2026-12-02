@@ -12,8 +12,13 @@
  *   start / stop / reset               simulationState
  *   serialInput / setApiBase           command (run/compile/stop), log, error
  *
- * Not included: Monaco, routing, accounts, the header/menu bar, the example
- * gallery. Source files live in the VS Code workspace and are compiled by the
+ * The same bundle runs in three hosts (window.__VELXIO_WEBVIEW_MODE__):
+ * 'panel' (side panel for a folder project), 'vlx' (the .vlx custom editor:
+ * setProject / projectEdit keep the canvas and the document in step, see
+ * projectSync.ts) and 'diagram' (diagram.json custom editor, view only).
+ *
+ * Not included: Monaco, routing, accounts, the header/menu bar. Source files
+ * live in the VS Code workspace (or the .vlx) and are compiled by the
  * extension against the local backend; the webview only simulates.
  */
 
@@ -47,9 +52,20 @@ import {
   sendLog,
   sendSerialOutput,
   sendSimulationState,
+  sendProjectEdit,
+  sendResponse,
+  webviewMode,
   type ToWebviewMessage,
   type WorkspaceFileMessage,
 } from './bridge';
+import {
+  checkForEdit,
+  currentPayload,
+  currentWokwiExport,
+  loadExampleById,
+  loadProjectText,
+  startProjectTracking,
+} from './projectSync';
 
 // No overlay is coming in this build: the board registry is final now.
 markProBoardsSettled();
@@ -187,6 +203,8 @@ function App() {
   const activeId = useSimulatorStore((s) => s.activeBoardId);
   const [status, setStatus] = useState<Status>({ kind: 'idle', text: 'Waiting for VS Code…' });
   const [serialOpen, setSerialOpen] = useState(true);
+  const [title, setTitle] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
   const loaded = useRef(false);
 
   const activeBoard = boards.find((b) => b.id === activeId) ?? boards[0];
@@ -217,6 +235,53 @@ function App() {
         case 'setFiles':
           if (msg.files.length > 0) useEditorStore.getState().loadFiles(msg.files);
           break;
+        case 'setNote':
+          setNote(msg.note);
+          break;
+        case 'setProject': {
+          let parsed: { velxioExample?: unknown } | null = null;
+          try { parsed = JSON.parse(msg.text) as { velxioExample?: unknown }; } catch { /* reported below */ }
+          if (parsed && typeof parsed.velxioExample === 'string') {
+            setStatus({ kind: 'busy', text: 'Loading example…' });
+            setTitle(await loadExampleById(parsed.velxioExample));
+            setStatus({ kind: 'idle', text: 'Example loaded' });
+            break;
+          }
+          try {
+            const payload = await loadProjectText(msg.text);
+            setTitle(payload.name ?? null);
+            setStatus({ kind: 'idle', text: 'Project loaded' });
+          } catch (err) {
+            // A half-typed edit in the text editor: keep the last good canvas.
+            const text = err instanceof Error ? err.message : String(err);
+            setStatus({ kind: 'error', text: `Cannot show this file: ${text}` });
+            sendLog('warn', `[vlx] ${text}`);
+          }
+          break;
+        }
+        case 'testMove': {
+          // Integration tests only: what a drag of the first part ends with
+          // (a pointer event, then the recorded move).
+          if (!(window as unknown as { __VELXIO_TEST_HOOKS__?: boolean }).__VELXIO_TEST_HOOKS__) break;
+          const c = sim().components[0];
+          if (!c) break;
+          window.dispatchEvent(new Event('pointerdown'));
+          const to = { x: c.x + msg.dx, y: c.y + msg.dy };
+          // A drag moves the part live, then records the move for undo.
+          sim().updateComponent(c.id, to);
+          sim().updateWirePositions(c.id);
+          sim().recordMove(c.id, { x: c.x, y: c.y }, to);
+          break;
+        }
+        case 'request': {
+          try {
+            const data = msg.op === 'vlxPayload' ? currentPayload() : currentWokwiExport();
+            sendResponse(msg.id, true, data);
+          } catch (err) {
+            sendResponse(msg.id, false, undefined, err instanceof Error ? err.message : String(err));
+          }
+          break;
+        }
         case 'compileStatus':
           setStatus({
             kind: msg.state === 'compiling' ? 'busy' : msg.state === 'success' ? 'ok' : 'error',
@@ -289,6 +354,7 @@ function App() {
     const off = onMessage((m) => {
       chain = chain.then(() => handle(m));
     });
+    if (webviewMode === 'vlx') startProjectTracking(sendProjectEdit);
     notifyReady();
     return off;
   }, [handle]);
@@ -306,8 +372,17 @@ function App() {
     <div className="vx-root">
       <div className="vx-toolbar">
         <span className="vx-brand">Velxio</span>
+        {title && <span className="vx-title" title={title}>{title}</span>}
         <span className="vx-board">{activeBoard ? activeBoard.boardKind : 'no board'}</span>
-        <button className="vx-btn vx-run" onClick={() => requestCommand('run')} title="Compile and run (Velxio: Run Simulation)">
+        <button
+          className="vx-btn vx-run"
+          onClick={() => {
+            // Flush a pending canvas edit first so the build sees it.
+            if (webviewMode === 'vlx') checkForEdit();
+            requestCommand('run');
+          }}
+          title="Compile and run (Velxio: Run Simulation)"
+        >
           ▶ Run
         </button>
         <button className="vx-btn" onClick={stop} disabled={!running} title="Stop the simulation">
@@ -321,6 +396,7 @@ function App() {
         </button>
         <span className={`vx-status vx-status--${status.kind}`}>{running ? 'Running' : status.text}</span>
       </div>
+      {note && <div className="vx-note">{note}</div>}
       <div className="vx-canvas">
         <SimulatorCanvas />
       </div>

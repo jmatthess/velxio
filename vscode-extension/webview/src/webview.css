@@ -43,6 +43,23 @@ body {
   margin-right: 6px;
 }
 
+.vx-title {
+  font-weight: 600;
+  max-width: 28ch;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vx-note {
+  flex: none;
+  padding: 4px 10px;
+  font: 12px var(--vscode-font-family, system-ui, sans-serif);
+  background: var(--vscode-editorInfo-background, rgba(55, 148, 255, 0.12));
+  color: var(--vscode-editorInfo-foreground, inherit);
+  border-bottom: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+}
+
 .vx-btn {
   font: inherit;
   padding: 3px 10px;
