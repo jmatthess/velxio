@@ -609,6 +609,16 @@ so on the serial monitor.
 | 98580369 + docs/qemu-patches 0001-0050, `libqemu-xtensa.so` | `94efb296aa73fabfaf0abc51751ce66daa7f630e2d49da1ecc3c514d458a3976` |
 | 98580369 + docs/qemu-patches 0001-0050, `libqemu-riscv32.so` | `56c459a8897eb69089f6bcbe6356c5f7b58d56459866313bf40b6fd7ffff8ba2` |
 
+The ubuntu:24.04 build needs glibc 2.38, like 1.2.10 itself: right for the
+Docker image, but the WSL backend of the VS Code extension runs on Ubuntu
+22.04 (glibc 2.35) and cannot load it. For WSL, build the same tree natively
+there (section 7's steps on 98580369 with every patch); that build needs glibc
+2.34 and gave `f427b6677c044e0480df16e8524d60e31eda378ee24a7ffd115ec7056a7a8c78`
+(xtensa) and `4b400e0aea83a8287d6da1d5abc469a58ad873b839f7e2b914f33d9a520d1cf6`
+(riscv32). Copy them to `~/.velxio/qemu/`. Through a WSL backend, the S3 and C6
+Rust templates compile, greet, blink and take a button interrupt on them
+(`scripts/check-rust-runtime.py`, S3 leg).
+
 As in section 7 the hashes do not reproduce elsewhere; compare interfaces.
 The unmodified 98580369 build has the same `nm -D` symbol set, `NEEDED` list,
 glibc floor and `-M help` as 1.2.10, and gives the same pass/fail/xfail/skip
