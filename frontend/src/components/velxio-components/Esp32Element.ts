@@ -312,15 +312,17 @@ const PINS_XIAO_ESP32_C3 = PINS_XIAO_ESP32_S3;
 // pad order as the C3 / S3, so the pin tips are identical (the GPIO behind
 // each D-name differs; see boardPinMapping). Plus the LiPo pads BAT+ / BAT-:
 // on the real board they sit on the underside, here they are drawn on the
-// front (dashed = back-side pad, see XIAO_C6_BAT_PADS) so they can be wired.
-const XIAO_C6_BAT_PADS: ExtraPad[] = [
+// front (dashed = back-side pad, see XIAO_BAT_PADS) so they can be wired.
+// The XIAO ESP32-S3 has the same two pads under the board.
+const XIAO_BAT_PADS: ExtraPad[] = [
   { name: 'BAT+', x: 38, y: 109, label: '+' },
   { name: 'BAT-', x: 53, y: 109, label: '−' },
 ];
-const PINS_XIAO_ESP32_C6 = [
-  ...PINS_XIAO_ESP32_S3,
-  ...XIAO_C6_BAT_PADS.map(({ name, x, y }) => ({ name, x, y })),
-];
+const XIAO_BAT_PINS = XIAO_BAT_PADS.map(({ name, x, y }) => ({ name, x, y }));
+const PINS_XIAO_ESP32_C6 = [...PINS_XIAO_ESP32_S3, ...XIAO_BAT_PINS];
+// The XIAO ESP32-S3 entry: its edge pads (PINS_XIAO_ESP32_S3, shared with the
+// C3, which keeps no battery pads) plus the underside BAT+ / BAT-.
+const PINS_XIAO_ESP32_S3_WITH_BAT = [...PINS_XIAO_ESP32_S3, ...XIAO_BAT_PINS];
 
 // Aitewinrobot ESP32-C3 SuperMini: 18.0 mm × 24.576 mm → 90 × 123 px
 // Left col: x = 1.46 mm → 7 px  |  Right col: x = 16.70 mm → 84 px
@@ -498,7 +500,13 @@ const BOARD_CONFIGS: Record<string, BoardConfig> = {
   },
   'esp32-cam': { svgUrl: esp32CamSvgUrl, w: 136, h: 202, pins: PINS_ESP32_CAM },
   'wemos-lolin32-lite': { svgUrl: wemosLolin32SvgUrl, w: 128, h: 250, pins: PINS_WEMOS_LOLIN32 },
-  'xiao-esp32-s3': { svgUrl: xiaoEsp32S3SvgUrl, w: 91, h: 117, pins: PINS_XIAO_ESP32_S3 },
+  'xiao-esp32-s3': {
+    svgUrl: xiaoEsp32S3SvgUrl,
+    w: 91,
+    h: 117,
+    pins: PINS_XIAO_ESP32_S3_WITH_BAT,
+    extraPads: XIAO_BAT_PADS,
+  },
   'arduino-nano-esp32': {
     svgUrl: arduinoNanoEsp32SvgUrl,
     w: 217,
@@ -511,7 +519,7 @@ const BOARD_CONFIGS: Record<string, BoardConfig> = {
     w: 91,
     h: 117,
     pins: PINS_XIAO_ESP32_C6,
-    extraPads: XIAO_C6_BAT_PADS,
+    extraPads: XIAO_BAT_PADS,
   },
   'aitewinrobot-esp32c3-supermini': {
     svgUrl: aitewinC3SvgUrl,
