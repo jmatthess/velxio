@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
+import { ProjectConfig } from './ProjectConfig';
+import { RUST_BOARDS } from './types';
 
 export async function exportRustProject(): Promise<void> {
   const activeFile = vscode.window.activeTextEditor?.document.uri;
@@ -20,7 +22,9 @@ export async function exportRustProject(): Promise<void> {
 
     const files = await readRustFiles(folder.uri);
 
-    const board = 'xiao-esp32c6';
+    // velxio.toml's board when it is a Rust board (C6, C3 or S3), else the C6.
+    const configured = new ProjectConfig(folder.uri.fsPath).getBoard();
+    const board = RUST_BOARDS.has(configured) ? configured : 'xiao-esp32c6';
     const group = `group-${board}`;
     const project = {
       format: 'velxio-project',

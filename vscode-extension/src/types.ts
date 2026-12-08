@@ -13,6 +13,7 @@ export type BoardKind =
   | 'esp32-c3'
   | 'xiao-esp32-c3'
   | 'xiao-esp32c6'
+  | 'xiao-esp32-s3'
   | 'attiny85';
 
 export type LanguageMode = 'arduino' | 'micropython' | 'rust';
@@ -106,6 +107,7 @@ export const BOARD_LABELS: Record<BoardKind, string> = {
   'esp32-c3': 'ESP32-C3 DevKit',
   'xiao-esp32-c3': 'Seeed XIAO ESP32-C3',
   'xiao-esp32c6': 'Seeed XIAO ESP32-C6',
+  'xiao-esp32-s3': 'Seeed XIAO ESP32-S3',
   'attiny85': 'ATtiny85',
 };
 
@@ -121,6 +123,7 @@ export const BOARD_FQBN: Record<BoardKind, string> = {
   'esp32-c3': 'esp32:esp32:esp32c3',
   'xiao-esp32-c3': 'esp32:esp32:XIAO_ESP32C3',
   'xiao-esp32c6': 'esp32:esp32:XIAO_ESP32C6',
+  'xiao-esp32-s3': 'esp32:esp32:XIAO_ESP32S3',
   'attiny85': 'ATTinyCore:avr:attinyx5:chip=85,clock=internal16mhz',
 };
 
@@ -130,4 +133,6 @@ export function isEsp32Board(board: BoardKind): boolean {
 }
 
 /** Boards the Rust (esp-hal) lane can build for. */
-export const RUST_BOARDS: ReadonlySet<BoardKind> = new Set<BoardKind>(['xiao-esp32c6', 'esp32-c3', 'xiao-esp32-c3']);
+export const RUST_BOARDS: ReadonlySet<BoardKind> = new Set<BoardKind>([
+  'xiao-esp32c6', 'esp32-c3', 'xiao-esp32-c3', 'xiao-esp32-s3', 'esp32-s3',
+]);

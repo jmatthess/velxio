@@ -1693,7 +1693,7 @@ def _elf_slots() -> asyncio.Semaphore:
 
 @router.post("/elf-to-image", response_model=ElfToImageResponse, dependencies=JSON_WRITE)
 async def elf_to_image(request: ElfToImageRequest):
-    """Turn an uploaded ESP32-C3/C6 ELF into a merged flash image.
+    """Turn an uploaded ESP32-C3/C6/S3 ELF into a merged flash image.
 
     The Wokwi-style local workflow: build with cargo yourself, load the ELF.
     `espflash save-image --merge` adds the bootloader and partition table the
@@ -1709,19 +1709,29 @@ async def elf_to_image(request: ElfToImageRequest):
         raise HTTPException(status_code=422, detail="elf_base64 is not valid base64")
     if len(data) > rust_compiler_module.MAX_ELF_BYTES:
         raise HTTPException(status_code=413, detail="ELF is larger than 16 MB")
-    problem = rust_compiler_module.check_riscv_elf(data)
+    problem = rust_compiler_module.check_esp_elf(data)
     if problem:
         raise HTTPException(status_code=422, detail=problem)
 
     chip = (request.chip or "").strip().lower() or None
     if chip is None and request.board_fqbn:
         chip = rust_compiler_module.chip_for_board(request.board_fqbn)
-    chip = chip or "esp32c3"
+    if chip is None:
+        # The old default, for RISC-V ELFs only: an Xtensa ELF names its chip.
+        if rust_compiler_module.elf_machine(data) != 243:
+            raise HTTPException(
+                status_code=422,
+                detail="an Xtensa ELF needs chip (esp32s3) or an ESP32-S3 board_fqbn",
+            )
+        chip = "esp32c3"
     if chip not in rust_compiler_module.RUST_CHIPS:
         raise HTTPException(
             status_code=422,
-            detail=f"chip {chip!r} is not supported; use esp32c3 or esp32c6",
+            detail=f"chip {chip!r} is not supported; use esp32c3, esp32c6 or esp32s3",
         )
+    problem = rust_compiler_module.check_esp_elf(data, chip)
+    if problem:
+        raise HTTPException(status_code=422, detail=problem)
     slots = _elf_slots()
     try:
         await asyncio.wait_for(slots.acquire(), timeout=_ELF_TO_IMAGE_WAIT_S)

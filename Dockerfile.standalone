@@ -71,6 +71,13 @@ ARG QEMU_ASSETS_REV=xtensa-1.2.10
 ARG QEMU_RISCV32_SHA256_AMD64
 ARG QEMU_RISCV32_SHA256_ARM64
 ARG QEMU_REQUIRE_C6=0
+# Optional, like the RISC-V pair: pin libqemu-xtensa (the single-tree build of
+# docs/qemu-patches, docs/BUILD-QEMU.md section 8), and with QEMU_REQUIRE_S3=1
+# fail unless it exports velxio_cap_s3 (the S3 Rust lane needs revision 5; the
+# worker reads the value and warns below it).
+ARG QEMU_XTENSA_SHA256_AMD64
+ARG QEMU_XTENSA_SHA256_ARM64
+ARG QEMU_REQUIRE_S3=0
 # Download arch-specific .so and arch-independent ROM files.
 # The gated endpoint serves the same byte-for-byte content as the legacy
 # GitHub Release path; asset paths just drop the .so extension since the
@@ -79,8 +86,8 @@ RUN --mount=type=secret,id=VELXIO_LICENSE_KEY \
     license_key="$(cat /run/secrets/VELXIO_LICENSE_KEY 2>/dev/null || true)" \
  && echo "[qemu-provider] assets rev ${QEMU_ASSETS_REV}" && cd /qemu \
  && case "$TARGETARCH" in \
-      amd64) expected_machine="Advanced Micro Devices X86-64"; riscv_sha="${QEMU_RISCV32_SHA256_AMD64:-}" ;; \
-      arm64) expected_machine="AArch64"; riscv_sha="${QEMU_RISCV32_SHA256_ARM64:-}" ;; \
+      amd64) expected_machine="Advanced Micro Devices X86-64"; riscv_sha="${QEMU_RISCV32_SHA256_AMD64:-}"; xtensa_sha="${QEMU_XTENSA_SHA256_AMD64:-}" ;; \
+      arm64) expected_machine="AArch64"; riscv_sha="${QEMU_RISCV32_SHA256_ARM64:-}"; xtensa_sha="${QEMU_XTENSA_SHA256_ARM64:-}" ;; \
       *) echo "ERROR: unsupported QEMU target architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac \
  && for base in libqemu-xtensa libqemu-riscv32; do \
@@ -104,6 +111,13 @@ RUN --mount=type=secret,id=VELXIO_LICENSE_KEY \
     done \
  && if [ -n "$riscv_sha" ]; then \
       printf '%s  libqemu-riscv32.so\n' "$riscv_sha" | sha256sum --check --strict ; \
+    fi \
+ && if [ -n "$xtensa_sha" ]; then \
+      printf '%s  libqemu-xtensa.so\n' "$xtensa_sha" | sha256sum --check --strict ; \
+    fi \
+ && if [ "$QEMU_REQUIRE_S3" = 1 ]; then \
+      nm -D --defined-only libqemu-xtensa.so | grep -qw velxio_cap_s3 \
+        || { echo "ERROR: libqemu-xtensa.so lacks velxio_cap_s3 (QEMU_REQUIRE_S3=1)" >&2 ; exit 1 ; } ; \
     fi \
  && for f in esp32-v3-rom.bin esp32-v3-rom-app.bin esp32c3-rom.bin esp32s3_rev0_rom.bin; do \
       asset="${f%.bin}" ; \
@@ -168,6 +182,16 @@ RUN ./install.sh esp32,esp32s3,esp32c3,esp32c6
 # Clean up large unnecessary files to reduce image size
 RUN rm -rf .git docs examples \
     && find /root/.espressif -name '*.tar.*' -delete 2>/dev/null || true
+
+# The Xtensa GCC also links Rust for the ESP32-S3 (rust-builder below), which
+# runs as the unprivileged build user and cannot enter /root. Keep the one
+# copy at /opt/xtensa-esp-elf and leave a symlink where IDF looks for it, so
+# the image carries it once.
+RUN set -eu; \
+    d="$(ls -d /root/.espressif/tools/xtensa-esp-elf/*/xtensa-esp-elf)"; \
+    mv "$d" /opt/xtensa-esp-elf; \
+    ln -s /opt/xtensa-esp-elf "$d"; \
+    "$d/bin/xtensa-esp32s3-elf-gcc" --version | head -n1
 
 # Arduino-as-component (3.x core, IDF 5.5 based) for full Arduino API support
 RUN git clone --branch 3.3.10 --depth=1 --recursive --shallow-submodules \
@@ -264,6 +288,40 @@ RUN set -eu; \
     /root/.cargo/bin/rustup target list --installed --toolchain "${RUST_TOOLCHAIN}"; \
     /root/.cargo/bin/espflash --version | grep -F "${ESPFLASH_VERSION}"; \
     rm -rf /root/.rustup/downloads /root/.rustup/tmp /root/.cargo/registry
+
+# ESP32-S3 (Xtensa): Espressif's Rust fork, the rustup toolchain `esp`,
+# installed the way espup does (rust + rust-src into toolchains/esp). Pinned
+# like the stable above; the sha256s are the GitHub release asset digests.
+# It has no prebuilt Xtensa core, so the backend builds core/alloc from
+# rust-src (build-std). RUST_XTENSA=0 leaves it out (about +750 MB); the S3
+# Rust lane then reports the toolchain missing.
+ARG RUST_XTENSA=1
+ARG ESP_RUST_VERSION=1.97.0.0
+ARG ESP_RUST_SHA256_AMD64=a99bfee69221e9ff6d86388f6811ee688cd405e6a0400a3cd1784e8d463e9d99
+ARG ESP_RUST_SHA256_ARM64=dc6efa8906849608497c2ffb3d6a9466588835a79b5e8886c229de133640945c
+ARG ESP_RUST_SRC_SHA256=568d688b9f8f332ec4d04657544fad23e99ce11e9e6cf5835979e68a28c68b73
+RUN set -eu; \
+    if [ "$RUST_XTENSA" != "1" ]; then echo "[rust] Xtensa toolchain skipped"; exit 0; fi; \
+    apt-get update && apt-get install -y --no-install-recommends xz-utils; \
+    rm -rf /var/lib/apt/lists/*; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) host=x86_64-unknown-linux-gnu; sha="$ESP_RUST_SHA256_AMD64" ;; \
+      arm64) host=aarch64-unknown-linux-gnu; sha="$ESP_RUST_SHA256_ARM64" ;; \
+    esac; \
+    base="https://github.com/esp-rs/rust-build/releases/download/v${ESP_RUST_VERSION}"; \
+    dest=/root/.rustup/toolchains/esp; \
+    mkdir -p /tmp/esp && cd /tmp/esp; \
+    curl -fsSL -o rust.tar.xz "$base/rust-${ESP_RUST_VERSION}-${host}.tar.xz"; \
+    echo "${sha}  rust.tar.xz" | sha256sum -c -; \
+    curl -fsSL -o src.tar.xz "$base/rust-src-${ESP_RUST_VERSION}.tar.xz"; \
+    echo "${ESP_RUST_SRC_SHA256}  src.tar.xz" | sha256sum -c -; \
+    mkdir r s; tar xJf rust.tar.xz -C r; tar xJf src.tar.xz -C s; \
+    ./r/rust-nightly-${host}/install.sh --destdir="$dest" --prefix='' \
+      --without=rust-docs-json-preview,rust-docs --disable-ldconfig; \
+    ./s/rust-src-nightly/install.sh --destdir="$dest" --prefix='' --disable-ldconfig; \
+    cd / && rm -rf /tmp/esp; \
+    /root/.cargo/bin/rustc +esp --version; \
+    /root/.cargo/bin/rustc +esp --print target-list | grep -qx xtensa-esp32s3-none-elf
 
 
 # ---- Stage 1: Build frontend and third-party ----
@@ -441,6 +499,7 @@ ENV QEMU_RISCV32_LIB=/app/lib/libqemu-riscv32.so
 # Copied from espidf-builder stage: IDF framework + cross-compiler toolchains
 COPY --from=espidf-builder /opt/esp-idf-v5 /opt/esp-idf-v5
 COPY --from=espidf-builder /root/.espressif /root/.espressif
+COPY --from=espidf-builder /opt/xtensa-esp-elf /opt/xtensa-esp-elf
 COPY --from=espidf-builder /opt/arduino-esp32-3 /opt/arduino-esp32-3
 
 # Legacy-path symlinks: espidf_compiler hardcodes /opt/esp-idf (version
@@ -531,7 +590,9 @@ ENV RUSTUP_HOME=/opt/rust/rustup
 ENV CARGO_HOME=/var/cache/cargo
 ENV VELXIO_CARGO_BIN=/opt/rust/cargo/bin
 ENV VELXIO_RUST_BUILD_USER=velxio-build
-RUN chmod -R a+rX,go-w /opt/rust \
+# The ESP32-S3 Rust lane links with the IDF Xtensa GCC (moved out of /root above).
+ENV VELXIO_XTENSA_GCC_BIN=/opt/xtensa-esp-elf/bin
+RUN chmod -R a+rX,go-w /opt/rust /opt/xtensa-esp-elf \
     && useradd --system --user-group --create-home --home-dir /home/velxio-build \
        --shell /usr/sbin/nologin velxio-build \
     && mkdir -p /var/cache/cargo \

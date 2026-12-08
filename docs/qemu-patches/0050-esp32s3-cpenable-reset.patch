@@ -1,0 +1,82 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32 and libqemu-xtensa). QEMU and these
+changes are licensed under the GNU GPL version 2 or (at your option) any later
+version; see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive plus docs/qemu-patches/0001-0049.
+Origin: Velxio (this repository)
+Author: Velxio local patch
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 8)
+
+Subject: esp32s3: core reset sets CPENABLE to 0xff like the silicon
+
+ESP32-S3 core reset sets CPENABLE to 0xff, as the silicon does (Espressif's
+QEMU records the same measurement). The generic Xtensa system reset leaves it
+0, so xtensa-lx-rt's interrupt entry (`rur.fcr` with float-save-restore)
+raised Coprocessor0Disabled inside the handler and looped in double
+exceptions. IDF/FreeRTOS sets CPENABLE per task as before. The classic ESP32
+machine is unchanged. velxio_cap_s3 = 5.
+
+diff --git a/hw/xtensa/esp32_picsimlab.c b/hw/xtensa/esp32_picsimlab.c
+index 5fd5880..ed3b910 100644
+--- a/hw/xtensa/esp32_picsimlab.c
++++ b/hw/xtensa/esp32_picsimlab.c
+@@ -1477,10 +1477,11 @@ type_init(esp32_machine_type_init);
+  * velxio_cap_s3: revision of the ESP32-S3 model. 1 = marker only, no change
+  * from 1.2.10; 2 adds the I2C analog master (esp-hal PLL bring-up); 3 ORs
+  * shared interrupt lines and adds INTR_STATUS_0..3 (esp-hal dispatch); 4
+- * latches GPIO_STATUS like the hardware (esp-hal GPIO handlers). See
++ * latches GPIO_STATUS like the hardware (esp-hal GPIO handlers); 5 resets
++ * CPENABLE to 0xff like the silicon (xtensa-lx-rt float save). See
+  * docs/BUILD-QEMU.md section 8. */
+ __attribute__((used, visibility("default")))
+ const int velxio_cap_xtensa = 1;
+ 
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_s3 = 4;
++const int velxio_cap_s3 = 5;
+diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
+index 1edd8c8..a332f4a 100644
+--- a/hw/xtensa/esp32s3.c
++++ b/hw/xtensa/esp32s3.c
+@@ -206,6 +206,17 @@ static void esp32s3_cpu_reset(void* opaque, int n, int level)
+     }
+ }
+ 
++/* Velxio: the silicon resets CPENABLE to 0xff on both cores; the generic
++ * Xtensa system-mode reset leaves it 0, so the first FP access (xtensa-lx-rt
++ * save_context: rur.fcr) raised Coprocessor0Disabled inside the level-1
++ * handler and looped in double exceptions. IDF/FreeRTOS manages CPENABLE
++ * per task itself, as it does on hardware. */
++static void esp32s3_core_reset(XtensaCPU *cpu)
++{
++    cpu_reset(CPU(cpu));
++    cpu->env.sregs[CPENABLE] = 0xff;
++}
++
+ static void esp32s3_soc_reset(DeviceState *dev)
+ {
+     Esp32s3SocState *s = ESP32S3_SOC(dev);
+@@ -221,12 +232,12 @@ static void esp32s3_soc_reset(DeviceState *dev)
+     if (s->requested_reset & ESP32S3_SOC_RESET_PROCPU) {
+         xtensa_select_static_vectors(&s->cpu[0].env, s->rtc_cntl.stat_vector_sel[0]);
+         remove_cpu_watchpoints(&s->cpu[0]);
+-        cpu_reset(CPU(&s->cpu[0]));
++        esp32s3_core_reset(&s->cpu[0]);
+     }
+     if (s->requested_reset & ESP32S3_SOC_RESET_APPCPU && (ESP32S3_CPU_COUNT > 1)) {
+         xtensa_select_static_vectors(&s->cpu[1].env, s->rtc_cntl.stat_vector_sel[1]);
+         remove_cpu_watchpoints(&s->cpu[1]);
+-        cpu_reset(CPU(&s->cpu[1]));
++        esp32s3_core_reset(&s->cpu[1]);
+     }
+     s->requested_reset = 0;
+ }
+@@ -897,7 +908,7 @@ static void esp32s3_machine_init(MachineState *machine)
+     /* Need MMU initialized prior to ELF loading,
+      * so that ELF gets loaded into virtual addresses
+      */
+-    cpu_reset(CPU(&ss->cpu[0]));
++    esp32s3_core_reset(&ss->cpu[0]);
+ 
+     const char *load_elf_filename = NULL;
+     if (machine->firmware) {

@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 # Bump when the seed template (services/rust-template) or anything else that
 # changes what a given request builds to changes. It is folded into the
 # compile route's toolchain epoch, so cached artifacts are invalidated.
-RUST_TEMPLATE_VERSION = "2026-11-13.1"
+RUST_TEMPLATE_VERSION = "2026-12-08.1"
 
 # Pinned toolchain (PHASE0.md). Every cargo / rustup subprocess carries it,
 # otherwise a project's rust-toolchain.toml makes the rustup proxy
@@ -51,11 +51,26 @@ RUST_TEMPLATE_VERSION = "2026-11-13.1"
 # test_rust_build_isolation.ToolchainVersionTests keeps them in step.
 RUST_TOOLCHAIN = "1.99.1"
 
-# chip -> (target triple, espflash --chip)
-RUST_CHIPS: dict[str, dict[str, str]] = {
-    "esp32c3": {"triple": "riscv32imc-unknown-none-elf", "espflash_chip": "esp32c3"},
-    "esp32c6": {"triple": "riscv32imac-unknown-none-elf", "espflash_chip": "esp32c6"},
+# Xtensa (ESP32-S3) needs Espressif's Rust fork: esp-rs/rust-build, installed
+# as the rustup toolchain named `esp` (the espup layout). Pinned like
+# RUST_TOOLCHAIN; Dockerfile.standalone (ARG ESP_RUST_VERSION) carries the
+# same version and ToolchainVersionTests keeps them in step. It links through
+# Espressif's xtensa-esp-elf GCC, found on PATH or in _XTENSA_GCC_BIN.
+ESP_RUST_TOOLCHAIN = "esp"
+ESP_RUST_VERSION = "1.97.0.0"
+
+# chip -> target triple, espflash --chip, rustup toolchain, ELF e_machine
+RUST_CHIPS: dict[str, dict[str, Any]] = {
+    "esp32c3": {"triple": "riscv32imc-unknown-none-elf", "espflash_chip": "esp32c3",
+                "toolchain": RUST_TOOLCHAIN, "e_machine": 243},
+    "esp32c6": {"triple": "riscv32imac-unknown-none-elf", "espflash_chip": "esp32c6",
+                "toolchain": RUST_TOOLCHAIN, "e_machine": 243},
+    "esp32s3": {"triple": "xtensa-esp32s3-none-elf", "espflash_chip": "esp32s3",
+                "toolchain": ESP_RUST_TOOLCHAIN, "e_machine": 94,
+                "linker": "xtensa-esp32s3-elf-gcc"},
 }
+
+_E_MACHINE_NAMES = {243: "RISC-V", 94: "Xtensa"}
 
 # Every chip feature esp-hal knows, so a project for an unsupported chip is
 # named in the mismatch error rather than reported as "no chip".
@@ -325,10 +340,31 @@ def _user_kwargs(user: Optional[BuildUser]) -> dict[str, Any]:
     return {"user": user.uid, "group": user.gid, "extra_groups": []}
 
 
+def _xtensa_gcc_bin() -> str:
+    # Readable by the build user, unlike the ESP-IDF copy under /root/.espressif.
+    return os.environ.get("VELXIO_XTENSA_GCC_BIN", "/opt/xtensa-esp-elf/bin")
+
+
 def _search_path() -> str:
     path = os.environ.get("PATH", "")
     extra = _cargo_bin_dir()
+    gcc = _xtensa_gcc_bin()
+    if os.path.isdir(gcc):
+        extra = f"{extra}{os.pathsep}{gcc}"
     return f"{path}{os.pathsep}{extra}" if path else extra
+
+
+def toolchain_present_for(chip: str) -> bool:
+    """The chip's rustup toolchain (and, for Xtensa, its GCC linker) is installed."""
+    spec = RUST_CHIPS.get(chip)
+    if spec is None:
+        return False
+    if spec["toolchain"] == RUST_TOOLCHAIN:
+        return True          # the pinned toolchain is the image's default
+    home = _rustup_home()
+    if not home or not os.path.isdir(os.path.join(home, "toolchains", spec["toolchain"])):
+        return False
+    return spec.get("linker") is None or find_tool(spec["linker"]) is not None
 
 
 def find_tool(name: str) -> Optional[str]:
@@ -510,8 +546,10 @@ def sync_workspace(project_dir: Path, written: dict[str, str]) -> None:
         _write_if_changed(dest, content.encode("utf-8"))
 
 
-def toolchain_note(written: dict[str, str]) -> Optional[str]:
+def toolchain_note(written: dict[str, str], chip: str = "esp32c3") -> Optional[str]:
     """One stdout note when the toolchain file asks for another toolchain."""
+    used = RUST_CHIPS.get(chip, {}).get("toolchain", RUST_TOOLCHAIN)
+    shown = f"the `esp` toolchain {ESP_RUST_VERSION}" if used == ESP_RUST_TOOLCHAIN else f"Rust {used}"
     for name in ("rust-toolchain.toml", "rust-toolchain"):
         text = written.get(name)
         if text is None:
@@ -523,10 +561,10 @@ def toolchain_note(written: dict[str, str]) -> Optional[str]:
         elif name == "rust-toolchain":
             first = text.strip().splitlines()[0].strip() if text.strip() else ""
             channel = first or None
-        if channel and channel not in ("stable", RUST_TOOLCHAIN):
+        if channel and channel not in ("stable", used):
             return (
-                f"note: {name} asks for `{channel}`; Velxio builds with Rust "
-                f"{RUST_TOOLCHAIN} (the file's channel and components are not used)"
+                f"note: {name} asks for `{channel}`; Velxio builds with "
+                f"{shown} (the file's channel and components are not used)"
             )
         return None
     return None
@@ -929,7 +967,8 @@ class RustCompiler:
     def build_env(self, chip: str, user: Optional[BuildUser] = None) -> dict[str, str]:
         env = base_env(user)
         env["CARGO_HOME"] = _cargo_home()
-        env["RUSTUP_TOOLCHAIN"] = RUST_TOOLCHAIN
+        # Outranks the project's rust-toolchain.toml.
+        env["RUSTUP_TOOLCHAIN"] = RUST_CHIPS.get(chip, {}).get("toolchain", RUST_TOOLCHAIN)
         env["RUSTUP_AUTO_INSTALL"] = "0"
         env["CARGO_TARGET_DIR"] = str(self.chip_dir(chip) / "target")
         env["CARGO_TERM_COLOR"] = "never"
@@ -968,7 +1007,7 @@ class RustCompiler:
         chip = chip_for_board(board_fqbn)
         if chip not in RUST_CHIPS:
             return None, (
-                f"Rust builds support ESP32-C3 and ESP32-C6 only; "
+                f"Rust builds support ESP32-C3, ESP32-C6 and ESP32-S3 only; "
                 f"board {board_fqbn!r} ({chip or 'not an ESP32'}) is not supported yet."
             )
         return chip, None
@@ -999,6 +1038,12 @@ class RustCompiler:
         chip, err = self.resolve_chip(board_fqbn, rust_chip)
         if err:
             return _fail(err, kind="compile_error")
+        if not toolchain_present_for(chip):
+            return _fail(
+                f"The Xtensa Rust toolchain for {chip} (`{RUST_CHIPS[chip]['toolchain']}`, "
+                f"with its GCC linker) is not installed on this server.",
+                kind="core_install_failed",
+            )
         try:
             project = validate_project_files(files)
         except RustPathError as exc:
@@ -1065,7 +1110,7 @@ class RustCompiler:
         if user is not None:
             run_kw["user"] = user
 
-        tc_note = toolchain_note(project.written)
+        tc_note = toolchain_note(project.written, chip)
         if tc_note:
             note(tc_note)
 
@@ -1154,11 +1199,19 @@ class RustCompiler:
             cargo_err_lines.append(line)
             emit(line)
 
+        # Xtensa has no prebuilt core: without the project's own build-std
+        # setting, build core and alloc from source.
+        std_args: list[str] = []
+        if (spec["toolchain"] == ESP_RUST_TOOLCHAIN
+                and "build-std" not in project.written.get(".cargo/config.toml", "")):
+            std_args = ["--config", 'unstable.build-std=["core","alloc"]']
+            note("note: building core and alloc from source (-Z build-std) for Xtensa")
+
         def build_cmd(lock: bool) -> list[str]:
             cmd = [cargo, "build", "--release", "--target", triple]
             if lock:
                 cmd.append("--locked")
-            return cmd + feature_args + ["--message-format=json"]
+            return cmd + std_args + feature_args + ["--message-format=json"]
 
         started = time.monotonic()
         res = await self._run(build_cmd(locked), cwd=str(project_dir), env=env,
@@ -1275,18 +1328,39 @@ def updated_lock(project_dir: Path, sent: Optional[str]) -> Optional[str]:
     return None if text == sent else text
 
 
-def check_riscv_elf(data: bytes) -> Optional[str]:
-    """None when `data` looks like a 32-bit little-endian RISC-V ELF."""
+def elf_machine(data: bytes) -> Optional[int]:
+    """e_machine of a 32-bit little-endian ELF, else None."""
+    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+        return None
+    return int.from_bytes(data[18:20], "little")
+
+
+def check_esp_elf(data: bytes, chip: Optional[str] = None) -> Optional[str]:
+    """None when `data` is a 32-bit little-endian ELF for an ESP32 Rust chip
+    (RISC-V for the C3/C6, Xtensa for the S3), matching `chip` when given."""
     if len(data) < 52 or data[:4] != b"\x7fELF":
         return "not an ELF file"
     if data[4] != 1:
-        return "not a 32-bit ELF (ESP32-C3/C6 images are ELF32)"
+        return "not a 32-bit ELF (ESP32 images are ELF32)"
     if data[5] != 1:
         return "not a little-endian ELF"
     e_machine = int.from_bytes(data[18:20], "little")
-    if e_machine != 243:
-        return f"not a RISC-V ELF (e_machine={e_machine}); only ESP32-C3/C6 ELFs are accepted"
+    if e_machine not in _E_MACHINE_NAMES:
+        return (f"not a RISC-V or Xtensa ELF (e_machine={e_machine}); only "
+                f"ESP32-C3/C6/S3 ELFs are accepted")
+    if chip is not None and chip in RUST_CHIPS and RUST_CHIPS[chip]["e_machine"] != e_machine:
+        want = _E_MACHINE_NAMES[RUST_CHIPS[chip]["e_machine"]]
+        return f"this is a {_E_MACHINE_NAMES[e_machine]} ELF; {chip} needs a {want} ELF"
     return None
+
+
+def check_riscv_elf(data: bytes) -> Optional[str]:
+    """None when `data` looks like a 32-bit little-endian RISC-V ELF."""
+    problem = check_esp_elf(data)
+    if problem is None and elf_machine(data) != 243:
+        return (f"not a RISC-V ELF (e_machine={elf_machine(data)}); only "
+                f"ESP32-C3/C6 ELFs are accepted")
+    return problem
 
 
 async def elf_to_image(data: bytes, chip: str) -> dict:

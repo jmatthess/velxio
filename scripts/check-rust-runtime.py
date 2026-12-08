@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import time
 import urllib.request
 import uuid
@@ -14,9 +15,14 @@ from websockets.asyncio.client import connect
 
 BASE_URL = "http://127.0.0.1"
 TEMPLATE = Path("/app/app/services/rust-template")
-ESP_IMAGE_CHIP_IDS = {"c3": 5, "c6": 13}
-LED_PINS = {"c3": 10, "c6": 18}
-BUTTON_PINS = {"c3": 3, "c6": 1}
+ESP_IMAGE_CHIP_IDS = {"c3": 5, "c6": 13, "s3": 9}
+# The template: LED on D10, button on D1 (XIAO pin maps in rust-template/src/pins.rs).
+LED_PINS = {"c3": 10, "c6": 18, "s3": 9}
+BUTTON_PINS = {"c3": 3, "c6": 1, "s3": 2}
+# The ESP32-S3 leg needs the esp toolchain in the image and a libqemu-xtensa
+# with velxio_cap_s3 >= 5 (docs/BUILD-QEMU.md section 8): opt in with
+# VELXIO_CHECK_S3=1 until the hosted library carries it.
+CHECK_S3 = os.environ.get("VELXIO_CHECK_S3") == "1"
 
 
 def compile_starter(board, files, *, override=None):
@@ -108,7 +114,10 @@ async def simulate(chip, result):
 
 
 def main():
-    for name in ("libqemu-riscv32.so", "esp32c3-rom.bin", "esp32c6-rom.bin"):
+    names = ["libqemu-riscv32.so", "esp32c3-rom.bin", "esp32c6-rom.bin"]
+    if CHECK_S3:
+        names += ["libqemu-xtensa.so", "esp32s3_rev0_rom.bin"]
+    for name in names:
         path = Path("/app/lib") / name
         with path.open("rb") as stream:
             print(f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  {path}", flush=True)
@@ -117,7 +126,7 @@ def main():
         for path in sorted(TEMPLATE.rglob("*"))
         if path.is_file() and path.name != "PHASE0.md"
     ]
-    for chip in ("c3", "c6"):
+    for chip in ("c3", "c6") + (("s3",) if CHECK_S3 else ()):
         result = compile_starter(chip, files)
         check_image(result, chip, f"esp32{chip} firmware")
         asyncio.run(simulate(chip, result))

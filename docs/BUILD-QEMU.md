@@ -250,6 +250,15 @@ warning at the top of this document.
 
 ## 7. Local patches (libqemu-riscv32, ESP32-C3 and ESP32-C6)
 
+> **Base change, 2026-12-08.** The series now applies to
+> `qemu-source-98580369`, the archive `libqemu-xtensa` 1.2.10 comes from, and
+> one tree builds both libraries (0045-0050 add the Xtensa side). Section 8
+> has the build, the ESP32-S3 patches and their gates. This section keeps the
+> C3/C6 history; where it says 83a944ce, read it as the base those patches
+> were written and measured on. Only 0002 and 0004 changed on the new base
+> (0002's context moved; 98580369 already has 0004's sub-tick carry, so only
+> its reset hunk remains), and every patch applies with `--fuzz=0`.
+
 See [ESP32-C6 characterisation status](ESP32C6_CHARACTERISATION.md) for the
 latest hardware comparisons, confirmed fixes and remaining model gaps.
 
@@ -321,6 +330,12 @@ the C3 does not use.
 | `0042-esp32c6-uart-queued-frame-timing.patch` | Schedule consecutive UART frames with the measured two prescaled clock cycles after the stop bits. Capability revision 14. | Velxio |
 | `0043-esp32c6-uart-frame-completion.patch` | Use the measured fractional bit widths for UART frame completion with whole stop bits. Capability revision 15. | Velxio |
 | `0044-esp32c6-uart-clock-gating.patch` | Hold UART TX pad state and pause pending transmit deadlines while the peripheral clock is gated. Capability revision 16. | Velxio |
+| `0045-esp-gdma-riscv-semantics.patch` | `esp_gdma.c` (compiled into both libraries): the C3/C6 channel match, `IN_SUC_EOF` and prefetch `FIFO_ST` from 0007/0036/0039/0040 sit behind a class flag the C3 and C6 set, so the ESP32-S3 keeps the archive's GDMA. | Velxio |
+| `0046-xtensa-capability-markers.patch` | Exports `velxio_cap_xtensa = 1` and `velxio_cap_s3` from the Xtensa library (section 8). No behaviour change. | Velxio |
+| `0047-esp32s3-i2c-analog-master.patch` | ESP32-S3 I2C analog master at 0x6000E000: regi2c transactions complete, `BBPLL_CAL_DONE` and the o-code calibration read done. esp-hal's PLL bring-up waits on them. `velxio_cap_s3` = 2. | Velxio |
+| `0048-esp32s3-intmatrix-intr-status.patch` | ESP32-S3 interrupt matrix: sources sharing a CPU line are OR'd, `PRO/APP_INTR_STATUS_0..3`, `CLOCK_GATE`, `DATE`; the map bound check is fixed. `velxio_cap_s3` = 3. | Velxio |
+| `0049-esp32s3-gpio-latched-status.patch` | ESP32-S3 `GPIO_STATUS` latches as on the hardware (class flag in the shared `esp32_gpio.c`, set by the S3 only). `velxio_cap_s3` = 4. | Velxio |
+| `0050-esp32s3-cpenable-reset.patch` | ESP32-S3 core reset sets `CPENABLE` to 0xff, as the silicon does, so xtensa-lx-rt's interrupt entry can save the FPU state. `velxio_cap_s3` = 5. | Velxio |
 
 What the ESP32-C6 machine does not model yet: RMT carrier demodulation and
 `TX_SIM`; SPI slave mode; the LP_I2C and
@@ -439,6 +454,10 @@ patch stack produced these files:
 | `libqemu-riscv32.so` | `2615b3f0fe9ac5f25e75c9f95465af37102dd1e8088da453a46d0f36d2322d86` |
 | `libqemu-xtensa.so` | `e679079923210d244df775e2b75377a3e14de3132d345f5714186ced0a88568f` |
 
+That `libqemu-xtensa.so` is stale: 83a944ce lacks the 98580369 fixes the
+distributed 1.2.8-1.2.10 carry (camera VSYNC #333, multi-chunk RMT #381, the
+S3 GPIO map #405). Do not ship it; build the Xtensa library as section 8 says.
+
 These hashes do not reproduce on another machine: the library embeds build
 paths and debug info, and links static glib/slirp from the build host. The
 distributed 1.2.7 was built on Ubuntu 24.04 (GCC 13.3, glibc floor 2.38);
@@ -531,6 +550,92 @@ The ESP32-C6 uses the same SYSTIMER model and the same rules
 | Arduino XIAO C6, `delay(250)` + two prints | 3 / 4 / off | 292 / 291 / 253 ms per loop |
 
 So: Arduino / ESP-IDF shift 3, Rust off, Rust with a line sensor shift 6.
+
+## 8. One tree for both libraries (libqemu-xtensa, ESP32 and ESP32-S3)
+
+`libqemu-xtensa` 1.2.10 (`138bc5a7…`) was built from Velxio's
+`qemu-source-98580369` archive, not 83a944ce. Since 2026-12-08 the whole
+`docs/qemu-patches` series applies to 98580369 and that one tree builds both
+libraries. The classic ESP32 (and ESP32-CAM, Nano ESP32 as far as the classic
+machine goes) keeps the 1.2.10 behaviour: every Xtensa change is either an
+ESP32-S3 file or behind a flag only an S3 or C3/C6 class sets.
+
+### Build
+
+In an `ubuntu:24.04` container (GCC 13.3, the toolchain of the distributed
+1.2.10; `docs/qemu-build/Dockerfile`), with `PYTHONHASHSEED=0`:
+
+```bash
+# context: a directory with qemu-source-98580369.tar.gz and patches/*.patch
+#   (copy docs/qemu-patches/0*.patch; they are applied in name order)
+curl -fo qemu-source-98580369.tar.gz \
+  "https://velxio.dev/api/pro/license/downloads/qemu-source-98580369?key=$VELXIO_LICENSE_KEY"
+echo "2ed11c89094bed93059c48981fd23e6a158274fc514e261a980004387d4140e8  qemu-source-98580369.tar.gz" \
+  | sha256sum -c -
+docker build -f docs/qemu-build/Dockerfile -t velxio-qemu-2404 <context>
+id=$(docker create velxio-qemu-2404) && docker cp $id:/out . && docker rm $id
+cp out/libqemu-xtensa.so out/libqemu-riscv32.so prebuilt/qemu/
+```
+
+The Dockerfile dry-runs every patch before applying it and stops at the first
+failure. Check the exports: `nm -D --defined-only libqemu-xtensa.so | grep
+velxio_cap_` lists `velxio_cap_xtensa` and `velxio_cap_s3`; the RISC-V library
+keeps its `velxio_cap_c3_*` / `velxio_cap_c6` markers.
+
+### ESP32-S3 capability revisions
+
+The worker reads `velxio_cap_s3` (`backend/app/services/esp32_caps.py`); a
+library without it is revision 0 (the distributed 1.2.10).
+
+| `velxio_cap_s3` | Patch | Adds |
+|---|---|---|
+| 1 | 0046 | marker only |
+| 2 | 0047 | I2C analog master: an esp-hal (Rust) image reaches `main()` (`rust_boot`) |
+| 3 | 0048 | interrupt matrix with OR'd lines and `INTR_STATUS` |
+| 4 | 0049 | latched `GPIO_STATUS` |
+| 5 | 0050 | `CPENABLE` 0xff at reset: esp-hal `#[handler]` and embassy work (`rust_interrupts`) |
+
+Below revision 2 a Rust S3 image hangs before `main()`; from 2 to 4 it boots
+and blinks, but the first interrupt hangs it (at 4: a double exception in
+xtensa-lx-rt's `save_context`, `rur.fcr` with `CPENABLE` 0). The worker says
+so on the serial monitor.
+
+### Reference build (2026-12-08, ubuntu:24.04, GCC 13.3)
+
+| File | sha256 |
+|---|---|
+| distributed `libqemu-xtensa-amd64` 1.2.10 | `138bc5a7905601655c9d2d2f40c79a106c98173fd5f8d41c047b9bf095932dcd` |
+| 98580369, unmodified | `a49873152119a11f9d24615c85405bc36633a025f846a5a33b4ec369eeba6aee` |
+| 98580369 + docs/qemu-patches 0001-0050, `libqemu-xtensa.so` | `94efb296aa73fabfaf0abc51751ce66daa7f630e2d49da1ecc3c514d458a3976` |
+| 98580369 + docs/qemu-patches 0001-0050, `libqemu-riscv32.so` | `56c459a8897eb69089f6bcbe6356c5f7b58d56459866313bf40b6fd7ffff8ba2` |
+
+As in section 7 the hashes do not reproduce elsewhere; compare interfaces.
+The unmodified 98580369 build has the same `nm -D` symbol set, `NEEDED` list,
+glibc floor and `-M help` as 1.2.10, and gives the same pass/fail/xfail/skip
+set on the Xtensa parity set below.
+
+### Gates
+
+Inside the dev container, with the library under test beside the ROMs:
+
+- Xtensa parity set, identical junit (53 cases) for 1.2.10, unmodified
+  98580369 and the patched library: the classic ESP32 and ESP32-S3 columns of
+  `test_esp32_component_matrix.py`, `test_esp32_examples_qemu.py`,
+  `_gpio25_no_phantom_vsync`, `_qemu_pads`, `_qemu_sd_card` (the four failures
+  there fail on 1.2.10 too), plus boot-time and line-sensor timing runs.
+- The ESP32-S3 Rust template (blink D10, button D1): "Button pressed" after a
+  press, LED still blinking (revision 5).
+- The C3/C6 gates of section 7 on the RISC-V library from the same tree.
+
+### Delivery
+
+`prebuilt/qemu/` is gitignored; the image uses local libraries when present
+(section 4). Docker builds may pin the Xtensa library with
+`QEMU_XTENSA_SHA256_AMD64` / `_ARM64` and require the S3 marker with
+`QEMU_REQUIRE_S3=1` (both optional; the RISC-V pair works as before). Until a
+patched Xtensa library is hosted on velxio.dev, CI, ARM64 and the desktop
+builds keep 1.2.10 (revision 0), where the S3 runs as before and the Rust
+lane warns instead of hanging silently.
 
 ## License notes
 

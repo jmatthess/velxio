@@ -21,7 +21,19 @@ build-std = ["core"]
 [target.riscv32imac-unknown-none-elf]
 runner = "espflash flash --monitor --chip esp32c6"
 
+# Real XIAO ESP32-S3: `cargo +esp s3` (an alias cannot pick the toolchain).
+# Cargo does not merge target rustflags with [build] rustflags, so the
+# frame-pointer flag is repeated; the GCC driver links, without crt files.
+[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --monitor --chip esp32s3"
+rustflags = [
+  "-C", "force-frame-pointers",
+  "-C", "link-arg=-nostartfiles",
+]
+
 [alias]
 c6 = "run --release --no-default-features --features esp32c6 --target riscv32imac-unknown-none-elf"
 c6-build = "build --release --no-default-features --features esp32c6 --target riscv32imac-unknown-none-elf"
+s3 = "run --release --no-default-features --features esp32s3 --target xtensa-esp32s3-none-elf"
+s3-build = "build --release --no-default-features --features esp32s3 --target xtensa-esp32s3-none-elf"
 # --- end Velxio overlay ---

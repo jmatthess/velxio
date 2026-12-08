@@ -22,11 +22,12 @@ const BOARD_PART: Record<BoardKind, { type: string; id: string; led?: { pin: str
   'esp32-c3': { type: 'board-velxio-esp32-c3', id: 'esp' },
   'xiao-esp32-c3': { type: 'board-xiao-esp32-c3', id: 'xiao', led: { pin: 'D2', gnd: 'GND' } },
   'xiao-esp32c6': { type: 'board-xiao-esp32-c6', id: 'xiao', led: { pin: 'D2', gnd: 'GND' } },
+  'xiao-esp32-s3': { type: 'board-velxio-xiao-esp32-s3', id: 'xiao', led: { pin: 'D2', gnd: 'GND' } },
   'attiny85': { type: 'wokwi-attiny85', id: 'tiny' },
 };
 
 const BOARD_ORDER: BoardKind[] = [
-  'xiao-esp32c6', 'xiao-esp32-c3', 'esp32-c3', 'esp32', 'esp32-s3',
+  'xiao-esp32c6', 'xiao-esp32-s3', 'xiao-esp32-c3', 'esp32-c3', 'esp32', 'esp32-s3',
   'arduino-uno', 'arduino-nano', 'arduino-mega', 'raspberry-pi-pico', 'pi-pico-w', 'attiny85',
 ];
 
@@ -38,13 +39,14 @@ export async function newProject(
   const kind = await vscode.window.showQuickPick(
     [
       { label: 'Arduino sketch', description: 'C++ with the Arduino core of the board you pick', id: 'arduino' },
-      { label: 'Rust (esp-hal) for XIAO ESP32-C6', description: 'Cargo project from the Velxio Rust template', id: 'rust' },
+      { label: 'Rust (esp-hal) for XIAO ESP32-C6', description: 'Cargo project from the Velxio Rust template', id: 'rust', board: 'xiao-esp32c6' as BoardKind },
+      { label: 'Rust (esp-hal) for XIAO ESP32-S3', description: 'Same template, Xtensa (esp toolchain)', id: 'rust', board: 'xiao-esp32-s3' as BoardKind },
     ],
     { title: 'Velxio: New Project', placeHolder: 'What kind of project?' },
   );
   if (!kind) return;
 
-  let board: BoardKind = 'xiao-esp32c6';
+  let board: BoardKind = ('board' in kind && kind.board) ? kind.board : 'xiao-esp32c6';
   if (kind.id === 'arduino') {
     const pick = await vscode.window.showQuickPick(
       BOARD_ORDER.map((b) => ({ label: BOARD_LABELS[b], description: b, board: b })),
@@ -61,7 +63,7 @@ export async function newProject(
   if (!parent?.[0]) return;
   const name = await vscode.window.showInputBox({
     title: 'Velxio: New Project — name',
-    value: kind.id === 'rust' ? 'velxio-rust-c6' : 'velxio_blink',
+    value: kind.id === 'rust' ? (board === 'xiao-esp32-s3' ? 'velxio-rust-s3' : 'velxio-rust-c6') : 'velxio_blink',
     validateInput: (v) => /^[A-Za-z][A-Za-z0-9_-]{0,62}$/.test(v) ? null
       : 'Letters, digits, _ and - only, starting with a letter.',
   });
@@ -75,7 +77,7 @@ export async function newProject(
   try {
     fs.mkdirSync(path.join(root, '.vscode'), { recursive: true });
     if (kind.id === 'rust') {
-      scaffoldRust(root, backendDir);
+      scaffoldRust(root, backendDir, board);
     } else {
       scaffoldArduino(root, name, board);
     }
@@ -120,7 +122,7 @@ void loop() {
   writeCommon(root, board, 'arduino', part.led);
 }
 
-function scaffoldRust(root: string, backendDir: string | null): void {
+function scaffoldRust(root: string, backendDir: string | null, board: BoardKind): void {
   const template = backendDir ? path.join(backendDir, 'app', 'services', 'rust-template') : '';
   if (!template || !fs.existsSync(path.join(template, 'Cargo.toml'))) {
     throw new Error('The Rust template (backend/app/services/rust-template) was not found; check velxio.backendPath.');
@@ -131,7 +133,7 @@ function scaffoldRust(root: string, backendDir: string | null): void {
   });
   // The package keeps the template's name: its lib crate is `velxio_rust`,
   // which src/bin/main.rs imports by that name.
-  writeCommon(root, 'xiao-esp32c6', 'rust', { pin: 'D10', gnd: 'GND' });
+  writeCommon(root, board, 'rust', { pin: 'D10', gnd: 'GND' });
 }
 
 function writeCommon(root: string, board: BoardKind, language: 'arduino' | 'rust', led?: { pin: string; gnd: string }): void {

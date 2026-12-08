@@ -2,8 +2,9 @@ SPDX-License-Identifier: GPL-2.0-or-later
 Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
 licensed under the GNU GPL version 2 or (at your option) any later version;
 see COPYING in the QEMU source tree.
-Base: Velxio's qemu-source-83a944ce archive. The library Velxio ships is built
-from 83a944ce + docs/qemu-patches (the whole series, in order).
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
 Origin: Velxio qemu-source-98580369 (backport of its esp_systimer.c change; reset of the carry added here)
 Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
 
@@ -26,27 +27,13 @@ The remainder is zeroed on reset.
  include/hw/timer/esp_systimer.h |  2 ++
  2 files changed, 13 insertions(+), 1 deletion(-)
 
+(Regenerated 2026-12-08 against qemu-source-98580369: that archive already carries the sub-tick carry, so only the reset hunk remains.)
+
 diff --git a/hw/timer/esp_systimer.c b/hw/timer/esp_systimer.c
-index 75f9861..4253904 100644
+index d7a9f4e..4253904 100644
 --- a/hw/timer/esp_systimer.c
 +++ b/hw/timer/esp_systimer.c
-@@ -33,7 +33,14 @@
- static void esp_systimer_update_counter(ESPSysTimerCounter *counter) {
-     const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-     const int64_t elapsed_ns = now - counter->base;
--    const int64_t ticks = (elapsed_ns * (ESP_SYSTIMER_CNT_CLK / 1000000)) / 1000;
-+    /**
-+     * One tick is 62.5 ns, so the conversion below truncates. Carry the remainder over to the
-+     * next call instead of dropping it: dropping it loses time per-read rather than per-unit-time,
-+     * making a guest that polls the counter often fall behind the virtual clock.
-+     */
-+    const int64_t scaled = elapsed_ns * ESP_SYSTIMER_CNT_PER_US + counter->frac;
-+    const int64_t ticks = scaled / 1000;
-+    counter->frac = scaled - ticks * 1000;
-     counter->value = (counter->value + ticks) & ESP_SYSTIMER_52BIT_MASK;
-     counter->base = now;
- }
-@@ -593,6 +600,9 @@ static void esp_systimer_reset_hold(Object *obj, ResetType type)
+@@ -600,6 +600,9 @@ static void esp_systimer_reset_hold(Object *obj, ResetType type)
          comp->irq = irq;
          comp->systimer = s;
      }
@@ -56,19 +43,3 @@ index 75f9861..4253904 100644
      esp_systimer_default_conf(s);
  }
  
-diff --git a/include/hw/timer/esp_systimer.h b/include/hw/timer/esp_systimer.h
-index d8e2955..fe61ad2 100644
---- a/include/hw/timer/esp_systimer.h
-+++ b/include/hw/timer/esp_systimer.h
-@@ -76,6 +76,8 @@ typedef struct {
-     uint64_t flushed; // Mirror of the internal counter that can be seen by the guest program
-     /* Absolute time, in ns, when value was updated last */
-     int64_t base;
-+    /* Sub-tick remainder carried between updates, in ns*CNT_PER_US units */
-+    int64_t frac;
- } ESPSysTimerCounter;
- 
- 
--- 
-2.34.1
-

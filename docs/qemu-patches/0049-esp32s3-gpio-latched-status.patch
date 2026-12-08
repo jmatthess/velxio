@@ -1,0 +1,248 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32 and libqemu-xtensa). QEMU and these
+changes are licensed under the GNU GPL version 2 or (at your option) any later
+version; see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive plus docs/qemu-patches/0001-0048.
+Origin: Velxio (this repository)
+Author: Velxio local patch
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 8)
+
+Subject: esp32s3: GPIO interrupt status latches like the hardware
+
+ESP32-S3 GPIO interrupt status as the hardware latches it (class flag
+`latched_status` in the shared esp32_gpio.c, set by esp32s3_gpio only; the
+classic ESP32 and C3 paths are unchanged): an input edge or level latches
+GPIO_STATUS(1) whatever INT_ENA says, PCPU/APP_INT = STATUS & each pin's
+enable, W1TC clears per bit and a level still active latches again; a driven
+output's own edges latch the same way; reset clears PIN/STATUS for this class.
+esp-hal reads GPIO_STATUS in its handler. velxio_cap_s3 = 4.
+
+diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
+index 3c5449c..bf64e10 100644
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -133,6 +133,81 @@ static int get_triggering(int int_type, int oldval, int val) {
+     return 0; //GPIO interrupt disable
+ }
+ 
++/* ---- latched_status model (ESP32-S3) ---------------------------------- */
++
++static int gpio_count(Esp32GpioState *s)
++{
++    return ARRAY_SIZE(s->gpio_pin);
++}
++
++static int gpio_level(Esp32GpioState *s, int n)
++{
++    return n < 32 ? (s->gpio_in >> n) & 1 : (s->gpio_in1 >> (n - 32)) & 1;
++}
++
++static void gpio_latch(Esp32GpioState *s, int n)
++{
++    if (n < 32) {
++        s->gpio_status |= 1u << n;
++    } else {
++        s->gpio_status1 |= 1u << (n - 32);
++    }
++}
++
++/* A low/high level type whose level is present latches (again). */
++static void gpio_latch_level(Esp32GpioState *s, int n)
++{
++    int int_type = (s->gpio_pin[n] >> 7) & 7;
++    if ((int_type == 4 && !gpio_level(s, n)) || (int_type == 5 && gpio_level(s, n))) {
++        gpio_latch(s, n);
++    }
++}
++
++static void gpio_latched_update(Esp32GpioState *s)
++{
++    const Esp32GpioLayout *l = esp32_gpio_layout_of(s);
++    uint32_t pro = 0, pro1 = 0, app = 0, app1 = 0;
++    for (int n = 0; n < gpio_count(s) && n < 64; n++) {
++        uint32_t bit = 1u << (n % 32);
++        uint32_t st = n < 32 ? s->gpio_status : s->gpio_status1;
++        if (!(st & bit)) {
++            continue;
++        }
++        if (s->gpio_pin[n] & l->pro_ena) {
++            *(n < 32 ? &pro : &pro1) |= bit;
++        }
++        if (s->gpio_pin[n] & l->app_ena) {
++            *(n < 32 ? &app : &app1) |= bit;
++        }
++    }
++    s->gpio_pcpu_int = pro;
++    s->gpio_pcpu_int1 = pro1;
++    s->gpio_acpu_int = app;
++    s->gpio_acpu_int1 = app1;
++    qemu_set_irq(s->irq, (pro | pro1 | app | app1) != 0);
++}
++
++/* Record pad level n and latch its edge; the caller updates the line. */
++static void gpio_latched_input(Esp32GpioState *s, int n, int val)
++{
++    int oldval = gpio_level(s, n);
++    int int_type = (s->gpio_pin[n] >> 7) & 7;
++    if (n < 32) {
++        s->gpio_in = (s->gpio_in & ~(1u << n)) | ((uint32_t)!!val << n);
++    } else {
++        s->gpio_in1 = (s->gpio_in1 & ~(1u << (n - 32))) | ((uint32_t)!!val << (n - 32));
++    }
++    if (get_triggering(int_type, oldval, !!val)) {
++        gpio_latch(s, n);
++    }
++}
++
++static void set_gpio_latched(Esp32GpioState *s, int n, int val)
++{
++    gpio_latched_input(s, n, val);
++    gpio_latched_update(s);
++}
++
+ static void set_gpio(void *opaque, int n, int val) {
+     Esp32GpioState *s = ESP32_GPIO(opaque);
+     Esp32GpioClass *k = ESP32_GPIO_GET_CLASS(s);
+@@ -141,6 +216,12 @@ static void set_gpio(void *opaque, int n, int val) {
+         k->set_input(s, n, val);
+         return;
+     }
++    if (k->latched_status) {
++        if (n >= 0 && n < gpio_count(s)) {
++            set_gpio_latched(s, n, val);
++        }
++        return;
++    }
+     const Esp32GpioLayout *l = esp32_gpio_layout_of(s);
+     if (n < 32) {
+         int oldval = (s->gpio_in >> n) & 1;
+@@ -187,6 +268,32 @@ static void esp32_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+     oldenable  = s->gpio_enable;
+     oldvalue1  = s->gpio_out1;
+     oldenable1 = s->gpio_enable1;
++    if (ESP32_GPIO_GET_CLASS(s)->latched_status) {
++        const Esp32GpioLayout *ll = esp32_gpio_layout_of(s);
++        uint32_t v = value;
++        bool handled = true;
++        switch (addr) {
++        case 0x44: s->gpio_status = v; break;
++        case 0x48: s->gpio_status |= v; break;
++        case 0x4c: s->gpio_status &= ~v; break;
++        case 0x50: s->gpio_status1 = v; break;
++        case 0x54: s->gpio_status1 |= v; break;
++        case 0x58: s->gpio_status1 &= ~v; break;
++        default:
++            if (addr >= ll->pin_base && addr < ll->pin_end) {
++                s->gpio_pin[(addr - ll->pin_base) / 4] = v;
++            } else {
++                handled = false;
++            }
++        }
++        if (handled) {
++            for (int n = 0; n < gpio_count(s); n++) {
++                gpio_latch_level(s, n);
++            }
++            gpio_latched_update(s);
++            return;
++        }
++    }
+     switch (addr) {
+         case 0x04: //GPIO_OUT_REG
+             s->gpio_out = value;
+@@ -302,7 +409,10 @@ static void esp32_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+         for (int i = 0; i < 32; i++) {
+             if (((1 << i) & diff)&&((1 << i) & s->gpio_enable)){
+                 qemu_set_irq(s->gpios[i], (s->gpio_out & (1 << i)) ? 1 : 0);
+-                if(s->gpio_out & (1 << i)){
++                if (ESP32_GPIO_GET_CLASS(s)->latched_status) {
++                    /* the pad reads back the driven level: an edge latches */
++                    gpio_latched_input(s, i, !!(s->gpio_out & (1 << i)));
++                } else if(s->gpio_out & (1 << i)){
+                    s->gpio_in |= (1 << i);
+                 }else{
+                    s->gpio_in &= ~(1 << i); 
+@@ -327,7 +437,11 @@ static void esp32_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+         for (int i = 0; i < 17; i++) {
+             if (((1 << i) & diff) && ((1 << i) & s->gpio_enable1)) {
+                 qemu_set_irq(s->gpios1[i], (s->gpio_out1 & (1 << i)) ? 1 : 0);
+-                if (s->gpio_out1 & (1 << i)) {
++                if (ESP32_GPIO_GET_CLASS(s)->latched_status) {
++                    if (32 + i < gpio_count(s)) {
++                        gpio_latched_input(s, 32 + i, !!(s->gpio_out1 & (1 << i)));
++                    }
++                } else if (s->gpio_out1 & (1 << i)) {
+                     s->gpio_in1 |= (1 << i);
+                 } else {
+                     s->gpio_in1 &= ~(1 << i);
+@@ -335,6 +449,11 @@ static void esp32_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+             }
+         }
+     }
++    if (ESP32_GPIO_GET_CLASS(s)->latched_status &&
++        (s->gpio_out != oldvalue || s->gpio_enable != oldenable ||
++         s->gpio_out1 != oldvalue1 || s->gpio_enable1 != oldenable1)) {
++        gpio_latched_update(s);
++    }
+     if (s->gpio_enable1 != oldenable1) {
+         uint32_t diff = (s->gpio_enable1 ^ oldenable1);
+         for (int i = 0; i < 17; i++) {
+@@ -353,6 +472,14 @@ static const MemoryRegionOps gpio_ops = {
+ 
+ static void esp32_gpio_reset_hold(Object *obj, ResetType type)
+ {
++    Esp32GpioState *s = ESP32_GPIO(obj);
++    /* The classic model keeps its historic no-op reset. */
++    if (ESP32_GPIO_GET_CLASS(s)->latched_status) {
++        memset(s->gpio_pin, 0, sizeof(s->gpio_pin));
++        s->gpio_status = 0;
++        s->gpio_status1 = 0;
++        gpio_latched_update(s);
++    }
+ }
+ 
+ static void esp32_gpio_realize(DeviceState *dev, Error **errp)
+diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
+index 9a29fd6..8d5ac49 100644
+--- a/hw/gpio/esp32s3_gpio.c
++++ b/hw/gpio/esp32s3_gpio.c
+@@ -47,6 +47,7 @@ static const Esp32GpioLayout esp32s3_gpio_layout = {
+ static void esp32s3_gpio_class_init(ObjectClass *klass, void *data)
+ {
+     ESP32_GPIO_CLASS(klass)->layout = &esp32s3_gpio_layout;
++    ESP32_GPIO_CLASS(klass)->latched_status = true;   /* Velxio */
+ }
+ 
+ static const TypeInfo esp32s3_gpio_info = {
+diff --git a/hw/xtensa/esp32_picsimlab.c b/hw/xtensa/esp32_picsimlab.c
+index ea184b1..5fd5880 100644
+--- a/hw/xtensa/esp32_picsimlab.c
++++ b/hw/xtensa/esp32_picsimlab.c
+@@ -1476,10 +1476,11 @@ type_init(esp32_machine_type_init);
+  * revision; 1 = the classic ESP32 behaves as in xtensa 1.2.10.
+  * velxio_cap_s3: revision of the ESP32-S3 model. 1 = marker only, no change
+  * from 1.2.10; 2 adds the I2C analog master (esp-hal PLL bring-up); 3 ORs
+- * shared interrupt lines and adds INTR_STATUS_0..3 (esp-hal dispatch). See
++ * shared interrupt lines and adds INTR_STATUS_0..3 (esp-hal dispatch); 4
++ * latches GPIO_STATUS like the hardware (esp-hal GPIO handlers). See
+  * docs/BUILD-QEMU.md section 8. */
+ __attribute__((used, visibility("default")))
+ const int velxio_cap_xtensa = 1;
+ 
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_s3 = 3;
++const int velxio_cap_s3 = 4;
+diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
+index 552889a..8df8d39 100644
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -84,4 +84,10 @@ typedef struct Esp32GpioClass {
+      * ESP32 default (used by the ESP32-C3, whose interrupt status works
+      * differently). NULL keeps the ESP32 behaviour. */
+     void (*set_input)(Esp32GpioState *s, int n, int val);
++    /* Velxio: hardware interrupt status (ESP32-S3). An input edge or level
++     * latches GPIO_STATUS(1) whatever INT_ENA says; PCPU/APPCPU_INT are
++     * STATUS masked by each pin's INT_ENA; the line follows them after every
++     * STATUS, W1TS/W1TC and PIN write; W1TC clears per bit and a level type
++     * still active latches again. False keeps the classic ESP32 model. */
++    bool latched_status;
+ } Esp32GpioClass;

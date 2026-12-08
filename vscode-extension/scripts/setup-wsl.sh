@@ -21,6 +21,11 @@
 #   qemu     copy libqemu-*.so + ROMs from <checkout>/prebuilt/qemu
 #   env      write $VELXIO_HOME/env.sh (sourced by run-backend-wsl.sh)
 #
+# Opt-in (not in the default list, about +750 MB):
+#   xtensa   Espressif's "esp" Rust toolchain 1.97.0.0 (sha256-checked, as
+#            the image installs it) for Rust on the ESP32-S3; it links with
+#            the IDF Xtensa GCC from the idf phase. Run "xtensa env".
+#
 # Re-running is safe: finished steps are skipped.
 
 set -euo pipefail
@@ -43,6 +48,9 @@ RUSTUP_INIT_SHA256_AMD64=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d
 RUST_TOOLCHAIN=1.99.1
 ESPFLASH_VERSION=4.7.0
 ESPFLASH_SHA256_AMD64=a9bf20c76ab42d0d4330bbc33707c4424d5541f5129149d889dbfa8dab476910
+ESP_RUST_VERSION=1.97.0.0
+ESP_RUST_SHA256_AMD64=a99bfee69221e9ff6d86388f6811ee688cd405e6a0400a3cd1784e8d463e9d99
+ESP_RUST_SRC_SHA256=568d688b9f8f332ec4d04657544fad23e99ce11e9e6cf5835979e68a28c68b73
 ATTINYCORE_VERSION=1.4.1
 
 log() { printf '\n\033[36m[velxio-setup] %s\033[0m\n' "$*"; }
@@ -185,6 +193,36 @@ phase_rust() {
   mkdir -p "$VX/cargo-cache" "$VX/build"
 }
 
+# ── Rust for Xtensa (ESP32-S3), opt-in ───────────────────────────────────────
+phase_xtensa() {
+  export RUSTUP_HOME="$VX/rust/rustup"
+  local dest="$RUSTUP_HOME/toolchains/esp"
+  if "$dest/bin/rustc" --version 2>/dev/null | grep -qF "${ESP_RUST_VERSION%.*}"; then
+    log "xtensa: esp toolchain $ESP_RUST_VERSION already installed"
+  else
+    log "xtensa: esp toolchain $ESP_RUST_VERSION -> $dest"
+    local tmp; tmp="$(mktemp -d)"
+    local base="https://github.com/esp-rs/rust-build/releases/download/v${ESP_RUST_VERSION}"
+    local host=x86_64-unknown-linux-gnu
+    curl -fsSL -o "$tmp/rust.tar.xz" "$base/rust-${ESP_RUST_VERSION}-${host}.tar.xz"
+    echo "${ESP_RUST_SHA256_AMD64}  $tmp/rust.tar.xz" | sha256sum -c -
+    curl -fsSL -o "$tmp/src.tar.xz" "$base/rust-src-${ESP_RUST_VERSION}.tar.xz"
+    echo "${ESP_RUST_SRC_SHA256}  $tmp/src.tar.xz" | sha256sum -c -
+    # The tarballs unpack to rust-nightly-<host>/ and rust-src-nightly/.
+    mkdir -p "$tmp/r" "$tmp/s"
+    tar xJf "$tmp/rust.tar.xz" -C "$tmp/r"
+    tar xJf "$tmp/src.tar.xz" -C "$tmp/s"
+    rm -rf "$dest"; mkdir -p "$dest"
+    "$tmp"/r/*/install.sh --destdir="$dest" --prefix='' \
+      --without=rust-docs-json-preview,rust-docs --disable-ldconfig > /dev/null
+    "$tmp"/s/*/install.sh --destdir="$dest" --prefix='' --disable-ldconfig > /dev/null
+    rm -rf "$tmp"
+  fi
+  "$dest/bin/rustc" --version
+  ls -d "$VX"/espressif/tools/xtensa-esp-elf/*/xtensa-esp-elf/bin 2>/dev/null \
+    || warn "no IDF Xtensa GCC under $VX/espressif yet: run the idf phase, then env"
+}
+
 # ── ESP-IDF + arduino-esp32 ──────────────────────────────────────────────────
 phase_idf() {
   [ -n "$PY" ] || phase_python
@@ -293,6 +331,13 @@ export VELXIO_CARGO_BIN="$VX/rust/cargo/bin"
 export VELXIO_CARGO_HOME="$VX/cargo-cache"
 export VELXIO_RUST_BUILD_ROOT="$VX/build"
 EOF
+  # Rust on the ESP32-S3 links with the IDF Xtensa GCC (rust_compiler.py
+  # _xtensa_gcc_bin); the image keeps it at /opt/xtensa-esp-elf.
+  local xgcc
+  xgcc="$(ls -d "$VX"/espressif/tools/xtensa-esp-elf/*/xtensa-esp-elf/bin 2>/dev/null | tail -n1 || true)"
+  if [ -n "$xgcc" ]; then
+    echo "export VELXIO_XTENSA_GCC_BIN=\"$xgcc\"" >> "$VX/env.sh"
+  fi
   mkdir -p "$VX/build/artifacts" "$VX/libcache" "$VX/ccache" "$VX/cargo-cache"
   # espidf_compiler._find_arduino_libraries_dir() probes ~/Arduino/libraries
   # first and /root/Arduino/libraries next; as a non-root user that second
@@ -306,7 +351,7 @@ PHASES=("$@")
 [ ${#PHASES[@]} -gt 0 ] || PHASES=(apt python backend arduino rust idf qemu env)
 for ph in "${PHASES[@]}"; do
   case "$ph" in
-    apt|python|backend|arduino|rust|idf|qemu|env) "phase_$ph" ;;
+    apt|python|backend|arduino|rust|xtensa|idf|qemu|env) "phase_$ph" ;;
     *) echo "unknown phase: $ph" >&2; exit 1 ;;
   esac
 done

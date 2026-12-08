@@ -76,7 +76,7 @@ async def compile_project(
     ] = "arduino",
     rust_chip: Annotated[
         str | None,
-        "Rust only: 'esp32c3' or 'esp32c6' to override the board's chip.",
+        "Rust only: 'esp32c3', 'esp32c6' or 'esp32s3' to override the board's chip.",
     ] = None,
 ) -> dict[str, Any]:
     """

@@ -421,12 +421,19 @@ class ToolchainVersionTests(unittest.TestCase):
         tc = (REPO / "backend" / "app" / "services" / "rust-template" / "rust-toolchain.toml")
         self.assertRegex(tc.read_text(encoding="utf-8"), rf'channel\s*=\s*"{re.escape(v)}"')
 
+    def test_esp_toolchain_version_agrees(self):
+        docker = (REPO / "Dockerfile.standalone").read_text(encoding="utf-8")
+        self.assertIn(f"ARG ESP_RUST_VERSION={rc.ESP_RUST_VERSION}", docker)
+        self.assertEqual(rc.RUST_CHIPS["esp32s3"]["toolchain"], rc.ESP_RUST_TOOLCHAIN)
+
     def test_seed_installs_both_chip_targets(self):
-        # m2: `cargo c6` on a fresh machine needs the imac target.
+        # m2: `cargo c6` on a fresh machine needs the imac target. The S3's
+        # Xtensa target comes with the `esp` toolchain, not with rustup.
         tc = (REPO / "backend" / "app" / "services" / "rust-template"
               / "rust-toolchain.toml").read_text(encoding="utf-8")
         for chip in rc.RUST_CHIPS.values():
-            self.assertIn(chip["triple"], tc)
+            if chip["toolchain"] == rc.RUST_TOOLCHAIN:
+                self.assertIn(chip["triple"], tc)
 
 
 if __name__ == "__main__":

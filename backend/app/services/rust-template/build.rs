@@ -63,8 +63,15 @@ fn linker_be_nice() {
         std::process::exit(0);
     }
 
+    // Xtensa links through the GCC driver, which needs the flag passed on.
+    let prefix = if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("xtensa") {
+        "-Wl,"
+    } else {
+        ""
+    };
     println!(
-        "cargo:rustc-link-arg=--error-handling-script={}",
+        "cargo:rustc-link-arg={}--error-handling-script={}",
+        prefix,
         std::env::current_exe().unwrap().display()
     );
 }
