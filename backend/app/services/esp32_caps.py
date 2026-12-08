@@ -128,7 +128,9 @@ FEATURES: tuple[str, ...] = (
 # velxio_cap_xtensa = 1 (0046); 2 = the S3 I2C analog master (0047), without
 # which esp-hal hangs in PLL bring-up polling BBPLL_CAL_DONE at 0x6000E040 and
 # a Rust image never reaches main; 3 = the interrupt matrix with OR'd CPU lines
-# and PRO_/APP_INTR_STATUS_0..3 (0048). Its other features join as the xtensa
+# and PRO_/APP_INTR_STATUS_0..3 (0048); 4 = GPIO_STATUS latching as the
+# hardware does (0049), which esp-hal GPIO handlers need: on 3 alone a GPIO
+# #[handler] still livelocks. Its other features join as the xtensa
 # series lands them. The C3 and C6 boot esp-hal on any library that runs them,
 # so they have no rust_boot row.
 FEATURE_MIN_REV: dict[tuple[str, str], int] = {
@@ -138,7 +140,7 @@ FEATURE_MIN_REV: dict[tuple[str, str], int] = {
     # ESP32-S3.
     ('esp32s3', 'buses'): 0,
     ('esp32s3', 'rust_boot'): 2,
-    ('esp32s3', 'rust_interrupts'): 3,
+    ('esp32s3', 'rust_interrupts'): 4,
     # ESP32-C3: the waveform export is shared with the C6 in libqemu-riscv32
     # and used on the C3 whenever it is there.
     ('esp32c3', 'ledc_waveform'): 0,
