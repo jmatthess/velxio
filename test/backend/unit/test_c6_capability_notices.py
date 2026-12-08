@@ -63,8 +63,9 @@ class TestWorkerNotices(unittest.TestCase):
     def test_the_worker_calls_both_at_start(self):
         import inspect
         src = inspect.getsource(w.main)
-        self.assertIn('c6_capability_notice(machine, lib)', src)
-        self.assertIn('c6_radio_notice(machine, wifi_enabled)', src)
+        # The table-driven forms (esp32_caps.py) of the C6 notices.
+        self.assertIn('capability_notice(machine, lib)', src)
+        self.assertIn('radio_notice(machine, wifi_enabled)', src)
 
 
 class TestCapabilities(unittest.TestCase):
