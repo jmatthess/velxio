@@ -135,9 +135,9 @@ class TestC6(unittest.TestCase):
             'pin_regs_open_drain'},
         5: {'usj', 'rust_interrupts', 'buses', 'rmt_tx', 'ledc_waveform',
             'pin_regs_open_drain', 'internal_nets'},
-        6: ALL_FEATURES,
-        7: ALL_FEATURES,
-        8: ALL_FEATURES,
+        6: ALL_FEATURES - {'rust_boot'},
+        7: ALL_FEATURES - {'rust_boot'},
+        8: ALL_FEATURES - {'rust_boot'},
     }
 
     def test_every_revision(self):
@@ -189,7 +189,8 @@ class TestS3(unittest.TestCase):
             lib = _Lib(velxio_cap_s3=rev) if rev else object()
             cc = caps.chip_caps(S3, lib)
             self.assertEqual((cc.chip, cc.marker, cc.revision), ('esp32s3', 'velxio_cap_s3', rev))
-            want = {'buses'} | ({'rust_interrupts'} if rev >= 2 else set())
+            want = ({'buses'} | ({'rust_boot'} if rev >= 2 else set())
+                    | ({'rust_interrupts'} if rev >= 3 else set()))
             self.assertEqual(features_at(S3, lib), want, f'revision {rev}')
             self.assertFalse(cc.internal_nets or cc.allows('internal_nets'))
             self.assertTrue(cc.machine_present)
@@ -208,14 +209,28 @@ class TestS3(unittest.TestCase):
         self.assertIn('No radio model on the ESP32-S3', text)
         self.assertIsNone(caps.radio_notice(S3, False))
 
-    def test_new_rust_warning(self):
+    def test_new_rust_warning_at_every_revision(self):
+        # 0 and 1: esp-hal hangs in PLL bring-up before main (no I2C analog
+        # master, 0047); 2: it boots but handlers hang (no INTR_STATUS
+        # matrix, 0048); 3: nothing to say.
         msg = caps.rust_capability_warning(S3, True, object())
-        self.assertIn('libqemu-xtensa lacks velxio_cap_s3', msg)
-        self.assertIn('Rust interrupts/embassy need a newer QEMU library on this server', msg)
+        self.assertIn('libqemu-xtensa lacks velxio_cap_s3 (needs 2)', msg)
+        self.assertIn('hangs in PLL bring-up before main()', msg)
         msg = caps.rust_capability_warning(S3, True, _Lib(velxio_cap_s3=1))
         self.assertIn('velxio_cap_s3 revision 1 (needs 2)', msg)
-        self.assertIsNone(caps.rust_capability_warning(S3, True, _Lib(velxio_cap_s3=2)))
-        self.assertIsNone(caps.rust_capability_warning(S3, False, object()))
+        self.assertIn('before main()', msg)
+        msg = caps.rust_capability_warning(S3, True, _Lib(velxio_cap_s3=2))
+        self.assertIn('velxio_cap_s3 revision 2 (needs 3)', msg)
+        self.assertIn('Rust interrupts/embassy need a newer QEMU library on this server', msg)
+        self.assertNotIn('before main()', msg)
+        self.assertIsNone(caps.rust_capability_warning(S3, True, _Lib(velxio_cap_s3=3)))
+        for rev in (0, 1, 2, 3):
+            lib = _Lib(velxio_cap_s3=rev) if rev else object()
+            self.assertIsNone(caps.rust_capability_warning(S3, False, lib))
+
+    def test_c3_c6_have_no_boot_row(self):
+        for chip in ('esp32', 'esp32c3', 'esp32c6'):
+            self.assertNotIn((chip, 'rust_boot'), caps.FEATURE_MIN_REV)
 
 
 class TestWorkerUsesTheTable(unittest.TestCase):

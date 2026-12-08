@@ -35,6 +35,8 @@ Features:
                       ADC's attenuation and calibration
   usj                 the USB Serial/JTAG console on UART id 0x10
   rmt_tx, rmt_rx      the RMT transmit and receive channels
+  rust_boot           an esp-hal image reaches main() (the S3 needs the I2C
+                      analog master: PLL bring-up polls BBPLL_CAL_DONE)
   rust_interrupts     esp-hal interrupt handlers and embassy dispatch (the
                       interrupt matrix reports INTR_STATUS)
 
@@ -114,7 +116,7 @@ CHIP_TAG: dict[str, str] = {
 
 FEATURES: tuple[str, ...] = (
     'buses', 'ledc_waveform', 'internal_nets', 'pin_regs_open_drain',
-    'set_apin_mv', 'usj', 'rmt_tx', 'rmt_rx', 'rust_interrupts',
+    'set_apin_mv', 'usj', 'rmt_tx', 'rmt_rx', 'rust_boot', 'rust_interrupts',
 )
 
 # (chip, feature) -> minimum marker revision; see the module docstring.
@@ -122,16 +124,21 @@ FEATURES: tuple[str, ...] = (
 # interrupts, USB Serial/JTAG (0010); 2 = LEDC, I2C, SPI, RMT TX (0014);
 # 3 = LEDC pad waveform (0015); 4 = GPIO_PINn internals (0025); 5 = PCNT and
 # internal nets (0026); 6 = RMT RX and pad waveform (0027), ADC mV (0030).
-# S3: velxio_cap_s3 1 is the bare marker (X0001); 2 is the interrupt matrix
-# that reports INTR_STATUS (X0002). Its other features join as the xtensa
-# series lands them.
+# S3 revisions (docs/qemu-patches, xtensa series): 1 = the bare marker, with
+# velxio_cap_xtensa = 1 (0046); 2 = the S3 I2C analog master (0047), without
+# which esp-hal hangs in PLL bring-up polling BBPLL_CAL_DONE at 0x6000E040 and
+# a Rust image never reaches main; 3 = the interrupt matrix with OR'd CPU lines
+# and PRO_/APP_INTR_STATUS_0..3 (0048). Its other features join as the xtensa
+# series lands them. The C3 and C6 boot esp-hal on any library that runs them,
+# so they have no rust_boot row.
 FEATURE_MIN_REV: dict[tuple[str, str], int] = {
     # Classic ESP32: the distributed library's own models.
     ('esp32', 'buses'): 0,
     ('esp32', 'rmt_tx'): 0,
     # ESP32-S3.
     ('esp32s3', 'buses'): 0,
-    ('esp32s3', 'rust_interrupts'): 2,
+    ('esp32s3', 'rust_boot'): 2,
+    ('esp32s3', 'rust_interrupts'): 3,
     # ESP32-C3: the waveform export is shared with the C6 in libqemu-riscv32
     # and used on the C3 whenever it is there.
     ('esp32c3', 'ledc_waveform'): 0,
@@ -185,6 +192,7 @@ class ChipCaps:
     usj: bool
     rmt_tx: bool
     rmt_rx: bool
+    rust_boot: bool
     rust_interrupts: bool
 
     def allows(self, feature: str) -> bool:
@@ -269,11 +277,19 @@ def radio_notice(machine: str | None, wifi_enabled: bool) -> tuple[str, str] | N
 
 
 def rust_capability_warning(machine: str | None, firmware_is_rust: bool, lib) -> str | None:
-    """One-line warning for a Rust run on a library whose interrupt matrix
-    cannot dispatch esp-hal handlers for this chip, else None."""
+    """One-line warning for a Rust run on a library that cannot boot esp-hal
+    (no rust_boot) or whose interrupt matrix cannot dispatch esp-hal handlers
+    (no rust_interrupts) for this chip, else None."""
     if not firmware_is_rust:
         return None
     caps = chip_caps(machine, lib)
+    have = (f'lacks {caps.marker}' if caps.revision == 0
+            else f'is {caps.marker} revision {caps.revision}')
+    boot_need = FEATURE_MIN_REV.get((caps.chip, 'rust_boot'))
+    if boot_need is not None and not caps.rust_boot:
+        return (f'warning: this libqemu-{caps.arch} {have} (needs {boot_need}): esp-hal hangs '
+                f'in PLL bring-up before main() on the {caps.label}, so a Rust image prints '
+                'nothing; Rust needs a newer QEMU library on this server')
     need = FEATURE_MIN_REV.get((caps.chip, 'rust_interrupts'))
     if need is None or caps.rust_interrupts:
         return None
@@ -283,8 +299,6 @@ def rust_capability_warning(machine: str | None, firmware_is_rust: bool, lib) ->
         return ('warning: this libqemu-riscv32 lacks ' + caps.marker + ': esp-hal '
                 'interrupt handlers and embassy will hang or storm; rebuild it with '
                 'docs/qemu-patches (docs/BUILD-QEMU.md, "Local patches")')
-    have = (f'lacks {caps.marker}' if caps.revision == 0
-            else f'is {caps.marker} revision {caps.revision} (needs {need})')
-    return (f'warning: this libqemu-{arch} {have}: Rust interrupts/embassy need a newer '
+    return (f'warning: this libqemu-{arch} {have} (needs {need}): Rust interrupts/embassy need a newer '
             f'QEMU library on this server, so esp-hal interrupt handlers on the '
             f'{caps.label} will hang')
