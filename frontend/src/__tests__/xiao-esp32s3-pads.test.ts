@@ -33,11 +33,28 @@ describe('XIAO ESP32-S3 battery pads', () => {
     const el = render(KIND);
     const drawn = [...el.shadowRoot!.querySelectorAll('[data-pad]')].map((d) => d.getAttribute('data-pad'));
     el.remove();
-    expect(drawn).toEqual(['BAT+', 'BAT-']);
+    expect(drawn).toEqual(['GND.2', 'MTMS', 'MTDI', 'MTDO', 'MTCK', 'EN', 'BAT+', 'BAT-']);
     expect(railOf('BAT-')).toBe('gnd');
     expect(railOf('BAT+')).toBe('vcc');
     expect(boardPinToNumber(KIND, 'BAT+')).toBe(-1);
     expect(boardPinToNumber(KIND, 'BAT-')).toBe(-1);
+  });
+
+  it('the underside test pads: JTAG pads are GPIO39-42, GND.2 is ground, EN is no GPIO', () => {
+    const el = render(KIND);
+    const info = (el as unknown as { pinInfo: Array<{ name: string; x: number; y: number }> }).pinInfo;
+    el.remove();
+    const names = info.map((p) => p.name);
+    for (const pad of ['GND.2', 'MTMS', 'MTDI', 'MTDO', 'MTCK', 'EN']) expect(names).toContain(pad);
+    expect(new Set(names).size).toBe(names.length);
+    expect(boardPinToNumber(KIND, 'MTCK')).toBe(39);
+    expect(boardPinToNumber(KIND, 'MTDO')).toBe(40);
+    expect(boardPinToNumber(KIND, 'MTDI')).toBe(41);
+    expect(boardPinToNumber(KIND, 'MTMS')).toBe(42);
+    expect(boardPinToNumber(KIND, 'EN')).toBe(-1);
+    expect(boardPinToNumber(KIND, 'GND.2')).toBe(-1);
+    expect(railOf('GND.2')).toBe('gnd');
+    expect(railOf('EN')).toBeNull();
   });
 
   it('the XIAO ESP32-C3, which shares the S3 edge pads, still has none', () => {

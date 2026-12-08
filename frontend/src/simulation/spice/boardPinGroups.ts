@@ -138,7 +138,7 @@ export const BOARD_PIN_GROUPS: Record<AllBoardKinds, BoardPinGroup> = {
   // BAT- (underside LiPo pad) is ground; BAT+ is on no rail, as on the C6.
   'xiao-esp32-s3': {
     vcc: 3.3,
-    gnd: ['GND', 'BAT-'],
+    gnd: ['GND', 'GND.2', 'BAT-'],
     vcc_pins: ['3V3'],
     aux: { volts: 5, pins: ['5V'] },
   },
