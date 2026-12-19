@@ -30,24 +30,22 @@ import subprocess
 import sys
 import threading
 
-# Integer markers the libraries export (const int), by library.
-CAP_SYMBOLS = {
-    'xtensa': (),
-    'riscv32': ('velxio_cap_c3_intr_status', 'velxio_cap_c6'),
-}
+from app.services import esp32_caps as _caps
 
-# C6 revisions (docs/qemu-patches): 1 = machine, interrupts, USB Serial/JTAG
-# (0006-0009); 2 = + LEDC, I2C, SPI, RMT (0010-0013); 3 = + LEDC waveform on
-# netted pads and the UART RX fix (0014-0015).
-C6_BUS_REVISION = 2
-C6_LEDC_WAVEFORM_REVISION = 3
+# Integer markers the libraries export (const int), by library, from the one
+# capability table: {'xtensa': ('velxio_cap_xtensa', 'velxio_cap_s3'),
+# 'riscv32': ('velxio_cap_c3_intr_status', 'velxio_cap_c6')}.
+CAP_SYMBOLS = _caps.cap_symbols_by_arch()
 
-_MACHINES = {
-    'esp32-picsimlab': ('xtensa', 'esp32-v3-rom.bin'),
-    'esp32s3-picsimlab': ('xtensa', 'esp32s3_rev0_rom.bin'),
-    'esp32c3-picsimlab': ('riscv32', 'esp32c3-rom.bin'),
-    'esp32c6-picsimlab': ('riscv32', 'esp32c6-rom.bin'),
-}
+# C6 revisions (esp32_caps.FEATURE_MIN_REV): the bus models and the LEDC
+# waveform on netted pads.
+C6_BUS_REVISION = _caps.FEATURE_MIN_REV[('esp32c6', 'buses')]
+C6_LEDC_WAVEFORM_REVISION = _caps.FEATURE_MIN_REV[('esp32c6', 'ledc_waveform')]
+
+# machine -> (library, ROM file), and machine -> chip family.
+_MACHINES = {machine: (_caps.ARCH_BY_CHIP[chip], rom)
+             for chip, (machine, rom) in _caps.MACHINE_BY_CHIP.items()}
+_CHIP_OF_MACHINE = {machine: chip for chip, (machine, _rom) in _caps.MACHINE_BY_CHIP.items()}
 
 _PROBE = (
     'import ctypes, json, sys\n'
@@ -102,11 +100,13 @@ def capabilities(lib_paths: dict[str, str], board_machines: dict[str, str]) -> d
         rom_ok = bool(path) and os.path.isfile(os.path.join(os.path.dirname(path), rom))
         entry: dict = {'library': arch, 'rom': rom_ok,
                        'available': bool(lib.get('loadable')) and rom_ok}
-        if machine == 'esp32c6-picsimlab':
-            rev = int((lib.get('caps') or {}).get('velxio_cap_c6', 0))
-            entry.update(revision=rev, buses=rev >= C6_BUS_REVISION,
-                         ledc_waveform=rev >= C6_LEDC_WAVEFORM_REVISION)
-            entry['available'] = entry['available'] and rev >= 1
+        chip = _CHIP_OF_MACHINE[machine]
+        if chip in _caps.MACHINE_MIN_REV:
+            # A machine that only a library carrying its marker has (the C6).
+            marker = _caps.CAP_MARKER_BY_CHIP[chip]
+            cc = _caps.caps_for_revision(chip, int((lib.get('caps') or {}).get(marker, 0)))
+            entry.update(revision=cc.revision, buses=cc.buses, ledc_waveform=cc.ledc_waveform)
+            entry['available'] = entry['available'] and cc.machine_present
         machines[machine] = entry
 
     return {'machines': machines, 'boards': dict(board_machines), 'libraries': libraries}

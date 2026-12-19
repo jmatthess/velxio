@@ -441,10 +441,11 @@ IOMUX_MCU_SEL_MASK = 0x7
 
 
 # Where a library exposes GPIO_PINn per pad (PAD_DRIVER bit 2 = open drain):
-# chip -> (get_internals index, minimum library revision). The C6 from
-# velxio_cap_c6 4 (docs/qemu-patches 0025). No other machine has it.
+# chip -> get_internals index. Which library revision has it is the
+# `pin_regs_open_drain` row of esp32_caps.FEATURE_MIN_REV (the C6 from
+# velxio_cap_c6 4, docs/qemu-patches 0025). No other machine has it.
 PIN_REGS_INTERNAL_BY_CHIP = {
-    'esp32-c6': (9, 4),
+    'esp32-c6': 9,
 }
 
 

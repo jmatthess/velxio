@@ -196,6 +196,20 @@ except ImportError:
     chip_family = _mod.chip_family         # type: ignore[assignment]
     _sigmod = _mod                         # type: ignore[assignment]
 
+# What each chip can do on the loaded library: one table (esp32_caps.py)
+# instead of per-chip branches here.
+try:
+    import app.services.esp32_caps as _capsmod
+except ImportError:
+    import importlib.util, pathlib, sys as _sys
+    _here = pathlib.Path(__file__).parent
+    _spec = importlib.util.spec_from_file_location('esp32_caps', _here / 'esp32_caps.py')
+    _mod = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
+    _sys.modules['esp32_caps'] = _mod
+    _spec.loader.exec_module(_mod)  # type: ignore[union-attr]
+    _capsmod = _mod                        # type: ignore[assignment]
+chip_caps = _capsmod.chip_caps
+
 # The RISC-V families (libqemu-riscv32).
 RISCV_FAMILIES = frozenset({'esp32c3', 'esp32c6'})
 
@@ -315,29 +329,24 @@ def _notice(code: str, message: str) -> None:
     _emit({'type': 'serial_output', 'data': f'[Velxio] {message}\n', 'uart': 0})
 
 
+# Table-driven (esp32_caps.py): a chip whose machine needs a library marker
+# (the C6), and every chip without a radio model (the C6 and the S3).
+capability_notice = _capsmod.capability_notice
+radio_notice = _capsmod.radio_notice
+
+
 def c6_capability_notice(machine: str, lib) -> tuple[str, str] | None:
-    """(code, text) for a C6 run on a library that cannot run it fully, else None."""
+    """capability_notice for a C6 run only."""
     if chip_family(machine) != 'esp32c6':
         return None
-    rev = lib_c6_revision(lib)
-    if rev == 0:
-        return ('c6-no-machine',
-                'This server\'s QEMU library has no ESP32-C6 machine (velxio_cap_c6 missing): '
-                'the board cannot run here. Rebuild libqemu-riscv32 per docs/BUILD-QEMU.md.')
-    if rev < C6_BUS_REVISION:
-        return ('c6-no-buses',
-                f'This server\'s QEMU library is ESP32-C6 revision {rev}: PWM (LEDC), I2C, SPI and '
-                'RMT/NeoPixel are not modelled, so those parts stay still.')
-    return None
+    return capability_notice(machine, lib)
 
 
 def c6_radio_notice(machine: str, wifi_enabled: bool) -> tuple[str, str] | None:
-    """(code, text) when a WiFi/BLE sketch runs on the C6, which has no radio model."""
-    if not wifi_enabled or chip_family(machine) != 'esp32c6':
+    """radio_notice for a C6 run only."""
+    if chip_family(machine) != 'esp32c6':
         return None
-    return ('c6-no-radio',
-            'No radio model on the ESP32-C6: WiFi and BLE are not emulated, so WiFi.begin() '
-            'and BLE calls will not connect.')
+    return radio_notice(machine, wifi_enabled)
 
 
 def _emit_writer_loop() -> None:
@@ -853,73 +862,55 @@ def restart_needed_note(machine: str, wifi_enabled: bool, sensors: list,
             'simulation to use it.\r\n')
 
 
+# The library markers and the revisions each feature needs live in one table,
+# esp32_caps.py (CAP_MARKER_BY_CHIP, FEATURE_MIN_REV). The names below are the
+# C3/C6 views of it the tests, the lib manager and the matrix read.
+
 # Exported by a libqemu-riscv32 whose C3 interrupt matrix reports
 # INTR_STATUS_0/1 and whose GPIO block latches GPIO_STATUS (docs/qemu-patches).
-C3_INTR_STATUS_CAP = 'velxio_cap_c3_intr_status'
+C3_INTR_STATUS_CAP = _capsmod.CAP_MARKER_BY_CHIP['esp32c3']
+
+# Exported by a libqemu-riscv32 that carries the esp32c6-picsimlab machine with
+# Velxio's C6 patches; its value is the C6 revision (esp32_caps.FEATURE_MIN_REV).
+C6_CAP = _capsmod.CAP_MARKER_BY_CHIP['esp32c6']
+
+# The C6 revision whose LEDC, I2C_EXT0, GPSPI2 and RMT models let PWM, Wire,
+# SPI and WS2812 reach the tab. The component matrix reads the same number.
+C6_BUS_REVISION = _capsmod.FEATURE_MIN_REV[('esp32c6', 'buses')]
 
 
 def lib_has_c3_intr_status(lib) -> bool:
     """True when the loaded libqemu can run esp-hal interrupt handlers on the C3."""
-    try:
-        getattr(lib, C3_INTR_STATUS_CAP)
-    except AttributeError:
-        return False
-    return True
-
-
-def c3_rust_capability_warning(machine: str, firmware_is_rust: bool, lib) -> str | None:
-    """One-line warning for a Rust run on a C3 library without the interrupt fix."""
-    if chip_family(machine) != 'esp32c3' or not firmware_is_rust or lib_has_c3_intr_status(lib):
-        return None
-    return ('warning: this libqemu-riscv32 lacks ' + C3_INTR_STATUS_CAP + ': esp-hal '
-            'interrupt handlers and embassy will hang or storm; rebuild it with '
-            'docs/qemu-patches (docs/BUILD-QEMU.md, "Local patches")')
-
-
-# Exported by a libqemu-riscv32 that carries the esp32c6-picsimlab machine with
-# Velxio's C6 patches (picsimlab host ABI, interrupt matrix status, USB
-# Serial/JTAG on UART id 0x10; docs/qemu-patches).
-C6_CAP = 'velxio_cap_c6'
+    return _capsmod.lib_marker_revision(lib, C3_INTR_STATUS_CAP) > 0
 
 
 def lib_has_c6(lib) -> bool:
     """True when the loaded libqemu says it carries Velxio's C6 machine."""
-    try:
-        getattr(lib, C6_CAP)
-    except AttributeError:
-        return False
-    return True
-
-
-# The value of `velxio_cap_c6` is the library's C6 revision: 1 = the machine,
-# its interrupts and the USB Serial/JTAG (docs/qemu-patches 0006-0009); 2 = also
-# the LEDC, I2C_EXT0, GPSPI2 and RMT models (0010-0013), so PWM, Wire, SPI and
-# WS2812 reach the tab. The component matrix reads the same number.
-C6_BUS_REVISION = 2
+    return _capsmod.lib_marker_revision(lib, C6_CAP) > 0
 
 
 def lib_c6_revision(lib) -> int:
     """`velxio_cap_c6` as an int: 0 when absent, 1 when present but unreadable
     (a stand-in object rather than a loaded library)."""
-    try:
-        sym = getattr(lib, C6_CAP)
-    except AttributeError:
-        return 0
-    try:
-        return int(ctypes.c_int.in_dll(lib, C6_CAP).value)
-    except (TypeError, ValueError, AttributeError):
-        value = getattr(sym, 'value', 1)
-        return value if isinstance(value, int) and value > 0 else 1
+    return _capsmod.lib_marker_revision(lib, C6_CAP)
+
+
+# Table-driven: every chip with a `rust_interrupts` row (C3, C6, S3).
+rust_capability_warning = _capsmod.rust_capability_warning
+
+
+def c3_rust_capability_warning(machine: str, firmware_is_rust: bool, lib) -> str | None:
+    """rust_capability_warning for a C3 run only."""
+    if chip_family(machine) != 'esp32c3':
+        return None
+    return rust_capability_warning(machine, firmware_is_rust, lib)
 
 
 def c6_rust_capability_warning(machine: str, firmware_is_rust: bool, lib) -> str | None:
-    """The C6 twin of c3_rust_capability_warning: a Rust run on a library
-    without `velxio_cap_c6`."""
-    if chip_family(machine) != 'esp32c6' or not firmware_is_rust or lib_has_c6(lib):
+    """rust_capability_warning for a C6 run only."""
+    if chip_family(machine) != 'esp32c6':
         return None
-    return ('warning: this libqemu-riscv32 lacks ' + C6_CAP + ': esp-hal '
-            'interrupt handlers and embassy will hang or storm; rebuild it with '
-            'docs/qemu-patches (docs/BUILD-QEMU.md, "Local patches")')
+    return rust_capability_warning(machine, firmware_is_rust, lib)
 
 
 def c6_library_warning(machine: str, lib) -> str | None:
@@ -928,24 +919,19 @@ def c6_library_warning(machine: str, lib) -> str | None:
     patches the worker relies on (USB Serial/JTAG output, interrupts)."""
     if chip_family(machine) != 'esp32c6':
         return None
-    rev = lib_c6_revision(lib)
-    if rev == 0:
+    caps = chip_caps(machine, lib)
+    rev = caps.revision
+    if not caps.machine_present:
         return ('warning: this libqemu-riscv32 lacks ' + C6_CAP + ': it may not carry the '
                 'esp32c6-picsimlab machine, or predates the C6 patches (no USB '
                 'Serial/JTAG output, no interrupts); rebuild it per docs/BUILD-QEMU.md')
-    if rev < C6_BUS_REVISION:
+    if not caps.buses:
         # Worded without the marker's name: the C6 gate tests read a line naming
         # it as "the worker warned about the library".
         return (f'note: this libqemu-riscv32 is C6 revision {rev} (bus models need '
                 f'revision {C6_BUS_REVISION}): no LEDC, I2C, SPI or RMT models, so PWM, Wire, SPI '
                 'and WS2812 on the C6 stay silent; rebuild it with docs/qemu-patches 0010-0013')
     return None
-
-
-def rust_capability_warning(machine: str, firmware_is_rust: bool, lib) -> str | None:
-    """The capability warning for this RISC-V machine's Rust run, if any."""
-    return (c3_rust_capability_warning(machine, firmware_is_rust, lib)
-            or c6_rust_capability_warning(machine, firmware_is_rust, lib))
 
 
 def c3_rust_capability_events(machine: str, firmware_is_rust: bool, lib) -> list[dict]:
@@ -1006,6 +992,8 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         _emit({'type': 'error', 'message': f'Cannot load DLL: {exc}'})
         os._exit(1)
     lib.qemu_picsimlab_get_internals.restype = ctypes.c_void_p
+    # What this chip can do on this library (esp32_caps.FEATURE_MIN_REV).
+    caps = chip_caps(machine, lib)
 
     # Host threads must hold the Big QEMU Lock around anything that can raise
     # a guest interrupt (uart_receive, set_pin with an armed GPIO ISR, camera
@@ -1145,7 +1133,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         if _c6_warning and not _cap_warning:
             _log(_c6_warning)
         # ... and on the tab, where the user is (review M5/M6).
-        for _n in (c6_capability_notice(machine, lib), c6_radio_notice(machine, wifi_enabled)):
+        for _n in (capability_notice(machine, lib), radio_notice(machine, wifi_enabled)):
             if _n:
                 _notice(*_n)
         tmp = tempfile.NamedTemporaryFile(suffix='.bin', delete=False)
@@ -1789,13 +1777,13 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             return 0
         return 1 if (reg >> 8) & 1 else (2 if (reg >> 7) & 1 else 0)
 
-    # GPIO_PINn per pad (get_internals(9), PAD_DRIVER bit 2 = open drain): C6
-    # libraries from revision 4. Older libraries and other chips have no such
-    # index (asking prints "Invalid internal request"), and their nets stay
-    # push-pull as before.
+    # GPIO_PINn per pad (get_internals(PIN_REGS_INTERNAL_BY_CHIP), PAD_DRIVER
+    # bit 2 = open drain): caps.pin_regs_open_drain (the C6 from revision 4).
+    # Older libraries and other chips have no such index (asking prints
+    # "Invalid internal request"), and their nets stay push-pull as before.
     _pin_regs_view: list = [None]
-    _pin_regs_spec = _sigmod.PIN_REGS_INTERNAL_BY_CHIP.get(_sigmod._chip_of(machine))
-    _pin_regs_ok = bool(_pin_regs_spec) and lib_c6_revision(lib) >= _pin_regs_spec[1]
+    _pin_regs_index = _sigmod.PIN_REGS_INTERNAL_BY_CHIP.get(_sigmod._chip_of(machine))
+    _pin_regs_ok = caps.pin_regs_open_drain and _pin_regs_index is not None
 
     def _pad_open_drain(gpio: int) -> bool:
         if not _pin_regs_ok or not 0 <= gpio < _GPIO_COUNT:
@@ -1803,7 +1791,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         view = _pin_regs_view[0]
         if view is None:
             try:
-                ptr = lib.qemu_picsimlab_get_internals(_pin_regs_spec[0])
+                ptr = lib.qemu_picsimlab_get_internals(_pin_regs_index)
                 if not ptr:
                     return False
                 view = (ctypes.c_uint32 * _GPIO_COUNT).from_address(ptr)
@@ -1817,15 +1805,18 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                              pull_of=lambda g: _pad_pull_now(g))
     _net_set_pin_noted: set = set()
 
-    # The C6 LEDC can drive its pad in virtual time (velxio_cap_c6 >= 3,
-    # contract item 3), so a pulseIn() on a netted input sees the waveform.
+    # The LEDC can drive its pad in virtual time (the ledc_waveform export:
+    # the C6 from revision 3, contract item 3; the C3 wherever the shared
+    # library exports it), so a pulseIn() on a netted input sees the waveform.
     # Asked only for the pads of a same-board net; 0 is today's behaviour.
-    _set_ledc_wave_pads = getattr(lib, 'qemu_picsimlab_set_ledc_waveform_pads', None)
+    _set_ledc_wave_pads = (getattr(lib, 'qemu_picsimlab_set_ledc_waveform_pads', None)
+                           if caps.allows('ledc_waveform') else None)
     if _set_ledc_wave_pads is not None:
         _set_ledc_wave_pads.restype = None
         _set_ledc_wave_pads.argtypes = [ctypes.c_uint32]
     _ledc_wave_mask = [0]
-    # Same-board nets inside QEMU (velxio_cap_c6 >= 6, docs/qemu-patches 0026):
+    # Same-board nets inside QEMU (the internal_nets export: the C6 from
+    # revision 5, docs/qemu-patches 0026):
     # a peripheral waveform on a netted pad (LEDC, RMT TX) reaches the other
     # pads' inputs in guest time, through the GPIO input path (glitch filter,
     # PCNT, RMT RX, GPIO IRQs), with no host callback per edge. Plain GPIO
@@ -1848,7 +1839,8 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         _set_internal_net = _clear_internal_nets = None
     # The shared RISC-V library exports the C6 net API even for a C3 run.
     # C3 has no native graph: its levels and ADC codes still need relaying.
-    _has_internal_nets = (chip_family(machine) != 'esp32c3' and
+    # The classic ESP32 and S3 never call these exports (no internal_nets row).
+    _has_internal_nets = (caps.allows('internal_nets') and
                           (_set_internal_nets is not None or _set_internal_net is not None))
     _set_spi_wave_pads = (getattr(lib, 'qemu_picsimlab_set_spi_waveform_pads', None)
                           if chip_family(machine) == 'esp32c3' else None)
@@ -1861,9 +1853,9 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
     # saturation and eFuse calibration, as the chip does. Without it set_adc
     # maps 0-3300 mV linearly onto the 12-bit code, as before.
     # The RISC-V library is shared with the C3, whose SARADC has no such
-    # path: use it on the C6 only.
+    # path: only chips with a set_apin_mv row (the C6) use it.
     _set_apin_mv = (getattr(lib, 'qemu_picsimlab_set_apin_mv', None)
-                    if chip_family(machine) == 'esp32c6' else None)
+                    if caps.allows('set_apin_mv') else None)
     if _set_apin_mv is not None:
         _set_apin_mv.restype = None
         _set_apin_mv.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -2508,9 +2500,12 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
         if _stopped.is_set():
             return
         _emit({'type': 'uart_tx', 'uart': uart_id, 'byte': byte_val})
-        # The C6's USB Serial/JTAG: the serial monitor only. It drives no pad,
-        # so no chip on the UART table hears it, and crash/reboot detection
-        # stays on UART0 (the ROM may print its banner on both).
+        # The USB Serial/JTAG: the serial monitor only. It drives no pad, so
+        # no chip on the UART table hears it, and crash/reboot detection stays
+        # on UART0 (the ROM may print its banner on both). Not gated on
+        # caps.usj: id 0x10 is the USB Serial/JTAG on every chip that has one
+        # (only the C6 machine emits it today, the S3 from X0003) and a pad
+        # UART on none, so filtering it is right whatever the library.
         if uart_id == USJ_UART_ID:
             return
         # A TX pad wired to another pad of this board that a UART's RX reads
