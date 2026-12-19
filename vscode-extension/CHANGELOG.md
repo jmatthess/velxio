@@ -3,6 +3,136 @@
 All notable changes to the **Velxio Simulator** VS Code extension are
 documented here.
 
+## 0.6.12
+
+- Drag or delete multiple selected components as a group. Each action uses one undo step.
+
+## 0.6.11
+
+- Ctrl+click selects multiple canvas components. Ctrl+V pastes the parts, and Ctrl+Shift+V also restores matching wires.
+
+## 0.6.10
+
+- Pasting a part into another project reconnects wires to matching parts and compatible board pins.
+
+## 0.6.9
+
+- Copy and paste canvas parts and boards across open Velxio editor tabs.
+
+## 0.6.8
+
+### Added
+
+- DC-DC Boost Converter (adjustable, 2 A): the MT3608-style module, pins
+  `VIN+` / `VIN-` (left) and `VOUT+` / `VOUT-` (right), output set by `vout`
+  (5-28 V) and shown on the board. In the electrical simulation it holds the
+  output while the input is at least about 2 V and draws
+  P_out / (efficiency x V_in) from its input.
+
+### Changed
+
+- MAX17048 fuel gauge pins now match the Adafruit #5580 board: header `VIN`,
+  `GND`, `SCL`, `SDA`, `INT`, `QStart`; JST connectors − left of +; the JP2
+  battery pads `BAT` and `BAT_GND`. Projects using the old `BAT+`, `ALRT`
+  and `QSTRT` names are renamed on load.
+
+## 0.6.7
+
+### Added
+
+- XIAO ESP32-S3: the six test pads under the board (TP1-TP6 on the Seeed
+  schematic) are pins: `MTMS`, `MTDI`, `MTDO`, `MTCK` (GPIO42/41/40/39),
+  `GND.2` and `EN`, drawn dashed on the front above the battery pads.
+
+## 0.6.6
+
+### Added
+
+- XIAO ESP32-S3: the LiPo pads under the board (`BAT+`, `BAT-`) are pins,
+  drawn dashed on the front as on the XIAO ESP32-C6. `BAT-` is ground; `BAT+`
+  is the battery you wire to it.
+
+## 0.6.5
+
+### Added
+
+- **Seeed XIAO ESP32-S3** board (`xiao-esp32-s3`), for Arduino and Rust.
+- **Rust (esp-hal) on the ESP32-S3**: *Velxio: New Project* offers a Rust
+  project for the XIAO ESP32-S3 as well as the XIAO ESP32-C6, and Cargo
+  projects whose `velxio.toml` names an S3 board build for
+  `xtensa-esp32s3-none-elf` with Espressif's `esp` toolchain.
+  rust-analyzer gets `RUSTUP_TOOLCHAIN=esp` for those projects. When Windows
+  has no `esp` toolchain, the extension shows the espup commands once.
+- `setup-wsl.sh` has an opt-in `xtensa` phase that installs the pinned `esp`
+  toolchain (1.97.0.0, sha256-checked) for the WSL backend.
+
+### Fixed
+
+- *Export Rust Project* keeps the board from `velxio.toml` instead of always
+  writing the XIAO ESP32-C6.
+
+### Needs
+
+- The S3 Rust lane needs a `libqemu-xtensa` with `velxio_cap_s3` 5 or later
+  (docs/BUILD-QEMU.md section 8). With the distributed library, an S3 Rust
+  image boots, but its interrupts do not work, and the serial monitor says
+  so.
+
+## 0.6.4
+
+### Added
+
+- **MAX17048 LiPo Fuel Gauge** (`max17048`) is now the whole Adafruit 5580
+  breakout:
+  - Its two JST-PH battery connectors are pins (`JST1±`, `JST2±`), wired
+    straight through. The battery plugs into one, and the other goes to the
+    board's battery pads, so the battery lead is not split.
+  - Its two STEMMA QT sockets are pins (`QT1-*`, `QT2-*`: GND, VIN, SDA,
+    SCL).
+  - The header has the board's VIN and QSTRT pins.
+- MAX17048 alerts: VH / VL against VALRT, HD below the ATHD threshold, and
+  SC on each 1 % with ALSC. Any of them sets CONFIG.ALRT and pulls the ALRT
+  (INT) pin low, on boards that run in the tab and on QEMU boards.
+- With VIN on a supply, the breakout's 10 kΩ pull-ups on SDA, SCL and INT
+  are on the board pins those lines are wired to.
+
+### Changed
+
+- The MAX17048 part is wider (136 px), to fit the 7-pin header in the
+  board's order. Wires attached to it follow its pins.
+- The circuit checks treat a part with internally joined pins (the gauge's
+  connectors) as a real part, not as wiring: its supply and ground checks
+  still run.
+- `npm run install:local` builds, packages and installs the extension in one
+  step.
+
+## 0.6.3
+
+### Added
+
+- Part: **NeoPixel Strip (WS2812B)** (`neopixel-strip`): 1 to 144 pixels,
+  four pixel pitches, white or black PCB, +5V / DIN / GND at the input end
+  and +5V / DOUT / GND at the output end. A strip of 1 is a single cut piece.
+
+### Changed
+
+- Addressable parts chain: a strip, single NeoPixel, LED ring or NeoPixel
+  matrix whose DIN is wired to another one's DOUT shows the pixels after
+  the ones upstream, as a cut WS2812B strip does. A single NeoPixel wired to
+  a pin now shows pixel 0 of the stream (it showed the last one).
+- ESP32: several WS2812 parts on one pin all receive the frames (only the
+  last one attached did).
+
+## 0.6.2
+
+### Added
+
+- Parts: **LiPo Battery (1S, 3.7V)** (`lipo-battery`), a cell whose voltage
+  follows its charge, with a Charge slider while it runs; and the
+  **MAX17048 LiPo Fuel Gauge** (`max17048`, Adafruit 5580) at 0x36, which
+  reads the cell voltage on its BAT+ pin and answers the guest over I2C,
+  in the panel and on the ESP32 QEMU backend.
+
 ## 0.6.1
 
 ### Fixed

@@ -36,7 +36,7 @@ try:
         DS1307Slave as _DS1307Slave, DS3231Slave as _DS3231Slave,
         I2CWriteSink as _I2CWriteSink, find_build_times as _find_build_times,
         rtc_slave as _rtc_slave, bmp280_slave as _bmp280_slave,
-        mpu6050_slave as _mpu6050_slave,
+        mpu6050_slave as _mpu6050_slave, max17048_slave as _max17048_slave,
     )
 except ImportError:
     import importlib.util as _ilu, pathlib as _pl, sys as _sys
@@ -52,6 +52,7 @@ except ImportError:
     _rtc_slave = _mod.rtc_slave
     _bmp280_slave = _mod.bmp280_slave
     _mpu6050_slave = _mod.mpu6050_slave
+    _max17048_slave = _mod.max17048_slave
 
 _stdout_lock = threading.Lock()
 
@@ -205,6 +206,10 @@ def main() -> None:
             # for the DS3231, so the first read is already what the tab's
             # model shows.
             _i2c_slaves[addr] = _rtc_slave(stype, s, _firmware_build_times)
+        elif stype == 'max17048':
+            # Fixed at 0x36, at the cell voltage the tab sent (vcell_mv).
+            addr = int(s.get('addr', 0x36))
+            _i2c_slaves[addr] = _max17048_slave(s)
         elif stype in ('ssd1306', 'pcf8574'):
             sink = _I2CWriteSink.from_record(stype, s, _emit)
             _i2c_slaves[sink.addr] = sink
@@ -407,6 +412,8 @@ def main() -> None:
                             # the slider moved to, or the tab's clock sent
                             # again. This branch asked for an update() the
                             # twin did not have, and never ran.
+                            slave.update(**cmd)
+                        elif stype == 'max17048' and slave is not None:
                             slave.update(**cmd)
                     except Exception as e:
                         _log(f'sensor_update failed: {e!r}')

@@ -38,10 +38,14 @@ from app.services.esp32_i2c_slaves import (
     DS3231Slave,
     DS3231_RULES,
     I2CWriteSink,
+    MAX17048_RULES,
+    MAX17048Slave,
     MPU6050Slave,
     MPU6050_RULES,
     TabClock,
     find_build_times,
+    lipo_soc_from_mv,
+    max17048_slave,
     parse_ad0,
     parse_variant,
     I2C_START_RECV,
@@ -1235,6 +1239,142 @@ for _cls, _test, _vectors in ((DS1307Slave, TestDS1307Slave, DS1307_VECTORS),
 
 # ── Runner ────────────────────────────────────────────────────────────────────
 
+# ══════════════════════════════════════════════════════════════════════════════
+# MAX17048 Slave Tests
+# ══════════════════════════════════════════════════════════════════════════════
+
+# The bus vectors the tab model replays too (frontend/src/__tests__/
+# max17048-vectors.test.ts). The format is in the README next to the file.
+MAX17048_VECTORS = json.loads((VECTOR_DIR / 'max17048.json').read_text(encoding='utf-8'))
+MAX17048_ADDR = int(MAX17048_VECTORS['address'], 16)
+
+
+def max17048_rules_as_json() -> dict:
+    """MAX17048_RULES as the vector file writes it."""
+    r = MAX17048_RULES
+    return {
+        'power_on': {f'{k:02X}': f'{v:02X}' for k, v in r['power_on'].items()},
+        'writable': [f'{reg:02X}' for reg in r['writable']],
+        'write_only': [f'{reg:02X}' for reg in r['write_only']],
+        'reset_command': [f'{b:02X}' for b in r['reset_command']],
+        'vcell_register': f'{r["vcell_register"]:02X}',
+        'soc_register': f'{r["soc_register"]:02X}',
+        'vcell_uv_per_lsb': r['vcell_uv_per_lsb'],
+        'soc_lsb_per_percent': r['soc_lsb_per_percent'],
+        'crate_percent_per_hour_per_lsb': r['crate_percent_per_hour_per_lsb'],
+        'powered_mv': r['powered_mv'],
+        'ocv_curve': [list(p) for p in r['ocv_curve']],
+        'valrt_mv_per_lsb': r['valrt_mv_per_lsb'],
+        'status_bits': {k: f'{v:02X}' for k, v in r['status_bits'].items()},
+        'config_bits': {k: f'{v:02X}' for k, v in r['config_bits'].items()},
+        'athd_full_percent': r['athd_full_percent'],
+    }
+
+
+class TestMAX17048Slave(unittest.TestCase):
+
+    def setUp(self):
+        self.slave = MAX17048Slave(MAX17048_ADDR)
+        self.slave.update(**MAX17048_VECTORS['inputs'])
+
+    def read16(self, reg: int, slave=None) -> int:
+        hi, lo = i2c_read_seq(slave or self.slave, reg, 2)
+        return (hi << 8) | lo
+
+    def test_answers_at_0x36(self):
+        self.assertEqual(self.slave.addr, 0x36)
+        self.assertEqual(max17048_slave({}).addr, 0x36)
+
+    def test_version_is_0x0012(self):
+        self.assertEqual(self.read16(0x08), 0x0012)
+
+    def test_config_and_hibrt_power_on(self):
+        self.assertEqual(self.read16(0x0C), 0x971C)
+        self.assertEqual(self.read16(0x0A), 0x8030)
+        self.assertEqual(self.read16(0x1A), 0x0100)
+
+    def test_vcell_is_78_125_uv_per_lsb(self):
+        for mv in (3400, 3700, 3850, 4200):
+            self.slave.update(vcell_mv=mv)
+            self.assertAlmostEqual(self.read16(0x02) * 78.125 / 1000, mv, delta=0.08)
+
+    def test_soc_follows_the_ocv_curve(self):
+        for mv, pct in ((3400, 0), (3700, 28), (3850, 59), (4050, 84.5), (4200, 100), (4400, 100), (3000, 0)):
+            self.slave.update(vcell_mv=mv)
+            self.assertEqual(self.read16(0x04) / 256, pct, mv)
+        self.assertAlmostEqual(lipo_soc_from_mv(3633), 15.28, places=9)
+
+    def test_a_two_byte_read_moves_the_pointer_per_byte(self):
+        self.assertEqual(i2c_read_seq(self.slave, 0x02, 4), [0xC0, 0x80, 0x3B, 0x00])
+        self.assertEqual(i2c_read_seq(self.slave, 0x09, 2), [0x12, 0x80])
+
+    def test_the_panel_voltage_is_used_when_the_update_has_no_vcell(self):
+        self.slave.update(voltage=3.7)
+        self.assertEqual(self.slave.vcell_mv, 3700)
+        # A record that carries both: the solved cell wins.
+        self.slave.update(voltage=4.2, vcell_mv=3650)
+        self.assertEqual(self.slave.vcell_mv, 3650)
+        # A value that is not a number leaves the cell where it was.
+        self.slave.update(vcell_mv='x')
+        self.assertEqual(self.slave.vcell_mv, 3650)
+
+    def test_cmd_0x5400_resets_and_its_last_byte_is_not_acknowledged(self):
+        i2c_write_reg(self.slave, 0x0C, 0x00, 0x00)
+        i2c_write_reg(self.slave, 0x1A, 0x00)
+        self.assertEqual(self.read16(0x0C), 0x0000)
+        s = self.slave
+        self.assertEqual(s.handle_event(I2C_START_SEND), 0)
+        self.assertEqual(s.handle_event(i2c_write(0xFE)), 0)
+        self.assertEqual(s.handle_event(i2c_write(0x54)), 0)
+        self.assertNotEqual(s.handle_event(i2c_write(0x00)), 0, 'the chip resets before its ACK')
+        s.handle_event(I2C_FINISH)
+        self.assertEqual(self.read16(0x0C), 0x971C)
+        self.assertEqual(self.read16(0x1A), 0x0100, 'RI is set again after the reset')
+
+    def test_unpowered_it_does_not_acknowledge(self):
+        self.slave.update(vcell_mv=2000)
+        self.assertFalse(self.slave.powered())
+        self.assertNotEqual(self.slave.handle_event(I2C_START_SEND), 0)
+        self.assertNotEqual(self.slave.handle_event(I2C_START_RECV), 0)
+        self.assertNotEqual(self.slave.handle_event(i2c_write(0x08)), 0)
+        self.assertEqual(self.slave.handle_event(I2C_READ), 0xFF)
+        self.slave.update(vcell_mv=3700)
+        self.assertEqual(self.slave.handle_event(I2C_START_SEND), 0)
+
+    def test_the_worker_record_starts_it_at_the_tabs_cell(self):
+        slave = max17048_slave({'addr': 0x36, 'owner': 'gauge', 'vcell_mv': 4000, 'voltage': 3.85})
+        self.assertEqual(self.read16(0x02, slave), 51200)
+        slave = max17048_slave({'voltage': 3.7})
+        self.assertEqual(slave.vcell_mv, 3700)
+
+    def test_starts_from_the_values_the_panel_starts_from(self):
+        self.assertEqual(MAX17048Slave().inputs(), MAX17048_VECTORS['inputs'])
+
+    def test_rules_are_the_table_the_shared_vectors_carry(self):
+        self.assertEqual(max17048_rules_as_json(), MAX17048_VECTORS['rules'])
+
+    def test_the_vectors_are_the_format_this_runner_reads(self):
+        self.assertEqual(MAX17048_VECTORS['format'], 1)
+        self.assertEqual(MAX17048_VECTORS['device'], 'max17048')
+        self.assertGreaterEqual(len(MAX17048_VECTORS['vectors']), 9)
+
+
+def _max17048_vector_case(vector: dict, flavour: str):
+    def case(self):
+        slave = MAX17048Slave(MAX17048_ADDR)
+        slave.update(**MAX17048_VECTORS['inputs'])
+        replay_vector(self, slave, vector, flavour)
+    case.__doc__ = f'{vector["name"]} ({flavour})'
+    return case
+
+
+for _flavour in BUS_FLAVOURS:
+    for _n, _vector in enumerate(MAX17048_VECTORS['vectors'], start=1):
+        setattr(TestMAX17048Slave,
+                f'test_vector_{_n:02d}_{_flavour.replace("-", "_")}',
+                _max17048_vector_case(_vector, _flavour))
+
+
 if __name__ == '__main__':
     print('=' * 60)
     print('ESP32 I2C Slave Tests')
@@ -1248,6 +1388,7 @@ if __name__ == '__main__':
         TestTabClock,
         TestFindBuildTimes,
         TestI2CWriteSink,
+        TestMAX17048Slave,
         TestMPU6050Slave,
     ]:
         suite.addTests(loader.loadTestsFromTestCase(cls))

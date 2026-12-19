@@ -72,6 +72,18 @@ export const VCC_PIN_RE = /^(vcc|vdd|vcc_rail|5v|3v3|3\.3v)$/i;
 /** The `vcc_rail` node named anywhere in a card: as a terminal or inside V(). */
 const VCC_RAIL_TOKEN = /\bvcc_rail\b/;
 
+/**
+ * A transistor terminal that switches a load: a MOSFET's drain or a BJT's
+ * collector. A net on one is never ground by a part's pin name alone.
+ */
+export function isSwitchedTerminal(metadataId: string, pinName: string): boolean {
+  return (
+    (metadataId === 'mosfet-driver' && (pinName === 'OUT' || pinName === 'LOAD-')) ||
+    (metadataId.startsWith('mosfet-') && pinName === 'D') ||
+    (metadataId.startsWith('bjt-') && pinName === 'C')
+  );
+}
+
 /** metadataId prefixes of components that must NOT be auto-canonicalized
  *  by the pin-name regex (their pins are just probe labels). */
 function skipCanonicalization(metadataId: string): boolean {
@@ -213,7 +225,22 @@ export function buildNetlist(input: BuildNetlistInput): BuildNetlistResult {
       }
     }
   };
-  hinted(GROUND_PIN_RE, (key) => uf.setCanonical(key, '0'));
+  // A GND pin is a guess the same way, and a transistor's drain or collector
+  // beats it: a load whose GND pin is switched low-side (an N-MOSFET or NPN
+  // between it and ground) sits on the drain / collector net, and pinning
+  // that net to "0" shorted the switch out, so the load stayed powered with
+  // the gate low.
+  const switched = new Set<string>();
+  for (const comp of components) {
+    for (const pinName of pinsReferencedByWires(comp.id, wires)) {
+      if (isSwitchedTerminal(comp.metadataId, pinName)) {
+        switched.add(uf.root(pinKey(comp.id, pinName)));
+      }
+    }
+  }
+  hinted(GROUND_PIN_RE, (key) => {
+    if (!switched.has(uf.root(key))) uf.setCanonical(key, '0');
+  });
   // A VCC pin is a guess as well, and a supply the user wired beats it. On a
   // net that a battery, a bench supply, a generator or a regulator holds, or
   // that one reaches through a switch, an ammeter or any series part, the

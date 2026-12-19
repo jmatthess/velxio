@@ -57,10 +57,56 @@ export const COMPONENT_RATINGS: Record<string, ComponentRating> = {
   dht22: { label: 'DHT22 sensor', supplyPins: [{ name: 'VCC', absMaxVoltage: 6 }], gndPins: ['GND'] },
   dht11: { label: 'DHT11 sensor', supplyPins: [{ name: 'VCC', absMaxVoltage: 5.5 }], gndPins: ['GND'] },
   bmp280: { label: 'BMP280 sensor', supplyPins: [{ name: 'VCC', absMaxVoltage: 6 }], gndPins: ['GND'] },
+  // MAX17048 fuel gauge breakout (Adafruit #5580): VBAT (the BAT pad) feeds
+  // the chip's VDD and CELL pins. The datasheet's absolute maximum for VDD is 6 V; it is
+  // meant for one LiPo cell (4.2 V full). Either JST-PH battery connector is
+  // the same node as BAT / GND, so wiring only a connector powers it. VIN
+  // (or a STEMMA QT socket's V+) feeds only the board's pull-ups and LED;
+  // Adafruit gives it 3-5 V.
+  max17048: {
+    label: 'MAX17048 fuel gauge',
+    supplyPins: [
+      { name: 'BAT', absMaxVoltage: 6 },
+      { name: 'JST1+', absMaxVoltage: 6 },
+      { name: 'JST2+', absMaxVoltage: 6 },
+      { name: 'VIN', absMaxVoltage: 6 },
+      { name: 'QT1-VIN', absMaxVoltage: 6 },
+      { name: 'QT2-VIN', absMaxVoltage: 6 },
+    ],
+    gndPins: ['GND', 'BAT_GND', 'JST1-', 'JST2-', 'QT1-GND', 'QT2-GND'],
+  },
+  // MT3608-style boost module: the MT3608's VIN is rated to 24 V (abs. max
+  // 24 V, datasheet). VOUT+ is the module's own output, not a supply pin.
+  'boost-converter': {
+    label: 'DC-DC boost converter',
+    supplyPins: [{ name: 'VIN+', absMaxVoltage: 24 }],
+    gndPins: ['VIN-', 'VOUT-'],
+  },
+  // Adafruit MOSFET Driver (#5648): V+ is rated 3-30 V (the AO3406 is a
+  // 30 V part). The signal input takes 2.5-20 V.
+  'mosfet-driver': {
+    label: 'MOSFET driver',
+    supplyPins: [
+      { name: 'V+', absMaxVoltage: 30 },
+      { name: 'JST-V+', absMaxVoltage: 30 },
+      { name: 'LOAD+', absMaxVoltage: 30 },
+    ],
+    gndPins: ['GND', 'JST-GND'],
+  },
   'hc-sr04': { label: 'HC-SR04 sensor', supplyPins: [{ name: 'VCC', absMaxVoltage: 6 }], gndPins: ['GND'] },
   mpu6050: { label: 'MPU6050 IMU', supplyPins: [{ name: 'VCC', absMaxVoltage: 6 }], gndPins: ['GND'] },
   servo: { label: 'servo motor', supplyPins: [{ name: 'V+', absMaxVoltage: 7.2 }], gndPins: ['GND'] },
   neopixel: { label: 'NeoPixel', supplyPins: [{ name: 'VDD', absMaxVoltage: 6 }], gndPins: ['VSS', 'GND'] },
+  // WS2812B strip / cut piece: the same pixel as `neopixel`, fed from either
+  // end's +5V pad.
+  'neopixel-strip': {
+    label: 'NeoPixel strip',
+    supplyPins: [
+      { name: '5V', absMaxVoltage: 6 },
+      { name: '5V_OUT', absMaxVoltage: 6 },
+    ],
+    gndPins: ['GND', 'GND_OUT'],
+  },
   // Mini illuminated pushbutton (Adafruit #3105): the tactile switch is rated
   // 12 V (and 50 mA, which this voltage-only check does not cover). Checked as
   // the voltage across the open contacts. The 16 mm part (#1477) publishes no

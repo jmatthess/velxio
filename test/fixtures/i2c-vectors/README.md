@@ -11,6 +11,7 @@ that pass the same file cannot drift apart again.
 | `ds1307.json` | DS1307 real-time clock | `frontend/src/__tests__/rtc-vectors.test.ts` (tab model), `test/backend/unit/test_i2c_slaves.py` (backend twin), and the compiled model `buses/models/ds1307.c` in both hosts: `frontend/src/__tests__/rtc-vectors-wasm.test.ts`, `test/backend/unit/test_wasm_i2c_models.py` |
 | `ds3231.json` | DS3231 real-time clock | `frontend/src/__tests__/rtc-vectors.test.ts` (tab model), `test/backend/unit/test_i2c_slaves.py` (backend twin), and the compiled model `buses/models/ds3231.c` in both hosts: `frontend/src/__tests__/rtc-vectors-wasm.test.ts`, `test/backend/unit/test_wasm_i2c_models.py` |
 | `bmp280.json` | Bosch BMP280 | `frontend/src/__tests__/bmp280-vectors.test.ts` (the part, which runs the compiled model by default, and the tab model), `test/backend/unit/test_i2c_slaves.py` (backend twin), and the compiled model `buses/models/bmp280.c` in both hosts: `frontend/src/__tests__/bmp280-vectors-wasm.test.ts`, `test/backend/unit/test_wasm_i2c_models.py` |
+| `max17048.json` | MAX17048 LiPo fuel gauge (Adafruit #5580) | `frontend/src/__tests__/max17048-vectors.test.ts` (the part on the bus fabric and the tab model `parts/max17048Model.ts`), `test/backend/unit/test_i2c_slaves.py` (backend twin). No compiled model. Its `ocv_curve` is also the `lipo-battery` part's (`simulation/lipoOcv.ts`) |
 
 ## The parity gate
 

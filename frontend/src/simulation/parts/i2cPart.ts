@@ -57,6 +57,8 @@ export function i2cTargetOf(
     modelMemory?: () => WebAssembly.Memory | null;
   } = {
     start: (_address, read) => {
+      // An unpowered chip does not pull SDA low for its address.
+      if (device.powered?.() === false) return false;
       if (open && !read) device.stop?.();
       open = true;
       device.start?.(read);

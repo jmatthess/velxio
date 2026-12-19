@@ -130,7 +130,9 @@ FEATURES: tuple[str, ...] = (
 # a Rust image never reaches main; 3 = the interrupt matrix with OR'd CPU lines
 # and PRO_/APP_INTR_STATUS_0..3 (0048); 4 = GPIO_STATUS latching as the
 # hardware does (0049), which esp-hal GPIO handlers need: on 3 alone a GPIO
-# #[handler] still livelocks. Its other features join as the xtensa
+# #[handler] still livelocks; 5 = CPENABLE 0xff at core reset like the
+# silicon (0050): below it the handler's FP context save (rur.fcr) faults
+# into endless double exceptions. Its other features join as the xtensa
 # series lands them. The C3 and C6 boot esp-hal on any library that runs them,
 # so they have no rust_boot row.
 FEATURE_MIN_REV: dict[tuple[str, str], int] = {
@@ -140,7 +142,7 @@ FEATURE_MIN_REV: dict[tuple[str, str], int] = {
     # ESP32-S3.
     ('esp32s3', 'buses'): 0,
     ('esp32s3', 'rust_boot'): 2,
-    ('esp32s3', 'rust_interrupts'): 4,
+    ('esp32s3', 'rust_interrupts'): 5,
     # ESP32-C3: the waveform export is shared with the C6 in libqemu-riscv32
     # and used on the C3 whenever it is there.
     ('esp32c3', 'ledc_waveform'): 0,

@@ -10,6 +10,8 @@
  * `message` events on window exactly like VS Code does.
  */
 
+import type { CanvasClipboard } from '@velxio/store/useSimulatorStore';
+
 interface VsCodeApi {
   postMessage(message: unknown): void;
 }
@@ -50,6 +52,7 @@ export type ToWebviewMessage =
   | { type: 'setApiBase'; apiBase: string }
   | { type: 'compileStatus'; state: 'compiling' | 'success' | 'error'; message?: string }
   | { type: 'setProject'; text: string }
+  | { type: 'setCanvasClipboard'; clipboard: CanvasClipboard }
   | { type: 'setNote'; note: string | null }
   | { type: 'request'; id: number; op: 'vlxPayload' | 'wokwiDiagram' | 'testView' }
   | { type: 'testMove'; dx: number; dy: number }

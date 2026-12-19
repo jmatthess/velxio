@@ -22,7 +22,7 @@
  * the board's pin mapping, so it is unit-testable without the store.
  */
 
-import { breadboardGroupKey, hasInternalNets } from '../utils/breadboardNets';
+import { breadboardGroupKey, hasInternalNets, isWiringOnly } from '../utils/breadboardNets';
 import { isJunction } from '../utils/junction';
 
 export interface SameBoardNetEndpoint {
@@ -92,9 +92,16 @@ export function sameBoardNets(input: SameBoardNetInput): number[][] {
       kinds.set(key, { passive: true });
       return key;
     }
-    if (meta !== undefined && hasInternalNets(meta)) {
-      const group = breadboardGroupKey(meta, ep.pinName);
-      const key = group ? `g::${ep.componentId}::${group}` : `p::${ep.componentId}::${ep.pinName}`;
+    const group = meta !== undefined && hasInternalNets(meta) ? breadboardGroupKey(meta, ep.pinName) : null;
+    if (group) {
+      const key = `g::${ep.componentId}::${group}`;
+      kinds.set(key, { passive: true });
+      return key;
+    }
+    // An ungrouped pin of pure wiring is still a passive junction; an
+    // ungrouped pin of a real part (a gauge's SDA) is that part's own pin.
+    if (meta !== undefined && isWiringOnly(meta)) {
+      const key = `p::${ep.componentId}::${ep.pinName}`;
       kinds.set(key, { passive: true });
       return key;
     }

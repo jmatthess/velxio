@@ -21,13 +21,19 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import ReactMarkdown from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { PropertyDescriptor } from '../types/component-metadata';
 import { loadDoc, productPageHref, productLinkKind, type ComponentDoc } from './componentDocs';
 import { trackProductPageClick } from '../utils/analytics';
 import { scalableSvgThumbnail } from '../utils/svgThumbnail';
 import './ComponentInfoPanel.css';
+
+const docImages = import.meta.glob<string>('./component-docs/images/*.png', {
+  eager: true,
+  query: '?url',
+  import: 'default',
+});
 
 export interface PanelData {
   id: string; // component / board id — used to look up the Markdown doc
@@ -133,7 +139,15 @@ export const ComponentInfoBody: React.FC<{
           leaving the reader looking at an empty panel wondering if it broke. */}
       {doc?.body ? (
         <div className="cip-doc">
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>{doc.body}</ReactMarkdown>
+          <ReactMarkdown
+            remarkPlugins={[remarkGfm]}
+            urlTransform={(url, key) =>
+              (key === 'src' ? docImages[`./component-docs/${url}`] : undefined) ??
+              defaultUrlTransform(url)
+            }
+          >
+            {doc.body}
+          </ReactMarkdown>
         </div>
       ) : data.description ? (
         <p className="cip-desc">{data.description}</p>

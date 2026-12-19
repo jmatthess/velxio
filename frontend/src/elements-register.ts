@@ -13,6 +13,7 @@ import './velxio-elements';
 // velxio-elements/ (each module self-registers its tags, guarded against
 // double-registration and non-DOM environments).
 import './components/velxio-components/Attiny85Element';
+import './components/velxio-components/BatteryElements';
 import './components/velxio-components/Bmp280Element';
 import './components/velxio-components/DiodeElements';
 import './components/velxio-components/Ds3231Element';
@@ -25,9 +26,11 @@ import './components/velxio-components/IlluminatedPushbuttonElements';
 import './components/velxio-components/LogicGateElements';
 import './components/velxio-components/LogicICElements';
 import './components/velxio-components/MotorDriverElements';
+import './components/velxio-components/NeopixelStripElement';
 import './components/velxio-components/OpAmpElements';
 import './components/velxio-components/PiPicoWElement';
 import './components/velxio-components/PowerElements';
+import './components/velxio-components/MosfetDriverElement';
 import './components/velxio-components/RaspberryPi3Element';
 import './components/velxio-components/RaspberryPi4Element';
 import './components/velxio-components/RaspberryPi5Element';

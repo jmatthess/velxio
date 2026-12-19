@@ -164,6 +164,7 @@ export const ACTIVE_DEVICE_PREFIXES: readonly string[] = Object.freeze([
   'led',           // technically a diode — current sense uses SPICE
   'relay',         // coil drive + contact behavior is electrically active
   '7805', '7812', '7905', 'lm317',  // regulators (3-terminal active)
+  'boost-converter',               // DC-DC boost module
 ]);
 
 export function isActiveDevice(metadataId: string): boolean {

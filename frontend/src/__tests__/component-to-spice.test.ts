@@ -57,6 +57,7 @@ const MINIMAL_FIXTURES: Record<string, Fixture> = {
   'bjt-2n3906': { pins: ['C', 'B', 'E'] },
   'bjt-bc557': { pins: ['C', 'B', 'E'] },
   'mosfet-2n7000': { pins: ['D', 'G', 'S'] },
+  'mosfet-driver': { pins: ['IN', 'V+', 'GND', 'OUT'] },
   'mosfet-irf540': { pins: ['D', 'G', 'S'] },
   'mosfet-irf9540': { pins: ['D', 'G', 'S'] },
   'mosfet-fqp27p06': { pins: ['D', 'G', 'S'] },
@@ -74,6 +75,34 @@ const MINIMAL_FIXTURES: Record<string, Fixture> = {
   'battery-9v': { pins: ['+', '−'] },
   'battery-aa': { pins: ['+', '−'] },
   'battery-coin-cell': { pins: ['+', '−'] },
+  'lipo-battery': { pins: ['+', '−'], properties: { charge: 80 } },
+  // The gauge's only card is its supply draw, BAT to GND; SCL / SDA / INT
+  // are the bus fabric's, observed through 1 MΩ here.
+  max17048: {
+    pins: ['BAT', 'GND', 'SCL', 'SDA', 'INT'],
+    topology: { BAT: 'vcc', GND: 'gnd', SCL: 'load', SDA: 'load', INT: 'load' },
+  },
+  // Boost module: VIN+ on the rail, the common ground, VOUT+ observed
+  // through 1 MΩ (its B source drives it; never short it to a rail).
+  'boost-converter': {
+    pins: ['VIN+', 'VIN-', 'VOUT+', 'VOUT-'],
+    properties: { vout: 12, efficiency: 0.9 },
+    topology: { 'VIN+': 'vcc', 'VIN-': 'gnd', 'VOUT+': 'load', 'VOUT-': 'gnd' },
+  },
+  // WS2812B strip: a quiescent load across +5V / GND, and the trace joining
+  // each end's power pads. DIN / DOUT are data, observed through 1 MΩ.
+  'neopixel-strip': {
+    pins: ['5V', 'GND', 'DIN', '5V_OUT', 'GND_OUT', 'DOUT'],
+    properties: { pixels: 8 },
+    topology: {
+      '5V': 'vcc',
+      GND: 'gnd',
+      DIN: 'load',
+      '5V_OUT': 'load',
+      GND_OUT: 'load',
+      DOUT: 'load',
+    },
+  },
   // Signal generator drives SIG via a V-source; load it to GND, don't short it.
   'signal-generator': {
     pins: ['SIG', 'GND'],

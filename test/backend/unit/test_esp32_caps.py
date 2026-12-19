@@ -185,12 +185,12 @@ class TestC6(unittest.TestCase):
 
 class TestS3(unittest.TestCase):
     def test_every_revision(self):
-        for rev in range(0, 6):
+        for rev in range(0, 7):
             lib = _Lib(velxio_cap_s3=rev) if rev else object()
             cc = caps.chip_caps(S3, lib)
             self.assertEqual((cc.chip, cc.marker, cc.revision), ('esp32s3', 'velxio_cap_s3', rev))
             want = ({'buses'} | ({'rust_boot'} if rev >= 2 else set())
-                    | ({'rust_interrupts'} if rev >= 4 else set()))
+                    | ({'rust_interrupts'} if rev >= 5 else set()))
             self.assertEqual(features_at(S3, lib), want, f'revision {rev}')
             self.assertFalse(cc.internal_nets or cc.allows('internal_nets'))
             self.assertTrue(cc.machine_present)
@@ -212,20 +212,21 @@ class TestS3(unittest.TestCase):
     def test_new_rust_warning_at_every_revision(self):
         # 0 and 1: esp-hal hangs in PLL bring-up before main (no I2C analog
         # master, 0047); 2 and 3: it boots but handlers hang (no INTR_STATUS
-        # matrix, 0048; no GPIO_STATUS latch, 0049); 4: nothing to say.
+        # matrix, 0048; no GPIO_STATUS latch, 0049; CPENABLE 0 at reset faults the
+        # handler's FP save, 0050); 5: nothing to say.
         msg = caps.rust_capability_warning(S3, True, object())
         self.assertIn('libqemu-xtensa lacks velxio_cap_s3 (needs 2)', msg)
         self.assertIn('hangs in PLL bring-up before main()', msg)
         msg = caps.rust_capability_warning(S3, True, _Lib(velxio_cap_s3=1))
         self.assertIn('velxio_cap_s3 revision 1 (needs 2)', msg)
         self.assertIn('before main()', msg)
-        for rev in (2, 3):
+        for rev in (2, 3, 4):
             msg = caps.rust_capability_warning(S3, True, _Lib(velxio_cap_s3=rev))
-            self.assertIn(f'velxio_cap_s3 revision {rev} (needs 4)', msg)
+            self.assertIn(f'velxio_cap_s3 revision {rev} (needs 5)', msg)
             self.assertIn('Rust interrupts/embassy need a newer QEMU library on this server', msg)
             self.assertNotIn('before main()', msg)
-        self.assertIsNone(caps.rust_capability_warning(S3, True, _Lib(velxio_cap_s3=4)))
-        for rev in (0, 1, 2, 3, 4):
+        self.assertIsNone(caps.rust_capability_warning(S3, True, _Lib(velxio_cap_s3=5)))
+        for rev in (0, 1, 2, 3, 4, 5):
             lib = _Lib(velxio_cap_s3=rev) if rev else object()
             self.assertIsNone(caps.rust_capability_warning(S3, False, lib))
 

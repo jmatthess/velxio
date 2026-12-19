@@ -46,6 +46,7 @@ import { markProBoardsSettled } from '@velxio/lib/proBoardRegistry';
 import {
   notifyReady,
   onMessage,
+  postToExtension,
   requestCommand,
   sendError,
   sendLog,
@@ -410,12 +411,32 @@ function App() {
     // for the importer) and may re-kind the board, so a loadHex that arrived
     // behind it must not run until the canvas has settled.
     let chain: Promise<void> = Promise.resolve();
+    let receivingClipboard = false;
     const off = onMessage((m) => {
+      if (m.type === 'setCanvasClipboard') {
+        receivingClipboard = true;
+        try {
+          useSimulatorStore.setState({ canvasClipboard: m.clipboard });
+        } finally {
+          receivingClipboard = false;
+        }
+        return;
+      }
       chain = chain.then(() => handle(m));
     });
+    const offClipboard = webviewMode === 'panel'
+      ? undefined
+      : useSimulatorStore.subscribe((state, previous) => {
+          if (!receivingClipboard && state.canvasClipboard && state.canvasClipboard !== previous.canvasClipboard) {
+            postToExtension({ type: 'copyCanvas', clipboard: state.canvasClipboard });
+          }
+        });
     if (webviewMode === 'vlx') startProjectTracking(sendProjectEdit);
     notifyReady();
-    return off;
+    return () => {
+      off();
+      offClipboard?.();
+    };
   }, [handle]);
 
   const stop = () => {
@@ -457,7 +478,7 @@ function App() {
       </div>
       {note && <div className="vx-note">{note}</div>}
       <div className="vx-canvas">
-        <SimulatorCanvas />
+        <SimulatorCanvas saveSchematic={(svg) => postToExtension({ type: 'saveSchematic', svg })} />
       </div>
       {serialOpen && (
         <div className="vx-serial">

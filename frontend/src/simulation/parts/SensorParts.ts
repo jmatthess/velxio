@@ -13,6 +13,8 @@
  *  - stepper-motor (NEMA full-step decode)
  *  - led-ring (WS2812B NeoPixel ring)
  *  - neopixel-matrix (WS2812B NeoPixel matrix)
+ *  - neopixel (single WS2812B) and neopixel-strip (WS2812B strip / cut piece);
+ *    all four chain DIN -> DOUT across parts (attachWs2812Feed, ws2812Chain.ts)
  *  - pir-motion-sensor
  *  - hc-sr04
  */
@@ -23,6 +25,9 @@ import { setAdcVoltage, emitPropertyChange, analogRailVolts, guestMillis, elemen
 import { registerSensorUpdate, unregisterSensorUpdate } from '../SensorUpdateRegistry';
 import { sensorControlDefault } from '../sensorControlConfig';
 import { useSimulatorStore } from '../../store/useSimulatorStore';
+import type { TraceState } from '../PinTrace';
+import { resolveWs2812Feed, ws2812ChainFingerprint, type Ws2812Feed } from './ws2812Chain';
+import { stripPixelCount } from '../neopixelStrip';
 
 // ─── Tilt Switch ─────────────────────────────────────────────────────────────
 
@@ -1030,24 +1035,128 @@ function attachWs2812Part(
   };
 }
 
+/**
+ * Attach a WS2812 part, wherever its DIN gets its data from.
+ *
+ * DIN on a board pin (directly, or through a series resistor): the part is the
+ * head of its chain and shows the stream from pixel 0. DIN on the DOUT of
+ * another addressable part: it shows the stream from the pixel after the last
+ * one every part upstream consumes (ws2812Chain.ts), on the board pin that
+ * heads the chain. A chain with no board pin at its head shows nothing.
+ *
+ * `onPixel` gets this part's OWN pixel index. `pixelCount`, when given, caps
+ * it: the pixels past it belong to the parts downstream.
+ *
+ * A chained part re-resolves its chain when the wires change, or when an
+ * addressable part's pixel count does: neither touches this part's own wires,
+ * so the canvas does not re-attach it for them.
+ */
+export function attachWs2812Feed(
+  simulator: unknown,
+  getArduinoPinHelper: (componentPinName: string) => number | null,
+  componentId: string | undefined,
+  onPixel: (index: number, r: number, g: number, b: number) => void,
+  pixelCount?: () => number | null,
+): () => void {
+  const local =
+    (offset: number, onLocal: (index: number, r: number, g: number, b: number) => void) =>
+    (index: number, r: number, g: number, b: number) => {
+      const k = index - offset;
+      if (k < 0) return;
+      const n = pixelCount?.();
+      if (n != null && k >= n) return;
+      onLocal(k, r, g, b);
+    };
+
+  const direct = getArduinoPinHelper('DIN');
+  if (direct !== null) return attachWs2812Part(simulator, direct, local(0, onPixel), componentId);
+  if (!componentId) return () => {};
+
+  const store = useSimulatorStore as unknown as {
+    getState?: () => TraceState;
+    subscribe?: (fn: (s: TraceState) => void) => () => void;
+  };
+  if (typeof store?.getState !== 'function') return () => {};
+
+  // Pixels this part has lit, so a chain that changes under it (cut, rewired,
+  // a part upstream grown) does not leave the old frame on it.
+  const lit = new Set<number>();
+  const track = (k: number, r: number, g: number, b: number) => {
+    if (r || g || b) lit.add(k);
+    else lit.delete(k);
+    onPixel(k, r, g, b);
+  };
+  const blank = () => {
+    for (const k of lit) onPixel(k, 0, 0, 0);
+    lit.clear();
+  };
+
+  let key: string | null = null;
+  let detach: (() => void) | null = null;
+  const bind = (state: TraceState) => {
+    let feed: Ws2812Feed | null = null;
+    try {
+      feed = resolveWs2812Feed(state, componentId);
+    } catch (e) {
+      console.warn(`[ws2812] could not resolve the chain feeding ${componentId}:`, e);
+    }
+    const next = feed ? `${feed.pin}:${feed.offset}` : '';
+    if (next === key) return;
+    key = next;
+    detach?.();
+    detach = null;
+    blank();
+    if (feed) detach = attachWs2812Part(simulator, feed.pin, local(feed.offset, track), componentId);
+  };
+
+  let state = store.getState();
+  bind(state);
+  let fingerprint = ws2812ChainFingerprint(state);
+  const unsubStore =
+    store.subscribe?.((s) => {
+      if (s === state) return;
+      const wiresChanged = s?.wires !== state?.wires;
+      const compsChanged = s?.components !== state?.components;
+      state = s;
+      if (!wiresChanged && !compsChanged) return;
+      const fp = ws2812ChainFingerprint(s);
+      if (!wiresChanged && fp === fingerprint) return;
+      fingerprint = fp;
+      bind(s);
+    }) ?? (() => {});
+
+  return () => {
+    unsubStore();
+    detach?.();
+    detach = null;
+  };
+}
+
+/** A pixel count an element reports, or null when it reports none. */
+function elementCount(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+}
+
 // ─── LED Ring (WS2812B NeoPixel ring) ────────────────────────────────────────
 
 PartSimulationRegistry.register('led-ring', {
   attachEvents: (element, simulator, getArduinoPinHelper, componentId) => {
-    const pinDIN = getArduinoPinHelper('DIN');
-    if (pinDIN === null) return () => {};
-
     const el = element as any;
-
-    const unsub = attachWs2812Part(simulator, pinDIN, (index, r, g, b) => {
-      try {
-        el.setPixel(index, { r, g, b });
-      } catch (_) {
-        // setPixel not yet available (element not upgraded) — ignore
-      }
-    }, componentId);
-
-    return unsub;
+    return attachWs2812Feed(
+      simulator,
+      getArduinoPinHelper,
+      componentId,
+      (index, r, g, b) => {
+        try {
+          el.setPixel(index, { r, g, b });
+        } catch (_) {
+          // setPixel not yet available (element not upgraded) — ignore
+        }
+      },
+      () => elementCount(el.pixels),
+    );
   },
 });
 
@@ -1055,45 +1164,71 @@ PartSimulationRegistry.register('led-ring', {
 
 PartSimulationRegistry.register('neopixel-matrix', {
   attachEvents: (element, simulator, getArduinoPinHelper, componentId) => {
-    const pinDIN = getArduinoPinHelper('DIN');
-    if (pinDIN === null) return () => {};
-
     const el = element as any;
-
-    const unsub = attachWs2812Part(simulator, pinDIN, (index, r, g, b) => {
-      const cols: number = el.cols ?? 8;
-      const row = Math.floor(index / cols);
-      const col = index % cols;
-      try {
-        el.setPixel(row, col, { r, g, b });
-      } catch (_) {
-        // ignore
-      }
-    }, componentId);
-
-    return unsub;
+    return attachWs2812Feed(
+      simulator,
+      getArduinoPinHelper,
+      componentId,
+      (index, r, g, b) => {
+        const cols: number = el.cols ?? 8;
+        const row = Math.floor(index / cols);
+        const col = index % cols;
+        try {
+          el.setPixel(row, col, { r, g, b });
+        } catch (_) {
+          // ignore
+        }
+      },
+      () => {
+        const rows = elementCount(el.rows);
+        const cols = elementCount(el.cols);
+        return rows !== null && cols !== null ? rows * cols : null;
+      },
+    );
   },
 });
 
 // ─── Single NeoPixel (WS2812B) ───────────────────────────────────────────────
 
 /**
- * Single addressable RGB LED — decodes the WS2812B data stream on DIN.
+ * Single addressable RGB LED — decodes the WS2812B data stream on DIN. Like
+ * the real pixel it keeps the first pixel of its stream and passes the rest on.
  */
 PartSimulationRegistry.register('neopixel', {
   attachEvents: (element, simulator, getArduinoPinHelper, componentId) => {
-    const pinDIN = getArduinoPinHelper('DIN');
-    if (pinDIN === null) return () => {};
-
     const el = element as any;
+    return attachWs2812Feed(
+      simulator,
+      getArduinoPinHelper,
+      componentId,
+      (_index, r, g, b) => {
+        el.r = r / 255;
+        el.g = g / 255;
+        el.b = b / 255;
+      },
+      () => 1,
+    );
+  },
+});
 
-    const unsub = attachWs2812Part(simulator, pinDIN, (_index, r, g, b) => {
-      el.r = r / 255;
-      el.g = g / 255;
-      el.b = b / 255;
-    }, componentId);
+// ─── NeoPixel strip (WS2812B 5050 flexible strip, or a piece cut from one) ──
 
-    return unsub;
+PartSimulationRegistry.register('neopixel-strip', {
+  attachEvents: (element, simulator, getArduinoPinHelper, componentId) => {
+    const el = element as any;
+    return attachWs2812Feed(
+      simulator,
+      getArduinoPinHelper,
+      componentId,
+      (index, r, g, b) => {
+        try {
+          el.setPixel(index, { r, g, b });
+        } catch (_) {
+          // element not upgraded yet — ignore
+        }
+      },
+      () => stripPixelCount(el.pixels),
+    );
   },
 });
 

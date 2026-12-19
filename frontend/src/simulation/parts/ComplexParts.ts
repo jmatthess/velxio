@@ -512,15 +512,22 @@ PartSimulationRegistry.register('servo', {
  */
 PartSimulationRegistry.register('buzzer', {
   attachEvents: (element, avrSimulator, getArduinoPinHelper, _componentId, getPinResolver) => {
-    const pinSIG =
-      getArduinoPinHelper('1') ?? getArduinoPinHelper('+') ?? getArduinoPinHelper('POS');
+    // Wokwi colours pin 2 red. Older diagrams drive pin 1 instead.
+    const signalNames = ['2', '+', 'POS', '1'];
+    let pinSIG: number | null = null;
+    let signalName: string | undefined;
+    for (const name of signalNames) {
+      const pin = getArduinoPinHelper(name);
+      if (pin != null && pin >= 0) {
+        pinSIG = pin;
+        signalName = name;
+        break;
+      }
+    }
     const pinManager = (avrSimulator as any).pinManager;
     // PWM tracking still needs the integer pin number; resolver doesn't
     // expose duty. The HIGH/LOW path migrates to PinResolver below.
-    const useResolver = typeof getPinResolver === 'function';
-    const sigResolver = useResolver
-      ? getPinResolver!('1') ?? getPinResolver!('+') ?? getPinResolver!('POS')
-      : null;
+    const sigResolver = signalName ? getPinResolver?.(signalName) : null;
 
     let audioCtx: AudioContext | null = null;
     let activeOsc: OscillatorNode | null = null; // the note currently sounding (one per click)

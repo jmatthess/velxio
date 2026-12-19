@@ -27,12 +27,13 @@ import { MIN_SUPPLY_LIMIT_A } from '../spice/componentToSpice';
 import { runNetlist as runSpice } from '../spice/runNetlist';
 import { UnionFind } from '../spice/unionFind';
 import { BOARD_PIN_GROUPS, auxRailNetName, railVolts } from '../spice/boardPinGroups';
-import { breadboardGroupKey, hasInternalNets, isBreadboard } from '../../utils/breadboardNets';
+import { breadboardGroupKey, hasInternalNets, isBreadboard, isWiringOnly } from '../../utils/breadboardNets';
 import type { BuildNetlistInput, ElectricalSolveResult } from '../spice/types';
 import { readValueField, unreadableValues } from '../spice/valueFields';
 import { formatQuantity } from '../spice/valueParser';
 import { COMPONENT_RATINGS } from './componentRatings';
 import { LED_UNLIMITED_AMPS } from '../ledLimits';
+import { lipoVoltsOf } from '../lipoOcv';
 
 export type WarningSeverity = 'error' | 'warning';
 export type WarningCode =
@@ -180,7 +181,7 @@ function powerShortMessage(input: BuildNetlistInput, boardId: string, pin: strin
     const comp = key.slice(0, i);
     const name = key.slice(i + 1);
     const m = meta.get(comp);
-    if (m && (hasInternalNets(m) || m.startsWith('instr-'))) return false;
+    if (m && (isWiringOnly(m) || m.startsWith('instr-'))) return false;
     return boardGround.get(comp)?.has(name) === true || GROUND_PIN_RE.test(name);
   };
   const start = `${boardId}:${pin}`;
@@ -572,9 +573,10 @@ export async function verifyCircuit(
         if (entityId === opts.excludeId) continue;
         if (opts.power && dcSourceIds.has(entityId)) continue;
         const comp = compById.get(entityId);
-        // A part that shorts its own pins (breadboard, carrier board) has
-        // that connectivity already folded into the nets.
-        if (comp && hasInternalNets(comp.metadataId)) continue;
+        // A part that is only wiring (breadboard, carrier board) has its
+        // connectivity already folded into the nets. A real part with some
+        // joined pins (a pass-through battery connector) still conducts.
+        if (comp && isWiringOnly(comp.metadataId)) continue;
         // Channel-only conduction applies to POWER reachability (a MOSFET
         // gate cannot power the drain rail). For RETURN reachability every
         // pin joins: voltage-driven inputs (BJT base, MOSFET gate) are
@@ -652,7 +654,7 @@ export async function verifyCircuit(
       dcSourceIds.has(c.id) ||
       boardVccByKind.has(c.metadataId) ||
       isActiveChip(c.metadataId) ||
-      hasInternalNets(c.metadataId) ||
+      isWiringOnly(c.metadataId) ||
       c.metadataId.startsWith('instr-');
 
     const powerRegions = buildRegions({ power: true });
@@ -922,7 +924,7 @@ export async function verifyCircuit(
   // the limit plus a hair (setpoint / gain), or a hair under it from the
   // solver's tolerance. Flag it from 0.1 % under the limit (#96).
   const sourceComponents = input.components.filter((c) =>
-    /^(battery|signal-generator|power-supply)/.test(c.metadataId),
+    /^(battery|lipo-battery|signal-generator|power-supply)/.test(c.metadataId),
   );
   for (const src of sourceComponents) {
     // A non-finite source current means ngspice could not find a stable
@@ -1138,6 +1140,8 @@ function sourceInfo(
   if (id === 'battery-9v') return { posPins: ['+'], volts: 9 };
   if (id === 'battery-aa') return { posPins: ['+'], volts: 1.5 };
   if (id === 'battery-coin-cell') return { posPins: ['+'], volts: 3 };
+  // The open-circuit voltage its charge sets, as the netlist was built with it.
+  if (id === 'lipo-battery') return { posPins: ['+'], volts: lipoVoltsOf(comp.properties.charge) };
   // The numbers the netlist was built with (valueFields), so "12V" is 12.
   if (id === 'power-supply') {
     return { posPins: ['+', 'SIG', 'VCC'], volts: Math.abs(readValueField(comp, 'voltage')) };
@@ -1259,6 +1263,9 @@ function parseSourceCards(netlist: string): SourceCard[] {
     if (!line || line.startsWith('*') || line.startsWith('.')) continue;
     const m = /^([VB]\S*)\s+(\S+)\s+(\S+)/.exec(line);
     if (!m) continue;
+    // A B card with `I = ...` is a current source (a boost converter's input
+    // draw): it holds no voltage, so it cannot conflict with one.
+    if (/^B\S*\s+\S+\s+\S+\s+I\s*=/i.test(line)) continue;
     if (/^V\S*\s+\S+\s+\S+\s+DC\s+0\s*$/i.test(line)) {
       const x = find(m[2]!);
       const y = find(m[3]!);
@@ -1324,7 +1331,12 @@ function describeSourceCard(
     if (body === id || body.startsWith(`${id}_`)) {
       const role = comp.metadataId.startsWith('reg-')
         ? 'output (VOUT)'
-        : comp.metadataId.startsWith('battery') || comp.metadataId === 'power-supply' || comp.metadataId === 'signal-generator'
+        : comp.metadataId === 'boost-converter'
+        ? 'output (VOUT+)'
+        : comp.metadataId.startsWith('battery') ||
+            comp.metadataId === 'lipo-battery' ||
+            comp.metadataId === 'power-supply' ||
+            comp.metadataId === 'signal-generator'
           ? 'output'
           : comp.metadataId.startsWith('instr-')
             ? 'sense terminal'

@@ -259,6 +259,7 @@ All op-amps use a behavioral `B_out = max(vLo, min(vHi, A · (V+ − V−)))` wi
 | `battery-9v`        | 9 V with 1.5 Ω ESR | `V + int DC 9`, `R int − 1.5` |
 | `battery-aa`        | 1.5 V with 0.15 Ω ESR | " 1.5 / 0.15 |
 | `battery-coin-cell` | 3 V with 10 Ω ESR (CR2032) | " 3 / 10 |
+| `lipo-battery`      | 1S LiPo: OCV of `charge` (3.4–4.2 V, curve in `simulation/lipoOcv.ts`) with 0.15 Ω ESR | `V + int DC <ocv>`, `R int − 0.15` |
 | `signal-generator`  | Sine / square / DC | `SIN(off amp freq)` / `PULSE(...)` / `DC off` selected by `waveform` property |
 
 ### Fase 9.5 — Schottky, photodiode, multi-input gates

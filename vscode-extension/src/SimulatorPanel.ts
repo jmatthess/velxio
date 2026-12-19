@@ -10,6 +10,7 @@
 
 import * as vscode from 'vscode';
 import type { ToWebviewMessage, FromWebviewMessage, BoardKind, SimTarget } from './types';
+import { saveSchematic } from './saveSchematic';
 import { buildWebviewHtml, webviewOptions } from './webviewHtml';
 
 export class SimulatorPanel implements SimTarget {
@@ -152,6 +153,9 @@ export class SimulatorPanel implements SimTarget {
 
   private handleMessage(msg: FromWebviewMessage): void {
     switch (msg.type) {
+      case 'saveSchematic':
+        void saveSchematic(msg.svg);
+        break;
       case 'ready':
         this._ready = true;
         void (async () => {

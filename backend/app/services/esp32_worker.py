@@ -122,6 +122,7 @@ try:
         rtc_slave as _rtc_slave,
         bmp280_slave as _bmp280_slave,
         mpu6050_slave as _mpu6050_slave,
+        max17048_slave as _max17048_slave,
     )
 except ImportError:
     # Fallback: direct import when running from backend/ directory as subprocess
@@ -142,6 +143,7 @@ except ImportError:
     _rtc_slave = _mod.rtc_slave  # type: ignore[assignment]
     _bmp280_slave = _mod.bmp280_slave  # type: ignore[assignment]
     _mpu6050_slave = _mod.mpu6050_slave  # type: ignore[assignment]
+    _max17048_slave = _mod.max17048_slave  # type: ignore[assignment]
 
 # The table those slaves answer from, by (controller, address) and removed by
 # identity (project board-buses-2026-09, F5). Same fallback dance.
@@ -3820,7 +3822,9 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
     _MPU_INT_LOOK_NS = 1_000_000
 
     def _mpu_int_attach(sensor_data: dict, slave, record: dict) -> None:
-        """Drive the pad INT is wired to, when the tab says it is wired."""
+        """Drive the pad INT is wired to, when the tab says it is wired.
+        Any twin with int_pad / int_pad_levels / int_wake_ns / on_int_change
+        uses it: the MPU-6050's INT, the MAX17048's ALRT."""
         pin = record.get('int_pin')
         if isinstance(pin, bool) or not isinstance(pin, int) or pin < 0:
             return
@@ -3873,6 +3877,16 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                 # what the tab's model shows.
                 slave = _rtc_slave(sensor_type, s, _firmware_build_times)
                 _i2c_add(gpio, s, slave, i2c_addr)
+                sensor_data['i2c_addr'] = i2c_addr
+                sensor_data['slave'] = slave
+            elif sensor_type == 'max17048':
+                # Fixed at 0x36. The record carries the cell voltage the tab
+                # solved for BAT+ (`vcell_mv`), or the panel's `voltage`.
+                i2c_addr = int(s.get('addr', 0x36))
+                slave = _max17048_slave(s)
+                _i2c_add(gpio, s, slave, i2c_addr)
+                # Its ALRT pad on the GPIO the tab says it is wired to.
+                _mpu_int_attach(sensor_data, slave, s)
                 sensor_data['i2c_addr'] = i2c_addr
                 sensor_data['slave'] = slave
             elif sensor_type in ('ssd1306', 'pcf8574', 'i2c-write-sink'):
@@ -4242,6 +4256,13 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                     _i2c_add(gpio, cmd, slave, i2c_addr)
                     sensor_data['i2c_addr'] = i2c_addr
                     sensor_data['slave'] = slave
+                elif sensor_type == 'max17048':
+                    i2c_addr = int(cmd.get('addr', 0x36))
+                    slave = _max17048_slave(cmd)
+                    _i2c_add(gpio, cmd, slave, i2c_addr)
+                    _mpu_int_attach(sensor_data, slave, cmd)
+                    sensor_data['i2c_addr'] = i2c_addr
+                    sensor_data['slave'] = slave
                 elif sensor_type == 'custom-chip':
                     _attach_custom_chip_sensor(gpio, cmd, sensor_data)
                 elif sensor_type in ('ssd1306', 'pcf8574', 'i2c-write-sink'):
@@ -4311,6 +4332,9 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                     elif stype in ('ds1307', 'ds3231') and slave is not None:
                         # Only what this update names: the temperature the
                         # slider moved to, or the tab's clock sent again.
+                        slave.update(**cmd)
+                    elif stype == 'max17048' and slave is not None:
+                        # The cell voltage the tab solved for BAT+ (vcell_mv).
                         slave.update(**cmd)
                     elif stype == 'custom-chip':
                         # Live control values (chip.json `controls`) land on

@@ -32,6 +32,7 @@ export type ToWebviewMessage =
   | { type: 'compileStatus'; state: 'compiling' | 'success' | 'error'; message?: string }
   /** .vlx editor: (re)load the whole project from the document text. */
   | { type: 'setProject'; text: string }
+  | { type: 'setCanvasClipboard'; clipboard: unknown }
   /** A one-line banner under the toolbar (null hides it). */
   | { type: 'setNote'; note: string | null }
   /** Ask the webview for data only it can compute (store → .vlx / diagram.json). */
@@ -50,6 +51,8 @@ export type FromWebviewMessage =
   | { type: 'log'; level: 'info' | 'warn' | 'error'; message: string }
   /** .vlx editor: the user changed the circuit; `text` is the new .vlx JSON. */
   | { type: 'projectEdit'; text: string; label?: string }
+  | { type: 'copyCanvas'; clipboard: unknown }
+  | { type: 'saveSchematic'; svg: string }
   | { type: 'response'; id: number; ok: boolean; data?: unknown; error?: string };
 
 /** Anything that can receive a compiled program: the side panel or a custom editor. */

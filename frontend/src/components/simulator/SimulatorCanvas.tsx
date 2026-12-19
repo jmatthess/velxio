@@ -5,6 +5,7 @@ import {
   getBoardSimulator,
   getBoardPinManager,
   observeBoardWs2812,
+  type CanvasPositions,
 } from '../../store/useSimulatorStore';
 import { attachOnboardLeds, sameLedVisual } from '../../simulation/onboardLeds';
 import type { BoardLedVisuals } from '../../types/board';
@@ -28,6 +29,7 @@ import { CustomChipDialog } from '../customChips/CustomChipDialog';
 import { seedChipFileGroups, isChipSourceFile } from '../../services/chipFiles';
 import { useEditorStore, chipFileGroupId } from '../../store/useEditorStore';
 import { SensorControlPanel } from './SensorControlPanel';
+import { SchematicDialog } from './SchematicDialog';
 import { getSensorControlForComponent } from '../../simulation/sensorControlConfig';
 import { DynamicComponent, createComponentFromMetadata } from '../DynamicComponent';
 import { InstrumentComponent } from '../components-instruments/InstrumentComponent';
@@ -179,10 +181,13 @@ interface SimulatorCanvasProps {
    * top bar that doesn't reflow when the editor/canvas splitter moves.
    */
   headerSlot?: HTMLElement | null;
+  /** Native file save for hosts that cannot download browser blobs. */
+  saveSchematic?: (svg: string) => void;
 }
 
-export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
+export const SimulatorCanvas = ({ headerSlot, saveSchematic }: SimulatorCanvasProps = {}) => {
   const { t } = useTranslation();
+  const [schematicOpen, setSchematicOpen] = useState(false);
   const isTouchDevice = useIsCoarsePointer();
   // Mirror to a ref so the long-lived touch handler effect (deps deliberately
   // narrow to avoid rebinding listeners on every render) can read the latest
@@ -399,7 +404,17 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
   }, [attachKey]);
 
   // Component selection
-  const [selectedComponentId, setSelectedComponentId] = useState<string | null>(null);
+  const [selectedComponentIds, setSelectedComponentIds] = useState<string[]>([]);
+  const selectedComponentId = selectedComponentIds.length === 1 ? selectedComponentIds[0] : null;
+  const setSelectedComponentId = useCallback((id: string | null) => {
+    setSelectedComponentIds(id ? [id] : []);
+  }, []);
+  useEffect(() => {
+    setSelectedComponentIds((ids) => {
+      const remaining = ids.filter((id) => components.some((component) => component.id === id));
+      return remaining.length === ids.length ? ids : remaining;
+    });
+  }, [components]);
   // The board the user last clicked on the canvas — the target of the Delete /
   // Ctrl+C / R keys. Distinct from activeBoardId, which is always set (it is
   // whose code the editor shows) and so must never be what a key deletes.
@@ -412,8 +427,11 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
   };
   // A component or wire selection takes over from a selected board.
   useEffect(() => {
-    if (selectedComponentId || selectedWireId) setSelectedBoardId(null);
-  }, [selectedComponentId, selectedWireId]);
+    if (selectedComponentIds.length || selectedWireId) setSelectedBoardId(null);
+  }, [selectedComponentIds, selectedWireId]);
+  useEffect(() => {
+    if (selectedWireId) setSelectedComponentId(null);
+  }, [selectedWireId, setSelectedComponentId]);
 
   // Hover tracking — drives the conditional pin overlay so the canvas isn't
   // permanently covered in pin chips. Pins show for the hovered/selected
@@ -522,6 +540,15 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
   // can record the diff as a single undoable Move. Boards are intentionally
   // skipped — board moves don't go through component history.
   const dragStartPosRef = useRef<{ x: number; y: number } | null>(null);
+  const groupDragRef = useRef<{ from: CanvasPositions; to?: CanvasPositions } | null>(null);
+  const finishGroupDrag = useCallback(() => {
+    const drag = groupDragRef.current;
+    groupDragRef.current = null;
+    if (!drag?.to) return false;
+    useSimulatorStore.getState().recordGroupMove(drag.from, drag.to);
+    return true;
+  }, []);
+  useEffect(() => () => { finishGroupDrag(); }, [finishGroupDrag]);
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
 
   // Canvas ref for coordinate calculations
@@ -569,7 +596,7 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
       setSelectedComponentId(null);
       setSelectedBoardId(null);
     }
-  }, [interactionRunning, setSelectedWire]);
+  }, [interactionRunning, setSelectedComponentId, setSelectedWire]);
 
   /**
    * Open the part inspector on a component, at a VIEWPORT anchor. Shared by
@@ -1666,18 +1693,15 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
           return;
         }
       }
-      // Canvas edit keys act on what was explicitly selected: the selected
-      // component, else the selected board (selectedBoardId — a board the user
-      // clicked, never merely the active one). R turns it, Ctrl+C copies it,
-      // Ctrl+V pastes the last copy (with the pointer over the canvas, so a
-      // paste meant for another panel never drops a part), Delete removes it.
+      // Copy the explicit component selection or the clicked board.
+      // Keep paste on the canvas so shortcuts in another panel stay local.
       const sim = useSimulatorStore.getState();
       const boardId = selectedBoardId && sim.boards.some((b) => b.id === selectedBoardId)
         ? selectedBoardId
         : null;
       const editable = !interactionRunningRef.current;
       const mod = e.ctrlKey || e.metaKey;
-      if (!editable) return;
+      if (!editable || sim.groupMoveInProgress) return;
       if (!mod && !e.altKey && (e.key === 'r' || e.key === 'R')) {
         if (selectedComponentId) {
           handleRotateComponent(selectedComponentId);
@@ -1688,11 +1712,11 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
         }
         return;
       }
-      if (mod && e.key.toLowerCase() === 'c') {
+      if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'c') {
         // Never steal a text copy (serial output, a label the user selected).
         if ((window.getSelection()?.toString() ?? '') !== '') return;
-        if (selectedComponentId) {
-          sim.copyComponent(selectedComponentId);
+        if (selectedComponentIds.length) {
+          sim.copyComponents(selectedComponentIds);
           e.preventDefault();
         } else if (boardId) {
           sim.copyBoard(boardId);
@@ -1700,38 +1724,33 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
         }
         return;
       }
-      if (mod && e.key.toLowerCase() === 'v') {
+      if (mod && !e.altKey && e.key.toLowerCase() === 'v') {
         const overCanvas = canvasRef.current?.matches(':hover') ?? false;
         if (!sim.canvasClipboard || !overCanvas) return;
-        const pasted = sim.pasteClipboard(boardId ?? undefined);
-        if (pasted?.kind === 'component') setSelectedComponentId(pasted.id);
-        else if (pasted?.kind === 'board') selectBoard(pasted.id);
-        e.preventDefault();
-        return;
-      }
-      if ((e.key === 'Delete' || e.key === 'Backspace') && !selectedComponentId && boardId) {
-        // Same confirmation the dock / inspector remove goes through.
-        setBoardToRemove(boardId);
+        const pasted = sim.pasteClipboard(boardId ?? undefined, e.shiftKey);
+        if (pasted?.kind === 'components') {
+          setSelectedWire(null);
+          setSelectedComponentIds(pasted.ids);
+        } else if (pasted?.kind === 'board') selectBoard(pasted.id);
         e.preventDefault();
         return;
       }
       if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (selectedComponentId) {
-          // Recorded so the user can Ctrl+Z this back. Cascades wire removal too.
-          recordRemoveComponent(selectedComponentId);
+        if (selectedComponentIds.length) {
+          sim.recordRemoveComponents(selectedComponentIds);
           setSelectedComponentId(null);
+          e.preventDefault();
+        } else if (boardId) {
+          setBoardToRemove(boardId);
+          e.preventDefault();
         }
-        // A board is deletable from the keyboard only through selectedBoardId
-        // (handled above), never through activeBoardId: the active board is
-        // always set, and keying off it popped the board-removal confirmation
-        // whenever the user pressed Delete to remove a wire or a component.
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedComponentId, selectedBoardId, recordRemoveComponent]);
+  }, [selectedComponentId, selectedComponentIds, selectedBoardId, setSelectedComponentId]);
 
   // Where the next thing added from the picker lands — components AND boards
   // share this, so both start at the same corner and cascade over the same
@@ -1793,7 +1812,8 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
   // Component rotation — applies the new angle and records it as a single
   // undoable command (round-trip flips the rotation property both ways).
   const handleRotateComponent = (componentId: string) => {
-    const component = components.find((c) => c.id === componentId);
+    // The keyboard listener lives across rotations while selection stays the same.
+    const component = useSimulatorStore.getState().components.find((c) => c.id === componentId);
     if (!component) return;
 
     const currentRotation = (component.properties.rotation as number) || 0;
@@ -1830,6 +1850,15 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
     const component = components.find((c) => c.id === componentId);
     if (!component) return;
 
+    if (!interactionRunning && !wireInProgress && e.button === 0 && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      setSelectedWire(null);
+      setSelectedComponentIds((ids) => ids.includes(componentId)
+        ? ids.filter((id) => id !== componentId)
+        : [...ids, componentId]);
+      return;
+    }
+
     setClickStartTime(Date.now());
     setClickStartPos({ x: e.clientX, y: e.clientY });
 
@@ -1839,6 +1868,27 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
       x: world.x - component.x,
       y: world.y - component.y,
     });
+    setSelectedWire(null);
+    if (!interactionRunning && !wireInProgress && e.button === 0
+      && selectedComponentIds.length > 1 && selectedComponentIds.includes(componentId)) {
+      const moving = new Set(selectedComponentIds);
+      const breadboards = new Set(components
+        .filter((part) => moving.has(part.id) && isBreadboard(part.metadataId))
+        .map((part) => part.id));
+      // Breadboards and sockets carry anything already seated in them.
+      for (const wire of wires) {
+        if (!wire.bb) continue;
+        if (breadboards.has(wire.end.componentId)) moving.add(wire.start.componentId);
+        if (breadboards.has(wire.start.componentId)) moving.add(wire.end.componentId);
+      }
+      const parts = components.filter((part) => moving.has(part.id));
+      const seated = boards.filter((board) => isBoardSeated(board.id, board.boardKind, board.x, board.y, parts));
+      groupDragRef.current = {
+        from: new Map([...parts, ...seated].map(({ id, x, y }) => [id, { x, y }])),
+      };
+      dragStartPosRef.current = null;
+      return;
+    }
     // Snapshot the starting position. mouseup uses this to push a single
     // Move command if the component actually moved (vs being a click).
     dragStartPosRef.current = { x: component.x, y: component.y };
@@ -1865,6 +1915,18 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
 
     // Handle component/board dragging
     if (draggedComponentId) {
+      const group = groupDragRef.current;
+      if (group) {
+        if (!group.to && Math.hypot(e.clientX - clickStartPos.x, e.clientY - clickStartPos.y) < 5) return;
+        const world = toWorld(e.clientX, e.clientY);
+        const anchor = group.from.get(draggedComponentId);
+        if (!anchor) return;
+        const dx = world.x - dragOffset.x - anchor.x;
+        const dy = world.y - dragOffset.y - anchor.y;
+        group.to = new Map([...group.from].map(([id, pos]) => [id, { x: pos.x + dx, y: pos.y + dy }]));
+        useSimulatorStore.getState().previewGroupMove(group.to);
+        return;
+      }
       // Drag-to-front: the FIRST movement of a drag raises the item above
       // everything else on the canvas (boards over parts and parts over
       // boards, symmetrically — whatever you dragged last wins). Movement,
@@ -2068,6 +2130,10 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
   seatDroppedComponentRef.current = seatDroppedComponent;
 
   const handleCanvasMouseUp = (e: React.MouseEvent) => {
+    if (finishGroupDrag()) {
+      setDraggedComponentId(null);
+      return;
+    }
     // Finish panning — commit ref value to state so React knows the final pan
     if (isPanningRef.current) {
       isPanningRef.current = false;
@@ -2690,7 +2756,7 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
     // SPICE probes are React components, not web components — render them
     // directly and let PinOverlay read the pinInfo we attach in the wrapper.
     if (component.metadataId === 'instr-voltmeter' || component.metadataId === 'instr-ammeter') {
-      const isSelected = selectedComponentId === component.id;
+      const isSelected = selectedComponentIds.includes(component.id);
       const isHovered = hoveredComponentId === component.id;
       // Suppress pin overlays whenever a modal-style UI is open over the
       // canvas — they'd just visually conflict with the dialog's controls.
@@ -2760,7 +2826,7 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
       return null;
     }
 
-    const isSelected = selectedComponentId === component.id;
+    const isSelected = selectedComponentIds.includes(component.id);
     const isHovered = hoveredComponentId === component.id;
     const dialogOpen =
       showPropertyDialog || customChipComponentId !== null || sensorControlComponentId !== null;
@@ -2902,6 +2968,18 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
 
   return (
     <div className="simulator-canvas-container">
+      {schematicOpen &&
+        createPortal(
+          <SchematicDialog
+            boards={boards}
+            components={components}
+            wires={wires}
+            registry={registry}
+            onClose={() => setSchematicOpen(false)}
+            saveSchematic={saveSchematic}
+          />,
+          document.body,
+        )}
       {/* ESP32 crash notification */}
       {esp32CrashBoardId && (
         <div
@@ -3207,6 +3285,9 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
               </div>
 
               <div className="canvas-header-right">
+                <button type="button" className="canvas-serial-btn" onClick={() => setSchematicOpen(true)}>
+                  {t('editor.canvas.schematic', 'Schematic')}
+                </button>
                 {/* Zoom moved to a floating cluster on the canvas'
                     bottom-right corner — the header gets too tight when the
                     AI chat panel is docked. */}
@@ -3268,9 +3349,10 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
           onMouseLeave={() => {
             isPanningRef.current = false;
             setPan({ ...panRef.current });
+            finishGroupDrag();
             setDraggedComponentId(null);
             raisedThisDragRef.current = null;
-      carriedSocketRef.current = null;
+            carriedSocketRef.current = null;
           }}
           onContextMenu={(e) => {
             e.preventDefault();
@@ -3347,6 +3429,8 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
             // a button must press it (its own handler), not select the wire
             // underneath it for editing.
             if (interactionRunning) return;
+            // Part selection is handled on mouse down/up, including wires over breadboards.
+            if (e.target instanceof Element && e.target.closest('.component-interactive-group')) return;
             // Wire selection via canvas-level hit detection
             const world = toWorld(e.clientX, e.clientY);
             const threshold = 8 / zoomRef.current;
@@ -3514,8 +3598,10 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
                     canvasClipboard
                       ? () => {
                           const pasted = pasteClipboard(board.id);
-                          if (pasted?.kind === 'component') setSelectedComponentId(pasted.id);
-                          else if (pasted?.kind === 'board') selectBoard(pasted.id);
+                          if (pasted?.kind === 'components') {
+                            setSelectedWire(null);
+                            setSelectedComponentIds(pasted.ids);
+                          } else if (pasted?.kind === 'board') selectBoard(pasted.id);
                         }
                       : undefined
                   }

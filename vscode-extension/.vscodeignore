@@ -32,3 +32,4 @@ DEVELOPMENT.md
 *.vsix
 test/**
 scripts/build-examples-index.mjs
+scripts/install-local.mjs

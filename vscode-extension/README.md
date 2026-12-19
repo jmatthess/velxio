@@ -97,6 +97,11 @@ minutes (cold ESP-IDF tree); later builds reuse it.
   them. The toolbar has Run / Stop / Reset / Serial; Run builds the sketch
   stored in the `.vlx` on the backend and runs it in that editor. **Reopen
   Editor With… → Text Editor** shows the JSON (language `Velxio Project`).
+- **Schematic** in the canvas toolbar draws wires between connected pins. It
+  uses symbols for supported components, labeled module terminals, junction
+  dots, and gaps where independent wires cross. Matching net labels identify
+  connections that cannot be routed without ambiguity. **Export SVG** saves
+  the diagram generated from the current project wiring.
 - **Extract .vlx to Folder** (editor title `…` menu, explorer context menu)
   writes the active board's sources, a `diagram.json`, custom-chip sources,
   `libraries.txt` and `velxio.toml` into a folder named after the file, so

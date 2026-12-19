@@ -20,6 +20,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { buildWebviewHtml, webviewOptions } from './webviewHtml';
 import type { BoardKind, FromWebviewMessage, SimTarget, ToWebviewMessage } from './types';
+import { saveSchematic } from './saveSchematic';
 
 export type CanvasKind = 'vlx' | 'diagram';
 
@@ -41,6 +42,7 @@ export interface CanvasHost {
 export class CanvasSession implements SimTarget {
   private static readonly all = new Set<CanvasSession>();
   private static lastActive: CanvasSession | undefined;
+  private static clipboard: unknown;
   private ready = false;
   private nextRequest = 1;
   private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
@@ -88,6 +90,7 @@ export class CanvasSession implements SimTarget {
     subs.push(panel.webview.onDidReceiveMessage((m: FromWebviewMessage) => void this.onMessage(m)));
     subs.push(panel.onDidChangeViewState(() => {
       if (panel.active) CanvasSession.lastActive = this;
+      if (panel.visible) this.sendClipboard();
       host.activeChanged();
     }));
     subs.push(vscode.workspace.onDidChangeTextDocument((e) => {
@@ -116,6 +119,12 @@ export class CanvasSession implements SimTarget {
 
   post(message: ToWebviewMessage): void {
     if (this.ready) void this.panel.webview.postMessage(message);
+  }
+
+  private sendClipboard(): void {
+    if (CanvasSession.clipboard !== undefined) {
+      this.post({ type: 'setCanvasClipboard', clipboard: CanvasSession.clipboard });
+    }
   }
 
   whenReady(): Promise<void> {
@@ -177,8 +186,12 @@ export class CanvasSession implements SimTarget {
 
   private async onMessage(msg: FromWebviewMessage): Promise<void> {
     switch (msg.type) {
+      case 'saveSchematic':
+        await saveSchematic(msg.svg);
+        break;
       case 'ready':
         this.ready = true;
+        this.sendClipboard();
         try {
           await this.host.prepare(this);
         } catch (err) {
@@ -192,6 +205,12 @@ export class CanvasSession implements SimTarget {
         }
         this.sendDocument();
         for (const w of this.readyWaiters.splice(0)) w();
+        break;
+      case 'copyCanvas':
+        CanvasSession.clipboard = msg.clipboard;
+        for (const session of CanvasSession.all) {
+          if (session !== this && session.panel.visible) session.sendClipboard();
+        }
         break;
       case 'projectEdit': {
         this.stats.editsReceived++;

@@ -64,7 +64,10 @@ export function startProjectTracking(post: (text: string) => void): void {
     timer = window.setTimeout(checkForEdit, 350);
   };
   useSimulatorStore.subscribe((s, prev) => {
-    if (s.components !== prev.components || s.wires !== prev.wires || s.boards !== prev.boards) schedule();
+    if (s.groupMoveInProgress) return;
+    if (prev.groupMoveInProgress || s.components !== prev.components || s.wires !== prev.wires || s.boards !== prev.boards) {
+      schedule();
+    }
   });
   useEditorStore.subscribe((s, prev) => {
     if (s.fileGroups !== prev.fileGroups) schedule();
@@ -98,7 +101,7 @@ function keyOf(p: VlxPayload): string {
 /** Compare the stores with the last known document state; post an edit if the user changed it. */
 export function checkForEdit(): void {
   window.clearTimeout(timer);
-  if (!tracking) return;
+  if (!tracking || useSimulatorStore.getState().groupMoveInProgress) return;
   const payload = currentPayload();
   const key = keyOf(payload);
   if (key === baseline) return;
