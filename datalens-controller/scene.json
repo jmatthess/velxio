@@ -1,11 +1,13 @@
 {
   "board": {"x": 520, "y": 220},
   "components": [
+    {"id": "r-piezo", "metadataId": "resistor", "x": 710, "y": 339.35, "properties": {"value": "330"}},
+    {"id": "piezo", "metadataId": "buzzer", "x": 820, "y": 267, "properties": {}},
     {"id": "btn-power", "metadataId": "illuminated-pushbutton-mini-power", "x": 40, "y": 60, "properties": {"color": "blue"}},
     {"id": "btn-mode", "metadataId": "illuminated-pushbutton-16mm", "x": 120, "y": 40, "properties": {"color": "blue"}},
     {"id": "btn-event", "metadataId": "illuminated-pushbutton-16mm", "x": 320, "y": 40, "properties": {"color": "white"}},
-    {"id": "led-mode1", "metadataId": "led", "x": 215, "y": 40, "properties": {"color": "green", "label": "1"}},
-    {"id": "led-mode2", "metadataId": "led", "x": 260, "y": 40, "properties": {"color": "yellow", "label": "2"}},
+    {"id": "led-mode1", "metadataId": "led", "x": 215, "y": 40, "properties": {"color": "red", "label": "1"}},
+    {"id": "led-mode2", "metadataId": "led", "x": 260, "y": 40, "properties": {"color": "green", "label": "2"}},
     {"id": "r-power", "metadataId": "resistor", "x": 200, "y": 330, "properties": {"value": "220"}},
     {"id": "r-mode", "metadataId": "resistor", "x": 200, "y": 380, "properties": {"value": "220"}},
     {"id": "r-event", "metadataId": "resistor", "x": 200, "y": 430, "properties": {"value": "220"}},
@@ -14,6 +16,9 @@
     {"id": "lipo", "metadataId": "power-supply", "x": 720, "y": 220, "properties": {"mode": "dc", "voltage": 3.7, "frequency": 50, "currentLimit": 1}}
   ],
   "wires": [
+    ["r-piezo:2", "piezo:2", "#8e44ad"],
+    ["piezo:1", "xiao-esp32c6:GND", "#222222"],
+    ["xiao-esp32c6:D8", "r-piezo:1", "#22c55e"],
     ["xiao-esp32c6:D0", "btn-power:SW1", "#e67e22"],
     ["btn-power:SW2", "xiao-esp32c6:GND", "#2c3e50"],
     ["xiao-esp32c6:D3", "r-power:2", "#e67e22"],

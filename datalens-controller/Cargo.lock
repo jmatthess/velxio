@@ -2225,11 +2225,13 @@ checksum = "77439c1b53d2303b20d9459b1ade71a83c716e3f9c34f3228c00e6f185d6c002"
 name = "velxio_rust"
 version = "0.1.0"
 dependencies = [
+ "bt-hci",
  "critical-section",
  "embassy-executor",
  "embassy-futures",
  "embassy-sync 0.8.0",
  "embassy-time",
+ "embedded-io 0.7.1",
  "esp-alloc",
  "esp-backtrace",
  "esp-bootloader-esp-idf",
@@ -2237,6 +2239,8 @@ dependencies = [
  "esp-println",
  "esp-radio",
  "esp-rtos",
+ "esp-storage",
+ "static_cell",
  "trouble-host",
 ]
 

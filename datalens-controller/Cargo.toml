@@ -26,8 +26,12 @@ esp32c6 = [
   "esp-backtrace/esp32c6",
   "esp-println/esp32c6",
 ]
+# Real board: "off" is deep sleep woken by the power button (the simulator
+# build leaves it out and keeps the soft off).
+deep-sleep = []
 hardware = [
   "esp32c6",
+  "deep-sleep",
   "dep:embassy-executor",
   "dep:embassy-futures",
   "dep:embassy-sync",
@@ -35,11 +39,17 @@ hardware = [
   "dep:esp-alloc",
   "dep:esp-radio",
   "dep:esp-rtos",
+  "dep:esp-storage",
+  "dep:static_cell",
   "dep:trouble-host",
+  "dep:bt-hci",
+  "dep:embedded-io",
 ]
 # --- end Velxio overlay ---
 
 [dependencies]
+bt-hci = { version = "0.9", optional = true }
+embedded-io = { version = "0.7", optional = true }
 esp-hal = { version = "~1.2.2", features = ["unstable"] }
 
 
@@ -58,7 +68,14 @@ embassy-time = { version = "0.5", optional = true }
 esp-alloc = { version = "0.11", features = ["esp32c6"], optional = true }
 esp-radio = { version = "=1.0.0-beta.1", features = ["esp32c6", "ble", "unstable"], optional = true }
 esp-rtos = { version = "0.4", features = ["esp32c6", "embassy", "esp-radio"], optional = true }
-trouble-host = { version = "0.7", default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool", "security"], optional = true }
+# "central" is only there because trouble-host 0.7.0 defines
+# gap::GAP_SERVICE_ATTRIBUTE_COUNT (used by #[gatt_server]) for security
+# builds only when central is on; the firmware never scans or connects out.
+trouble-host = { version = "0.7", default-features = false, features = ["peripheral", "central", "gatt", "derive", "default-packet-pool", "security"], optional = true }
+# Bond record in flash (src/bond_store.rs).
+esp-storage = { version = "0.10", features = ["esp32c6"], optional = true }
+# #[gatt_service] puts characteristic values over 20 bytes in a StaticCell.
+static_cell = { version = "2", optional = true }
 
 
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html

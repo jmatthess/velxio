@@ -24,4 +24,7 @@ runner = "espflash flash --monitor --chip esp32c6"
 [alias]
 c6 = "run --release --no-default-features --features hardware --target riscv32imac-unknown-none-elf"
 c6-build = "build --release --no-default-features --features hardware --target riscv32imac-unknown-none-elf"
+# Buttons/lights test on the real board: same firmware, no Bluetooth crates.
+c6-test = "run --release --no-default-features --features esp32c6,deep-sleep --target riscv32imac-unknown-none-elf"
+c6-test-build = "build --release --no-default-features --features esp32c6,deep-sleep --target riscv32imac-unknown-none-elf"
 # --- end Velxio overlay ---
