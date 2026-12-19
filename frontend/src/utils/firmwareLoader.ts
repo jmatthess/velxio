@@ -9,6 +9,7 @@
 
 import type { BoardKind } from '../types/board';
 import { BOARD_KIND_FQBN, BOARD_SUPPORTS_RUST } from '../types/board';
+import { ossEsp32Family } from '../types/esp32Chips';
 import { getApiBase } from '../lib/apiBase';
 
 // ── Format detection ─────────────────────────────────────────────────────────
@@ -222,7 +223,13 @@ function isRp2040Board(kind: BoardKind): boolean {
   return RP2040_BOARDS.has(kind);
 }
 
-/** Ask the backend to turn an ESP32-C3 ELF into a merged flash image (base64). */
+/** The backend's chip name for an ESP32 board ('esp32-c6' → 'esp32c6'), or null. */
+export function elfChipForBoard(boardKind: BoardKind): string | null {
+  const family = ossEsp32Family(boardKind);
+  return family ? family.replace('-', '') : null;
+}
+
+/** Ask the backend to turn an ESP32-C3/C6/S3 ELF into a merged flash image (base64). */
 export async function elfToFlashImage(bytes: Uint8Array, boardKind: BoardKind): Promise<string> {
   let resp: Response;
   try {
@@ -231,7 +238,7 @@ export async function elfToFlashImage(bytes: Uint8Array, boardKind: BoardKind): 
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         elf_base64: arrayBufferToBase64(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer),
-        chip: 'esp32c3',
+        chip: elfChipForBoard(boardKind),
         board_fqbn: BOARD_KIND_FQBN[boardKind] ?? null,
       }),
     });
@@ -321,11 +328,13 @@ export async function readFirmwareFile(
       elfInfo = detectArchitectureFromElf(bytes);
       const archName = elfInfo?.architectureName ?? 'unknown';
 
-      // A RISC-V ELF on an ESP32-C3-family board cannot boot as flattened
+      // An ESP32 ELF (RISC-V C3/C6, Xtensa S3) cannot boot as flattened
       // PT_LOAD segments: the ROM bootloader needs a real flash image. Have the
       // backend build one (espflash save-image --merge), as Wokwi's local
       // workflow does with a cargo-built ELF.
-      if (BOARD_SUPPORTS_RUST.has(boardKind) && elfInfo?.machine === EM_RISCV) {
+      const espElf =
+        elfInfo?.machine === (ossEsp32Family(boardKind) === 'esp32-s3' ? EM_XTENSA : EM_RISCV);
+      if (BOARD_SUPPORTS_RUST.has(boardKind) && espElf) {
         program = await elfToFlashImage(bytes, boardKind);
         message = `Loaded ELF firmware (${archName}, ${(file.size / 1024).toFixed(1)} KB) → flash image`;
         break;

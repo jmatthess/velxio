@@ -38,14 +38,29 @@ const IDF_TARGET: Partial<Record<BoardKind, string>> = {
   'esp32-c3': 'esp32c3',
   'xiao-esp32-c3': 'esp32c3',
   'xiao-esp32c6': 'esp32c6',
+  'xiao-esp32-s3': 'esp32s3',
 };
 
-/** Rust target triple per board (as backend rust_compiler.py). */
-const RUST_TRIPLE: Partial<Record<BoardKind, { triple: string; chip: string }>> = {
+/** Rust target triple per board (as backend rust_compiler.py). The Xtensa
+ * chips build with Espressif's `esp` toolchain (installed by espup), the
+ * RISC-V ones with the project's pinned stable. */
+const RUST_TRIPLE: Partial<Record<BoardKind, { triple: string; chip: string; toolchain?: string }>> = {
   'xiao-esp32c6': { triple: 'riscv32imac-unknown-none-elf', chip: 'esp32c6' },
   'esp32-c3': { triple: 'riscv32imc-unknown-none-elf', chip: 'esp32c3' },
   'xiao-esp32-c3': { triple: 'riscv32imc-unknown-none-elf', chip: 'esp32c3' },
+  'xiao-esp32-s3': { triple: 'xtensa-esp32s3-none-elf', chip: 'esp32s3', toolchain: 'esp' },
+  'esp32-s3': { triple: 'xtensa-esp32s3-none-elf', chip: 'esp32s3', toolchain: 'esp' },
 };
+
+/** rust-analyzer env for a toolchain override; drops only a key we set. */
+function rustToolchainEnv(file: string, toolchain: string | undefined): Record<string, string> | undefined {
+  const current = (readJsonc(file) ?? {})['rust-analyzer.server.extraEnv'];
+  const env: Record<string, string> = current && typeof current === 'object' ? { ...(current as Record<string, string>) } : {};
+  if (toolchain) env.RUSTUP_TOOLCHAIN = toolchain;
+  else if (env.RUSTUP_TOOLCHAIN === 'esp') delete env.RUSTUP_TOOLCHAIN;
+  else return current === undefined ? undefined : env;
+  return Object.keys(env).length ? env : undefined;
+}
 
 interface ProbeResult {
   error?: string;
@@ -219,13 +234,22 @@ export class IntelliSense {
       settings['rust-analyzer.cargo.features'] = [t.chip];
     }
     fs.mkdirSync(path.join(root, '.vscode'), { recursive: true });
-    mergeJsonFile(path.join(root, '.vscode', 'settings.json'), settings);
-    this.log(`[IntelliSense] rust-analyzer → ${t.triple}${settings['rust-analyzer.cargo.features'] ? ` features ${t.chip}` : ''}`);
+    const settingsFile = path.join(root, '.vscode', 'settings.json');
+    // RUSTUP_TOOLCHAIN outranks rust-toolchain.toml, as in the backend's build.
+    const env = rustToolchainEnv(settingsFile, t.toolchain);
+    settings['rust-analyzer.server.extraEnv'] = env;
+    settings['rust-analyzer.cargo.extraEnv'] = env;
+    mergeJsonFile(settingsFile, settings);
+    this.log(`[IntelliSense] rust-analyzer → ${t.triple}${t.toolchain ? ` (toolchain ${t.toolchain})` : ''}${settings['rust-analyzer.cargo.features'] ? ` features ${t.chip}` : ''}`);
   }
 
   /** rust-analyzer runs on Windows: it needs a Windows rustup with the target. */
   private async checkWindowsRust(root: string, board: BoardKind, interactive: boolean): Promise<void> {
     const t = RUST_TRIPLE[board] ?? RUST_TRIPLE['xiao-esp32c6']!;
+    if (t.toolchain === 'esp') {
+      await this.checkWindowsEspToolchain(root);
+      return;
+    }
     const pinned = /channel\s*=\s*"([^"]+)"/.exec(readText(path.join(root, 'rust-toolchain.toml')) ?? '')?.[1] ?? 'stable';
     const rustup = findWindowsRustup();
     if (!rustup) {
@@ -264,6 +288,30 @@ export class IntelliSense {
         }
       });
     }
+  }
+
+  /** The Xtensa target ships inside Espressif's `esp` toolchain (espup), not rustup. */
+  private async checkWindowsEspToolchain(root: string): Promise<void> {
+    const rustup = findWindowsRustup();
+    const list = rustup ? spawnSync(rustup, ['toolchain', 'list'], { encoding: 'utf-8' }) : null;
+    if (list && list.status === 0 && /^esp\b/m.test(list.stdout)) return;
+    const cmd = (rustup ? '' : 'winget install --id Rustlang.Rustup -e; ')
+      + 'cargo install espup --locked; espup install --targets esp32s3';
+    this.log(`[IntelliSense] Windows has no "esp" Rust toolchain (ESP32-S3 / Xtensa). rust-analyzer needs it:\n  ${cmd}`);
+    if (this.context.globalState.get('velxio.espupHintShown')) return;
+    await this.context.globalState.update('velxio.espupHintShown', true);
+    void vscode.window.showWarningMessage(
+      'rust-analyzer needs Espressif\'s "esp" Rust toolchain on Windows for the ESP32-S3 (Xtensa). '
+      + 'The Velxio build runs in WSL and has its own.',
+      'Copy Commands', 'Open Terminal',
+    ).then((pick) => {
+      if (pick === 'Copy Commands') void vscode.env.clipboard.writeText(cmd);
+      if (pick === 'Open Terminal') {
+        const term = vscode.window.createTerminal({ name: 'Install esp Rust for rust-analyzer', cwd: root });
+        term.show();
+        term.sendText(cmd, false);
+      }
+    });
   }
 
   // ── Extension recommendations (one notification per extension, ever) ─────

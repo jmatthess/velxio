@@ -45,6 +45,7 @@ import { loadExample } from '../utils/loadExample';
 import { buildVlxPayload } from '../utils/vlxFile';
 
 const C3_KINDS: BoardKind[] = ['esp32-c3', 'xiao-esp32-c3', 'aitewinrobot-esp32c3-supermini'];
+const S3_KINDS: BoardKind[] = ['esp32-s3', 'xiao-esp32-s3', 'arduino-nano-esp32'];
 
 function resetBoards() {
   const sim = useSimulatorStore.getState();
@@ -52,8 +53,10 @@ function resetBoards() {
 }
 
 describe('BOARD_SUPPORTS_RUST', () => {
-  it('is exactly the ESP32-C3 family plus the XIAO ESP32-C6', () => {
-    expect([...BOARD_SUPPORTS_RUST].sort()).toEqual([...C3_KINDS, 'xiao-esp32c6'].sort());
+  it('is exactly the ESP32-C3 and ESP32-S3 families plus the XIAO ESP32-C6', () => {
+    expect([...BOARD_SUPPORTS_RUST].sort()).toEqual(
+      [...C3_KINDS, ...S3_KINDS, 'xiao-esp32c6'].sort(),
+    );
   });
 
   it('is a subset of the ESP-IDF and MicroPython sets, so the language selector is reachable', () => {
@@ -64,14 +67,14 @@ describe('BOARD_SUPPORTS_RUST', () => {
   });
 
   it('excludes other chips', () => {
-    for (const k of ['arduino-uno', 'esp32', 'esp32-s3', 'raspberry-pi-pico', 'attiny85'] as BoardKind[]) {
+    for (const k of ['arduino-uno', 'esp32', 'esp32-cam', 'raspberry-pi-pico', 'attiny85'] as BoardKind[]) {
       expect(BOARD_SUPPORTS_RUST.has(k)).toBe(false);
       expect(boardSupportsLanguageMode(k, 'rust')).toBe(false);
     }
   });
 
   it('maps rust to the normal FQBN', () => {
-    for (const k of C3_KINDS) {
+    for (const k of [...C3_KINDS, ...S3_KINDS]) {
       expect(fqbnForLanguage(k, 'rust')).toBe(BOARD_KIND_FQBN[k]);
       expect(fqbnForLanguage(k, 'rust')).toBeTruthy();
     }
@@ -457,6 +460,23 @@ describe('ELF to flash image for the C3 family', () => {
     await expect(readFirmwareFile(fileOf(elfBytes()), 'xiao-esp32-c3')).rejects.toThrow(
       /flash image conversion failed: espflash is not installed/,
     );
+  });
+
+  it('sends the board family chip, and an Xtensa ELF on an S3 board', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: true, binary_content: 'SU1BR0U=' }),
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    await readFirmwareFile(fileOf(elfBytes()), 'xiao-esp32c6');
+    const xtensa = elfBytes();
+    xtensa[18] = 0x5e; // EM_XTENSA
+    await readFirmwareFile(fileOf(xtensa), 'xiao-esp32-s3');
+    const chips = fetchMock.mock.calls.map(
+      (c) => JSON.parse((c as unknown as [string, RequestInit])[1].body as string).chip,
+    );
+    expect(chips).toEqual(['esp32c6', 'esp32s3']);
   });
 
   it('does not call the backend for other boards or architectures', async () => {

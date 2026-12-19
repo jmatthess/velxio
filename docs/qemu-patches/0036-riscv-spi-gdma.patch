@@ -1,6 +1,6 @@
 SPDX-License-Identifier: GPL-2.0-or-later
 Velxio local patch to QEMU (libqemu-riscv32).
-Base: Velxio's qemu-source-83a944ce archive plus docs/qemu-patches/0001-0035.
+Base: Velxio's qemu-source-98580369 archive plus docs/qemu-patches/0001-0035.
 Origin: Velxio (this repository)
 Apply with: patch -p1 --forward < <this file> (see docs/BUILD-QEMU.md section 7)
 

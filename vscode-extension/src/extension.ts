@@ -782,7 +782,7 @@ async function compileAndLoad(target: SimTarget, source: BuildSource): Promise<b
     if (language === 'rust') {
       // Cargo project → the backend's Rust (esp-hal) lane.
       if (!RUST_BOARDS.has(board)) {
-        throw new Error(`Rust builds target the ESP32-C3/C6; "${board}" is not one of them.`);
+        throw new Error(`Rust builds target the ESP32-C3/C6/S3; "${board}" is not one of them.`);
       }
       if (!files.some((f) => f.name === 'Cargo.toml')) throw new Error(`${source.label} has no Cargo.toml.`);
       request = { files, board_fqbn: fqbn, board_kind: board, language: 'rust' };

@@ -521,10 +521,13 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       } else if (languageMode === 'rust') {
         // Reuse the Cargo project from the Blink + Button example and open
         // just the starter sketch. The C3 DevKit uses an addressable LED,
-        // so it and the XIAO C3 use an external LED on GPIO10.
+        // so it and the XIAO C3 use an external LED on GPIO10 (the S3 DevKit
+        // too). The XIAO S3's user LED is GPIO21, the Nano ESP32's GPIO48.
         const isSuperMini = seedBoardKind === 'aitewinrobot-esp32c3-supermini';
-        const ledPin = isXiaoC6 ? 15 : isSuperMini ? 8 : 10;
-        const hasOnboardLed = isXiaoC6 || isSuperMini;
+        const isXiaoS3 = seedBoardKind === 'xiao-esp32-s3';
+        const isNanoEsp32 = seedBoardKind === 'arduino-nano-esp32';
+        const ledPin = isXiaoC6 ? 15 : isSuperMini ? 8 : isXiaoS3 ? 21 : isNanoEsp32 ? 48 : 10;
+        const hasOnboardLed = isXiaoC6 || isSuperMini || isXiaoS3 || isNanoEsp32;
         files = RUST_TEMPLATE_FILES.map((f, i) => ({
           id: i === 0 ? `${groupId}-main` : generateUUID(),
           name: f.path,

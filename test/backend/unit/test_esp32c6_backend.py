@@ -595,6 +595,15 @@ class TestArduinoCliBootloaderOffset(unittest.TestCase):
         self.assertFalse(svc._is_riscv_esp32_board('esp32:esp32:esp32'))
         self.assertFalse(svc._is_riscv_esp32_board('esp32:esp32:esp32s3'))
 
+    def test_bootloader_offset_by_chip(self):
+        from app.services.arduino_cli import ArduinoCLIService
+        svc = ArduinoCLIService.__new__(ArduinoCLIService)
+        for fqbn, want in (('esp32:esp32:esp32', 0x1000), ('esp32:esp32:esp32cam', 0x1000),
+                           ('esp32:esp32:esp32s3', 0x0), ('esp32:esp32:XIAO_ESP32S3', 0x0),
+                           ('esp32:esp32:nano_nora', 0x0), ('esp32:esp32:esp32c3', 0x0),
+                           ('esp32:esp32:XIAO_ESP32C6', 0x0)):
+            self.assertEqual(svc._esp32_bootloader_offset(fqbn), want, fqbn)
+
 
 if __name__ == '__main__':
     unittest.main()

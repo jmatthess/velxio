@@ -17,7 +17,7 @@ trap 'docker rm -fv "$container" >/dev/null' EXIT
 for attempt in {1..120}; do
     if docker exec "$container" curl -fsS http://127.0.0.1/health 2>/dev/null; then
         printf '\n'
-        docker exec -i "$container" python - < "$script_dir/check-rust-runtime.py"
+        docker exec -e VELXIO_CHECK_S3="${VELXIO_CHECK_S3:-0}" -i "$container" python - < "$script_dir/check-rust-runtime.py"
         docker rm -fv "$container" >/dev/null
         trap - EXIT
         if [[ "${2:-}" == --peripherals ]]; then

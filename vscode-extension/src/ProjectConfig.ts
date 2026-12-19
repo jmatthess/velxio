@@ -77,6 +77,7 @@ export class ProjectConfig {
       'board-esp32-c3-devkitm-1': 'esp32-c3',
       'board-xiao-esp32-c3': 'xiao-esp32-c3',
       'board-xiao-esp32-c6': 'xiao-esp32c6',
+      'board-xiao-esp32-s3': 'xiao-esp32-s3',
       'wokwi-attiny85': 'attiny85',
     };
     for (const part of diagram.parts) {

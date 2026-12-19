@@ -99,7 +99,10 @@ export const ESP32_FAMILY: Readonly<Record<Esp32Family, Esp32FamilySpec>> = {
     uart0TxGpio: 43,
     psram: 'quad+opi',
     firmwareVariant: 'esp32-s3',
-    languages: { micropython: true, espidf: true, rust: false },
+    // Rust needs the server's Xtensa toolchain; the compile reports when it
+    // is missing, and the worker warns when the QEMU library predates the
+    // S3 interrupt fixes (velxio_cap_s3).
+    languages: { micropython: true, espidf: true, rust: true },
     adcChannelForGpio(pin) {
       if (pin >= 1 && pin <= 10) return pin - 1;
       if (pin >= 11 && pin <= 20) return 10 + (pin - 11);

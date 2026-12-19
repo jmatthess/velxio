@@ -205,7 +205,7 @@
   },
   "psram": true,
   "q": "esp32-s3",
-  "rust": false,
+  "rust": true,
   "slots": [
    0,
    3,
@@ -1077,7 +1077,7 @@
   },
   "psram": true,
   "q": "esp32-s3",
-  "rust": false,
+  "rust": true,
   "slots": [
    0,
    3,
@@ -1840,7 +1840,7 @@
   },
   "psram": true,
   "q": "esp32-s3",
-  "rust": false,
+  "rust": true,
   "slots": [
    0,
    3,

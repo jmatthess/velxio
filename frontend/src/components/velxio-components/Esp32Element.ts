@@ -312,14 +312,33 @@ const PINS_XIAO_ESP32_C3 = PINS_XIAO_ESP32_S3;
 // pad order as the C3 / S3, so the pin tips are identical (the GPIO behind
 // each D-name differs; see boardPinMapping). Plus the LiPo pads BAT+ / BAT-:
 // on the real board they sit on the underside, here they are drawn on the
-// front (dashed = back-side pad, see XIAO_C6_BAT_PADS) so they can be wired.
-const XIAO_C6_BAT_PADS: ExtraPad[] = [
+// front (dashed = back-side pad, see XIAO_BAT_PADS) so they can be wired.
+// The XIAO ESP32-S3 has the same two pads under the board.
+const XIAO_BAT_PADS: ExtraPad[] = [
   { name: 'BAT+', x: 38, y: 109, label: '+' },
   { name: 'BAT-', x: 53, y: 109, label: '−' },
 ];
-const PINS_XIAO_ESP32_C6 = [
+const XIAO_BAT_PINS = XIAO_BAT_PADS.map(({ name, x, y }) => ({ name, x, y }));
+const PINS_XIAO_ESP32_C6 = [...PINS_XIAO_ESP32_S3, ...XIAO_BAT_PINS];
+// The XIAO ESP32-S3 also has six test pads under the board, TP1-TP6 on the
+// Seeed v1.4 schematic ("same position as XIAO-C3"): GND, the four JTAG
+// pads MTMS/MTDI/MTDO/MTCK (GPIO42/41/40/39) and EN. Drawn as two rows of
+// three above the battery pads; the label is the GPIO number. The pad
+// ground is GND.2 so it does not clash with the edge GND.
+const XIAO_S3_JTAG_PADS: ExtraPad[] = [
+  { name: 'GND.2', x: 33, y: 66, label: 'G' },
+  { name: 'MTMS', x: 46, y: 66, label: '42' },
+  { name: 'MTDI', x: 59, y: 66, label: '41' },
+  { name: 'MTDO', x: 33, y: 84, label: '40' },
+  { name: 'MTCK', x: 46, y: 84, label: '39' },
+  { name: 'EN', x: 59, y: 84, label: 'EN' },
+];
+const XIAO_S3_BACK_PADS: ExtraPad[] = [...XIAO_S3_JTAG_PADS, ...XIAO_BAT_PADS];
+// The XIAO ESP32-S3: its edge pads (PINS_XIAO_ESP32_S3, shared with the
+// C3, which keeps no back pads) plus the underside test and BAT pads.
+const PINS_XIAO_ESP32_S3_WITH_BAT = [
   ...PINS_XIAO_ESP32_S3,
-  ...XIAO_C6_BAT_PADS.map(({ name, x, y }) => ({ name, x, y })),
+  ...XIAO_S3_BACK_PADS.map(({ name, x, y }) => ({ name, x, y })),
 ];
 
 // Aitewinrobot ESP32-C3 SuperMini: 18.0 mm × 24.576 mm → 90 × 123 px
@@ -498,7 +517,13 @@ const BOARD_CONFIGS: Record<string, BoardConfig> = {
   },
   'esp32-cam': { svgUrl: esp32CamSvgUrl, w: 136, h: 202, pins: PINS_ESP32_CAM },
   'wemos-lolin32-lite': { svgUrl: wemosLolin32SvgUrl, w: 128, h: 250, pins: PINS_WEMOS_LOLIN32 },
-  'xiao-esp32-s3': { svgUrl: xiaoEsp32S3SvgUrl, w: 91, h: 117, pins: PINS_XIAO_ESP32_S3 },
+  'xiao-esp32-s3': {
+    svgUrl: xiaoEsp32S3SvgUrl,
+    w: 91,
+    h: 117,
+    pins: PINS_XIAO_ESP32_S3_WITH_BAT,
+    extraPads: XIAO_S3_BACK_PADS,
+  },
   'arduino-nano-esp32': {
     svgUrl: arduinoNanoEsp32SvgUrl,
     w: 217,
@@ -511,7 +536,7 @@ const BOARD_CONFIGS: Record<string, BoardConfig> = {
     w: 91,
     h: 117,
     pins: PINS_XIAO_ESP32_C6,
-    extraPads: XIAO_C6_BAT_PADS,
+    extraPads: XIAO_BAT_PADS,
   },
   'aitewinrobot-esp32c3-supermini': {
     svgUrl: aitewinC3SvgUrl,
@@ -618,8 +643,8 @@ class Esp32Element extends HTMLElement {
           `left:${p.x - PAD / 2}px;top:${p.y - PAD / 2}px;width:${PAD}px;height:${PAD}px;` +
           `box-sizing:border-box;border-radius:1px;background:#d4a640;` +
           `outline:1px dashed #fff3c4;outline-offset:1px;pointer-events:none;"></div>` +
-          `<div style="position:absolute;left:${p.x - 4}px;top:${p.y - PAD / 2 - 9}px;` +
-          `width:8px;text-align:center;font:bold 7px/7px sans-serif;color:#fff3c4;` +
+          `<div style="position:absolute;left:${p.x - 6}px;top:${p.y - PAD / 2 - 9}px;` +
+          `width:12px;text-align:center;font:bold 7px/7px sans-serif;color:#fff3c4;` +
           `pointer-events:none;">${p.label}</div>`,
       )
       .join('');

@@ -499,6 +499,11 @@ export function boardPinToNumber(boardId: string, pinName: string): number | nul
       D8: 7,
       D9: 8,
       D10: 9,
+      // Underside JTAG test pads (TP2-TP5 on the Seeed schematic).
+      MTCK: 39,
+      MTDO: 40,
+      MTDI: 41,
+      MTMS: 42,
     };
     const NANO_ESP32_MAP: Record<string, number> = {
       D0: 44,

@@ -260,21 +260,55 @@ class ChipTests(unittest.TestCase):
         chip, err = self.c.resolve_chip("esp32:esp32:esp32", None)
         self.assertIsNone(chip)
         self.assertIn("not supported yet", err)
-        chip, err = self.c.resolve_chip("esp32:esp32:esp32s3", None)
-        self.assertIn("esp32s3", err)
+        chip, err = self.c.resolve_chip("esp32:esp32:esp32s2", None)
+        self.assertIsNone(chip)
+        self.assertIn("esp32s2", err)
+
+    def test_s3_boards_resolve(self):
+        for fqbn in ("esp32:esp32:esp32s3", "esp32:esp32:XIAO_ESP32S3",
+                     "esp32:esp32:nano_nora"):
+            self.assertEqual(self.c.resolve_chip(fqbn, None), ("esp32s3", None), fqbn)
 
     def test_rust_chip_overrides_the_board(self):
         self.assertEqual(self.c.resolve_chip("esp32:esp32:XIAO_ESP32C3", "esp32c6"), ("esp32c6", None))
         self.assertEqual(self.c.resolve_chip("esp32:esp32:esp32c3", "ESP32C6"), ("esp32c6", None))
+        self.assertEqual(self.c.resolve_chip("esp32:esp32:esp32c3", "esp32s3"), ("esp32s3", None))
 
     def test_unknown_rust_chip(self):
-        chip, err = self.c.resolve_chip("esp32:esp32:esp32c3", "esp32s3")
+        chip, err = self.c.resolve_chip("esp32:esp32:esp32c3", "esp32s2")
         self.assertIsNone(chip)
-        self.assertIn("esp32s3", err)
+        self.assertIn("esp32s2", err)
 
     def test_chip_table(self):
         self.assertEqual(rc.RUST_CHIPS["esp32c3"]["triple"], "riscv32imc-unknown-none-elf")
         self.assertEqual(rc.RUST_CHIPS["esp32c6"]["triple"], "riscv32imac-unknown-none-elf")
+        s3 = rc.RUST_CHIPS["esp32s3"]
+        self.assertEqual((s3["triple"], s3["toolchain"], s3["e_machine"]),
+                         ("xtensa-esp32s3-none-elf", "esp", 94))
+        for chip in ("esp32c3", "esp32c6"):
+            self.assertEqual(rc.RUST_CHIPS[chip]["toolchain"], rc.RUST_TOOLCHAIN)
+            self.assertEqual(rc.RUST_CHIPS[chip]["e_machine"], 243)
+
+    def test_s3_builds_with_the_esp_toolchain(self):
+        self.assertEqual(self.c.build_env("esp32s3")["RUSTUP_TOOLCHAIN"], "esp")
+        self.assertEqual(self.c.build_env("esp32c6")["RUSTUP_TOOLCHAIN"], rc.RUST_TOOLCHAIN)
+
+    def test_toolchain_present_for(self):
+        self.assertTrue(rc.toolchain_present_for("esp32c3"))
+        self.assertFalse(rc.toolchain_present_for("esp32"))
+        with tempfile.TemporaryDirectory() as home:
+            with mock.patch.dict(os.environ, {"RUSTUP_HOME": home}):
+                self.assertFalse(rc.toolchain_present_for("esp32s3"))
+                os.makedirs(os.path.join(home, "toolchains", "esp"))
+                with mock.patch.object(rc, "find_tool", return_value=None):
+                    self.assertFalse(rc.toolchain_present_for("esp32s3"))   # no GCC
+                with mock.patch.object(rc, "find_tool", return_value="/x/gcc"):
+                    self.assertTrue(rc.toolchain_present_for("esp32s3"))
+
+    def test_s3_toolchain_note_accepts_esp_channel(self):
+        written = {"rust-toolchain.toml": '[toolchain]\nchannel = "esp"\n'}
+        self.assertIsNone(rc.toolchain_note(written, "esp32s3"))
+        self.assertIn("esp", rc.toolchain_note(written, "esp32c3"))
 
 
 # ── Paths (D1) ───────────────────────────────────────────────────────────────
@@ -1094,11 +1128,22 @@ class ElfToImageTests(unittest.TestCase):
         self.assertIn("32-bit", rc.check_riscv_elf(self.elf(cls=2)))
         self.assertIn("RISC-V", rc.check_riscv_elf(self.elf(machine=94)))  # Xtensa
 
+    def test_check_esp_elf(self):
+        self.assertIsNone(rc.check_esp_elf(self.elf()))
+        self.assertIsNone(rc.check_esp_elf(self.elf(machine=94)))
+        self.assertIsNone(rc.check_esp_elf(self.elf(machine=94), "esp32s3"))
+        self.assertIn("Xtensa", rc.check_esp_elf(self.elf(machine=94), "esp32c6"))
+        self.assertIn("RISC-V", rc.check_esp_elf(self.elf(), "esp32s3"))
+        self.assertIn("e_machine=40", rc.check_esp_elf(self.elf(machine=40)))   # ARM
+
     def test_rejections(self):
         b64 = lambda b: base64.b64encode(b).decode()  # noqa: E731
         self.assertStatus(422, elf_base64=b64(b"MZ" + b"\0" * 100))
-        self.assertStatus(422, elf_base64=b64(self.elf(machine=94)))
+        # An Xtensa ELF must name its chip; a RISC-V ELF cannot be an S3 image.
+        self.assertIn("esp32s3", self.assertStatus(422, elf_base64=b64(self.elf(machine=94))))
         self.assertStatus(422, elf_base64=b64(self.elf()), chip="esp32s3")
+        self.assertStatus(422, elf_base64=b64(self.elf(machine=94)), chip="esp32c3")
+        self.assertStatus(422, elf_base64=b64(self.elf()), chip="esp32s2")
         with mock.patch.object(rc, "MAX_ELF_BYTES", 32):
             self.assertStatus(413, elf_base64=b64(self.elf()))
         huge = "A" * (compile_module._MAX_ELF_B64_CHARS + 1)
