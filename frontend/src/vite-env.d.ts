@@ -71,6 +71,11 @@ declare namespace JSX {
     'wokwi-battery-9v': any;
     'wokwi-battery-aa': any;
     'wokwi-battery-coin-cell': any;
+    'velxio-lipo-battery': any;
+    'velxio-max17048': any;
+    'velxio-boost-converter': any;
+    'velxio-mosfet-driver': any;
+    'velxio-neopixel-strip': any;
     'wokwi-signal-generator': any;
     'velxio-logic-and-3': any;
     'velxio-logic-or-3': any;

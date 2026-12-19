@@ -1,0 +1,317 @@
+{
+  "_comment": "Bus vectors for the MAX17048 LiPo fuel gauge (Adafruit #5580), shared by the tab model (frontend/src/simulation/parts/max17048Model.ts, vitest) and the worker's copy (backend/app/services/esp32_i2c_slaves.py, pytest). The format is in README.md next to this file. `inputs.vcell_mv` is the cell voltage on BAT+ in millivolts. Two behaviours cannot be written as vectors, because the runner asserts every ACK: below rules.powered_mv the chip does not acknowledge its address, and the low byte of the reset command (0x5400 to CMD) is not acknowledged. Both are tested on each side by name (max17048-vectors.test.ts, test_i2c_slaves.py).",
+  "format": 1,
+  "device": "max17048",
+  "address": "36",
+  "rules": {
+    "power_on": {
+      "08": "00",
+      "09": "12",
+      "0A": "80",
+      "0B": "30",
+      "0C": "97",
+      "0D": "1C",
+      "14": "00",
+      "15": "FF",
+      "18": "96",
+      "1A": "01"
+    },
+    "writable": [
+      "0A",
+      "0B",
+      "0C",
+      "0D",
+      "14",
+      "15",
+      "18",
+      "1A",
+      "1B"
+    ],
+    "write_only": [
+      "06",
+      "07",
+      "FE",
+      "FF"
+    ],
+    "reset_command": [
+      "FE",
+      "54",
+      "00"
+    ],
+    "vcell_register": "02",
+    "soc_register": "04",
+    "vcell_uv_per_lsb": 78.125,
+    "soc_lsb_per_percent": 256,
+    "crate_percent_per_hour_per_lsb": 0.208,
+    "powered_mv": 2500,
+    "ocv_curve": [
+      [3400, 0],
+      [3500, 4],
+      [3600, 10],
+      [3650, 18],
+      [3700, 28],
+      [3750, 40],
+      [3800, 52],
+      [3900, 66],
+      [4000, 79],
+      [4100, 90],
+      [4200, 100]
+    ],
+    "valrt_mv_per_lsb": 20,
+    "status_bits": {
+      "RI": "01",
+      "VH": "02",
+      "VL": "04",
+      "VR": "08",
+      "HD": "10",
+      "SC": "20",
+      "EnVR": "40"
+    },
+    "config_bits": {
+      "SLEEP": "80",
+      "ALSC": "40",
+      "ALRT": "20",
+      "ATHD": "1F"
+    },
+    "athd_full_percent": 32
+  },
+  "inputs": {
+    "vcell_mv": 3850
+  },
+  "vectors": [
+    {
+      "name": "power-on: VERSION 0x0012, HIBRT 0x8030, CONFIG 0x971C, VALRT 0x00FF, CRATE 0, VRESET/ID 0x9600, STATUS 0x0100 (RI), MODE and CMD read 0",
+      "spec": "MAX17048/MAX17049 datasheet 19-6171, Register Summary (Table 2) and Register Descriptions: power-on values",
+      "steps": [
+        {"op": "read", "reg": "08", "n": 2, "expect": "00 12"},
+        {"op": "read", "reg": "0A", "n": 2, "expect": "80 30"},
+        {"op": "read", "reg": "0C", "n": 2, "expect": "97 1C"},
+        {"op": "read", "reg": "14", "n": 2, "expect": "00 FF"},
+        {"op": "read", "reg": "16", "n": 2, "expect": "00 00"},
+        {"op": "read", "reg": "18", "n": 2, "expect": "96 00"},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "01 00"},
+        {"op": "read", "reg": "06", "n": 2, "expect": "00 00"},
+        {"op": "read", "reg": "FE", "n": 2, "expect": "00 00"},
+        {"op": "read", "reg": "00", "n": 32, "expect": "00 00 C0 80 3B 00 00 00 00 12 80 30 97 1C 00 00 00 00 00 00 00 FF 00 00 96 00 01 00 00 00 00 00"},
+        {"op": "dump", "at": "00", "expect": "00 00 C0 80 3B 00 00 00 00 12 80 30 97 1C 00 00 00 00 00 00 00 FF 00 00 96 00 01 00 00 00 00 00"},
+        {"op": "read", "reg": "20", "n": 16, "expect": "00*16"},
+        {"op": "read", "reg": "F0", "n": 14, "expect": "00*14"}
+      ]
+    },
+    {
+      "name": "VCELL is the cell voltage at 78.125 uV per LSB, big-endian",
+      "spec": "MAX17048/MAX17049 datasheet 19-6171, Register Summary (Table 2) and Register Descriptions: VCELL",
+      "steps": [
+        {"op": "read", "reg": "02", "n": 2, "expect": "C0 80"},
+        {"op": "inputs", "values": {"vcell_mv": 3700}},
+        {"op": "read", "reg": "02", "n": 2, "expect": "B9 00"},
+        {"op": "inputs", "values": {"vcell_mv": 4200}},
+        {"op": "read", "reg": "02", "n": 2, "expect": "D2 00"},
+        {"op": "inputs", "values": {"vcell_mv": 3000}},
+        {"op": "read", "reg": "02", "n": 2, "expect": "96 00"},
+        {"op": "inputs", "values": {"vcell_mv": 3633}},
+        {"op": "read", "reg": "02", "n": 2, "expect": "B5 A6"},
+        {"op": "inputs", "values": {"vcell_mv": 5200}},
+        {"op": "read", "reg": "02", "n": 2, "expect": "FF FF"}
+      ]
+    },
+    {
+      "name": "SOC is the cell voltage read through the LiPo OCV curve, high byte %, low byte 1/256 %",
+      "spec": "MAX17048/MAX17049 datasheet 19-6171, Register Summary (Table 2) and Register Descriptions: SOC; curve of frontend/src/simulation/lipoOcv.ts",
+      "steps": [
+        {"op": "read", "reg": "04", "n": 2, "expect": "3B 00"},
+        {"op": "inputs", "values": {"vcell_mv": 3700}},
+        {"op": "read", "reg": "04", "n": 2, "expect": "1C 00"},
+        {"op": "inputs", "values": {"vcell_mv": 4200}},
+        {"op": "read", "reg": "04", "n": 2, "expect": "64 00"},
+        {"op": "inputs", "values": {"vcell_mv": 4300}},
+        {"op": "read", "reg": "04", "n": 2, "expect": "64 00"},
+        {"op": "inputs", "values": {"vcell_mv": 3633}},
+        {"op": "read", "reg": "04", "n": 2, "expect": "0F 48"},
+        {"op": "inputs", "values": {"vcell_mv": 3000}},
+        {"op": "read", "reg": "04", "n": 2, "expect": "00 00"},
+        {"op": "inputs", "values": {"vcell_mv": 3400}},
+        {"op": "read", "reg": "04", "n": 2, "expect": "00 00"},
+        {"op": "inputs", "values": {"vcell_mv": 4050}},
+        {"op": "read", "reg": "04", "n": 2, "expect": "54 80"}
+      ]
+    },
+    {
+      "name": "the pointer counts bytes and moves on across registers, from any byte",
+      "spec": "MAX17048/MAX17049 datasheet 19-6171, Register Summary (Table 2) and Register Descriptions: registers are 16 bits, the address is a byte address",
+      "steps": [
+        {"op": "read", "reg": "02", "n": 4, "expect": "C0 80 3B 00"},
+        {"op": "read", "reg": "03", "n": 2, "expect": "80 3B"},
+        {"op": "get", "n": 2, "expect": "00 00"},
+        {"op": "read", "reg": "08", "n": 6, "expect": "00 12 80 30 97 1C"},
+        {"op": "write", "data": "0A"},
+        {"op": "get", "n": 2, "expect": "80 30"},
+        {"op": "start", "rw": "w"},
+        {"op": "send", "data": "0C"},
+        {"op": "start", "rw": "r"},
+        {"op": "recv", "n": 1, "expect": "97"},
+        {"op": "recv", "n": 1, "expect": "1C"},
+        {"op": "stop"}
+      ]
+    },
+    {
+      "name": "the pointer wraps from 0xFF to 0x00",
+      "spec": "byte address of 8 bits",
+      "steps": [
+        {"op": "read", "reg": "FE", "n": 6, "expect": "00 00 00 00 C0 80"}
+      ]
+    },
+    {
+      "name": "CONFIG, HIBRT, VALRT and STATUS keep what is written; a write of one byte changes one byte",
+      "spec": "MAX17048/MAX17049 datasheet 19-6171, Register Summary (Table 2) and Register Descriptions: CONFIG, HIBRT, VALRT, STATUS are read/write",
+      "steps": [
+        {"op": "write", "data": "0C 97 3C"},
+        {"op": "read", "reg": "0C", "n": 2, "expect": "97 3C"},
+        {"op": "write", "data": "0D 1C"},
+        {"op": "read", "reg": "0C", "n": 2, "expect": "97 1C"},
+        {"op": "write", "data": "0A 00 00"},
+        {"op": "read", "reg": "0A", "n": 2, "expect": "00 00"},
+        {"op": "write", "data": "14 A0 D2"},
+        {"op": "read", "reg": "14", "n": 2, "expect": "A0 D2"},
+        {"op": "write", "data": "1A 00"},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "00 00"},
+        {"op": "write", "data": "0A 12 34 56 78"},
+        {"op": "read", "reg": "0A", "n": 4, "expect": "12 34 56 78"}
+      ]
+    },
+    {
+      "name": "VERSION, VCELL, SOC, CRATE and the ID byte cannot be written; MODE reads 0",
+      "spec": "MAX17048/MAX17049 datasheet 19-6171, Register Summary (Table 2) and Register Descriptions: read-only registers; MODE is write-only",
+      "steps": [
+        {"op": "write", "data": "08 FF FF"},
+        {"op": "read", "reg": "08", "n": 2, "expect": "00 12"},
+        {"op": "write", "data": "02 00 00 00 00"},
+        {"op": "read", "reg": "02", "n": 4, "expect": "C0 80 3B 00"},
+        {"op": "write", "data": "16 12 34"},
+        {"op": "read", "reg": "16", "n": 2, "expect": "00 00"},
+        {"op": "write", "data": "18 7C 55"},
+        {"op": "read", "reg": "18", "n": 2, "expect": "7C 00"},
+        {"op": "write", "data": "06 40 00"},
+        {"op": "read", "reg": "06", "n": 2, "expect": "00 00"}
+      ]
+    },
+    {
+      "name": "a CMD write other than 0x5400 is acknowledged and changes nothing",
+      "spec": "MAX17048/MAX17049 datasheet 19-6171, Register Summary (Table 2) and Register Descriptions: CMD, 0x5400 is the power-on reset",
+      "steps": [
+        {"op": "write", "data": "0C 00 00"},
+        {"op": "write", "data": "FE 12 34"},
+        {"op": "read", "reg": "0C", "n": 2, "expect": "00 00"},
+        {"op": "write", "data": "FE 54 01"},
+        {"op": "read", "reg": "0C", "n": 2, "expect": "00 00"},
+        {"op": "read", "reg": "FE", "n": 2, "expect": "00 00"}
+      ]
+    },
+    {
+      "name": "the cell follows the panel, and a chip that lost its supply powers on again; with ATHD 0 (32 %) the fall to 0 % alerts (HD, ALRT)",
+      "spec": "MAX17048/MAX17049 datasheet 19-6171, Register Summary (Table 2) and Register Descriptions: the IC is powered from the cell; below the supply minimum it resets",
+      "steps": [
+        {"op": "write", "data": "0C 00 00"},
+        {"op": "inputs", "values": {"vcell_mv": 3300}},
+        {"op": "read", "reg": "0C", "n": 2, "expect": "00 20"},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "11 00"},
+        {"op": "read", "reg": "02", "n": 2, "expect": "A5 00"},
+        {"op": "inputs", "values": {"vcell_mv": 1000}},
+        {"op": "inputs", "values": {"vcell_mv": 3850}},
+        {"op": "read", "reg": "0C", "n": 2, "expect": "97 1C"},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "01 00"}
+      ]
+    },
+    {
+      "name": "VL and VH: a write to VALRT checks the cell at once, ALRT pulls the pad low until it is written to 0, and a cell still outside the window alerts again at the next conversion; RI alone does not alert",
+      "spec": "MAX17048/MAX17049 datasheet 19-6171, Register Descriptions: CONFIG (ALRT, ALSC, ATHD), STATUS, VALRT; ALRT pin. Bit layout as the Adafruit and SparkFun MAX1704X libraries use it",
+      "steps": [
+        {"op": "int", "expect": "z"},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "01 00"},
+        {"op": "write", "data": "14 C8 FF"},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "05 00"},
+        {"op": "read", "reg": "0C", "n": 2, "expect": "97 3C"},
+        {"op": "int", "expect": "low"},
+        {"op": "write", "data": "0D 1C"},
+        {"op": "read", "reg": "0C", "n": 2, "expect": "97 1C"},
+        {"op": "int", "expect": "z"},
+        {"op": "write", "data": "1A 00"},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "00 00"},
+        {"op": "inputs", "values": {"vcell_mv": 3860}},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "04 00"},
+        {"op": "read", "reg": "0C", "n": 2, "expect": "97 3C"},
+        {"op": "int", "expect": "low"},
+        {"op": "write", "data": "0D 1C"},
+        {"op": "write", "data": "1A 00"},
+        {"op": "write", "data": "14 00 C8"},
+        {"op": "int", "expect": "z"},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "00 00"},
+        {"op": "inputs", "values": {"vcell_mv": 4100}},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "02 00"},
+        {"op": "int", "expect": "low"}
+      ]
+    },
+    {
+      "name": "HD: SOC falling below (32 - ATHD) % alerts on the crossing, not while it stays below",
+      "spec": "MAX17048/MAX17049 datasheet 19-6171, Register Descriptions: CONFIG (ALRT, ALSC, ATHD), STATUS, VALRT; ALRT pin. Bit layout as the Adafruit and SparkFun MAX1704X libraries use it",
+      "steps": [
+        {"op": "inputs", "values": {"vcell_mv": 3600}},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "01 00"},
+        {"op": "int", "expect": "z"},
+        {"op": "write", "data": "0D 17"},
+        {"op": "inputs", "values": {"vcell_mv": 3590}},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "01 00"},
+        {"op": "int", "expect": "z"},
+        {"op": "inputs", "values": {"vcell_mv": 3580}},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "11 00"},
+        {"op": "read", "reg": "0C", "n": 2, "expect": "97 37"},
+        {"op": "int", "expect": "low"},
+        {"op": "write", "data": "0D 17"},
+        {"op": "write", "data": "1A 01"},
+        {"op": "int", "expect": "z"},
+        {"op": "inputs", "values": {"vcell_mv": 3550}},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "01 00"},
+        {"op": "int", "expect": "z"},
+        {"op": "inputs", "values": {"vcell_mv": 3700}},
+        {"op": "inputs", "values": {"vcell_mv": 3580}},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "11 00"},
+        {"op": "int", "expect": "low"}
+      ]
+    },
+    {
+      "name": "SC: with ALSC set, SOC crossing a whole percent alerts, either way",
+      "spec": "MAX17048/MAX17049 datasheet 19-6171, Register Descriptions: CONFIG (ALRT, ALSC, ATHD), STATUS, VALRT; ALRT pin. Bit layout as the Adafruit and SparkFun MAX1704X libraries use it",
+      "steps": [
+        {"op": "write", "data": "0D 5C"},
+        {"op": "read", "reg": "0C", "n": 2, "expect": "97 5C"},
+        {"op": "int", "expect": "z"},
+        {"op": "inputs", "values": {"vcell_mv": 3855}},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "01 00"},
+        {"op": "int", "expect": "z"},
+        {"op": "inputs", "values": {"vcell_mv": 3860}},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "21 00"},
+        {"op": "read", "reg": "0C", "n": 2, "expect": "97 7C"},
+        {"op": "int", "expect": "low"},
+        {"op": "write", "data": "0D 5C"},
+        {"op": "int", "expect": "z"},
+        {"op": "inputs", "values": {"vcell_mv": 3850}},
+        {"op": "read", "reg": "0C", "n": 2, "expect": "97 7C"},
+        {"op": "int", "expect": "low"}
+      ]
+    },
+    {
+      "name": "an unpowered chip lets go of the pad, and powers on with no alert",
+      "spec": "MAX17048/MAX17049 datasheet 19-6171, Register Descriptions: CONFIG (ALRT, ALSC, ATHD), STATUS, VALRT; ALRT pin. Bit layout as the Adafruit and SparkFun MAX1704X libraries use it",
+      "steps": [
+        {"op": "write", "data": "14 C8 FF"},
+        {"op": "int", "expect": "low"},
+        {"op": "inputs", "values": {"vcell_mv": 2000}},
+        {"op": "int", "expect": "z"},
+        {"op": "inputs", "values": {"vcell_mv": 3850}},
+        {"op": "read", "reg": "0C", "n": 2, "expect": "97 1C"},
+        {"op": "read", "reg": "1A", "n": 2, "expect": "01 00"},
+        {"op": "int", "expect": "z"}
+      ]
+    }
+  ]
+}

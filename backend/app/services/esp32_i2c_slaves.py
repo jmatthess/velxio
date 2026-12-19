@@ -2094,6 +2094,285 @@ class DS3231Slave(_RtcSlave):
             r[0x0F] |= 0x02
 
 
+# ── MAX17048 LiPo fuel gauge ──────────────────────────────────────────────────
+
+# The open-circuit voltage curve of one LiPo cell, (millivolts, percent),
+# linear between the points. It is LIPO_OCV_CURVE of the tab
+# (frontend/src/simulation/lipoOcv.ts), which the `lipo-battery` part takes its
+# SPICE voltage from, so the gauge reads back the charge the battery was set
+# to. Both copies are held to `rules.ocv_curve` of
+# test/fixtures/i2c-vectors/max17048.json.
+LIPO_OCV_CURVE = (
+    (3400, 0), (3500, 4), (3600, 10), (3650, 18), (3700, 28), (3750, 40),
+    (3800, 52), (3900, 66), (4000, 79), (4100, 90), (4200, 100),
+)
+
+
+def lipo_soc_from_mv(mv) -> float:
+    """State of charge (%) of a cell resting at `mv`: lipoSocFromMv of the
+    tab, in the same arithmetic order so both give the same double."""
+    c = LIPO_OCV_CURVE
+    if not isinstance(mv, (int, float)) or not _math.isfinite(mv) or mv <= c[0][0]:
+        return c[0][1]
+    if mv >= c[-1][0]:
+        return c[-1][1]
+    for (m0, p0), (m1, p1) in zip(c, c[1:]):
+        if mv <= m1:
+            return p0 + ((mv - m0) * (p1 - p0)) / (m1 - m0)
+    return c[-1][1]
+
+
+# What the MAX17048 holds and how it answers, as one table. It is
+# MAX17048_RULES of the tab model (frontend/src/simulation/parts/
+# max17048Model.ts) and the `rules` of test/fixtures/i2c-vectors/
+# max17048.json, which the tests hold both copies against.
+MAX17048_RULES = {
+    # Bytes that are not 0 at power-on: VERSION 0x0012, HIBRT 0x8030,
+    # CONFIG 0x971C, VALRT 0x00FF, VRESET/ID 0x9600, STATUS 0x0100 (RI).
+    'power_on': {0x08: 0x00, 0x09: 0x12, 0x0A: 0x80, 0x0B: 0x30, 0x0C: 0x97,
+                 0x0D: 0x1C, 0x14: 0x00, 0x15: 0xFF, 0x18: 0x96, 0x1A: 0x01},
+    # Bytes a write stores and a read returns (the ID byte 0x19 is not one).
+    'writable': (0x0A, 0x0B, 0x0C, 0x0D, 0x14, 0x15, 0x18, 0x1A, 0x1B),
+    # Acknowledged but read as 0: MODE and CMD.
+    'write_only': (0x06, 0x07, 0xFE, 0xFF),
+    # CMD, then its high and low byte: a power-on reset, low byte NACKed.
+    'reset_command': (0xFE, 0x54, 0x00),
+    'vcell_register': 0x02,
+    'soc_register': 0x04,
+    'vcell_uv_per_lsb': 78.125,
+    'soc_lsb_per_percent': 256,
+    'crate_percent_per_hour_per_lsb': 0.208,
+    # Below this cell voltage (mV) the chip has no supply and is not on the bus.
+    'powered_mv': 2500,
+    'ocv_curve': LIPO_OCV_CURVE,
+    # VALRT.MIN (high byte) and VALRT.MAX (low byte): 20 mV per LSB.
+    'valrt_mv_per_lsb': 20,
+    # STATUS (0x1A) high-byte bits.
+    'status_bits': {'RI': 0x01, 'VH': 0x02, 'VL': 0x04, 'VR': 0x08,
+                    'HD': 0x10, 'SC': 0x20, 'EnVR': 0x40},
+    # CONFIG (0x0C) low-byte bits; the SOC-low threshold is (32 - ATHD) %.
+    'config_bits': {'SLEEP': 0x80, 'ALSC': 0x40, 'ALRT': 0x20, 'ATHD': 0x1F},
+    'athd_full_percent': 32,
+}
+
+MAX17048_DEFAULT_MV = 3850
+
+
+def max17048_vcell(mv) -> int:
+    """The 16-bit VCELL register for a cell at `mv` millivolts."""
+    raw = _math.floor((max(0, mv) * 1000) / MAX17048_RULES['vcell_uv_per_lsb'] + 0.5)
+    return min(0xFFFF, max(0, int(raw)))
+
+
+def max17048_soc(mv) -> int:
+    """The 16-bit SOC register for a cell at `mv` millivolts."""
+    pct = min(100, max(0, lipo_soc_from_mv(mv)))
+    raw = _math.floor(pct * MAX17048_RULES['soc_lsb_per_percent'] + 0.5)
+    return min(0xFFFF, max(0, int(raw)))
+
+
+class MAX17048Slave:
+    """MAX17048 LiPo fuel gauge (Adafruit #5580) at 0x36: the twin of
+    VirtualMAX17048 in the tab (frontend/src/simulation/parts/
+    max17048Model.ts). Both replay test/fixtures/i2c-vectors/max17048.json.
+
+    Registers are 16 bits, big-endian, and the pointer counts bytes: register
+    N is the high byte at N and the low byte at N + 1, and the pointer moves on
+    by one per byte. A write's first byte sets the pointer, the rest is data.
+
+    VCELL (0x02, 78.125 uV per LSB) is the cell voltage the tab sends as
+    `vcell_mv` (the solved BAT+ net, or the panel's `voltage` in volts when
+    BAT+ has no solve). SOC (0x04, 1/256 %) is that voltage read through
+    LIPO_OCV_CURVE. Below MAX17048_RULES['powered_mv'] the chip has no supply:
+    no ACK for its address or a byte, reads 0xFF, and it comes back with its
+    power-on registers. Writing 0x5400 to CMD (0xFE) is a power-on reset, and,
+    as on the chip, its last byte is not acknowledged (the Adafruit MAX1704X
+    library's reset() expects the write to fail).
+
+    Alerts, as the tab model raises them: each new cell voltage is a
+    conversion. VH / VL are set while VCELL is above VALRT.MAX / below
+    VALRT.MIN (20 mV per LSB), HD when SOC falls below (32 - ATHD) % from at
+    or above it, SC (with CONFIG.ALSC) when SOC crosses a whole percent. Any
+    of them sets CONFIG.ALRT, and while it is set the open-drain ALRT pad
+    pulls low (int_pad). A write to VALRT checks VH and VL at once. RI does
+    not alert; VR, hibernation and quick-start change nothing here.
+    """
+
+    def __init__(self, addr: int = 0x36, vcell_mv: float = MAX17048_DEFAULT_MV) -> None:
+        self.addr = addr
+        self.regs = bytearray(256)
+        self.reg_ptr = 0
+        self.first_byte = True
+        self._cmd_high = None
+        self.vcell_mv = float(vcell_mv)
+        self._last_soc = None
+        # Called when the ALRT pad may have moved (the worker's pad driver).
+        self.on_int_change = None
+        self._power_on()
+
+    # ── inputs ────────────────────────────────────────────────────────────
+
+    def update(self, /, **inputs) -> None:
+        """The tab's record, or a part of it: `vcell_mv` (mV) wins, `voltage`
+        (V, the panel's fallback) is used only when the update has none. A
+        value that is not a finite number is left out."""
+        mv = _finite(inputs.get('vcell_mv'))
+        if mv is None and 'vcell_mv' not in inputs:
+            volts = _finite(inputs.get('voltage'))
+            # To 0.1 mV, as the tab rounds it (Math.round).
+            mv = None if volts is None else _math.floor(volts * 10000 + 0.5) / 10
+        if mv is None:
+            return
+        was = self.powered()
+        changed = float(mv) != self.vcell_mv
+        self.vcell_mv = float(mv)
+        if not was and self.powered():
+            self._power_on()
+        elif changed and self.powered():
+            self._convert(False)
+        # Not on_int_change: this runs on the worker's command thread, and the
+        # pad driver's timer look (next_timer_deadline) finds the pad moved
+        # and puts it under QEMU's I/O lock within one look.
+
+    def inputs(self) -> dict:
+        return {'vcell_mv': self.vcell_mv}
+
+    def powered(self) -> bool:
+        return self.vcell_mv >= MAX17048_RULES['powered_mv']
+
+    def int_pad(self) -> str:
+        """The ALRT pad: 'low' while CONFIG.ALRT is set, else 'z'."""
+        alrt = MAX17048_RULES['config_bits']['ALRT']
+        return 'low' if self.powered() and self.regs[0x0D] & alrt else 'z'
+
+    def int_pad_levels(self):
+        """Active, idle: the pad pulls low, or lets go."""
+        return 'low', 'z'
+
+    def int_wake_ns(self, _floor=None):
+        """The pad moves only at bus events and new cell voltages."""
+        return None
+
+    def _int_changed(self) -> None:
+        if self.on_int_change is not None:
+            self.on_int_change()
+
+    # ── bus ───────────────────────────────────────────────────────────────
+
+    def handle_event(self, event: int) -> int:
+        op = event & 0xFF
+        data = (event >> 8) & 0xFF
+
+        if op in (I2C_START_RECV, I2C_START_SEND):
+            if not self.powered():
+                return 1                    # nobody pulls SDA low
+            self.first_byte = True
+            return 0
+
+        if op == I2C_WRITE:
+            if not self.powered():
+                return 1
+            if self.first_byte:
+                self.reg_ptr = data
+                self.first_byte = False
+                self._cmd_high = None
+                return 0
+            reg = self.reg_ptr
+            self.reg_ptr = (reg + 1) & 0xFF
+            ack = self._write(reg, data)
+            self._int_changed()
+            return 0 if ack else 1
+
+        if op == I2C_READ:
+            if not self.powered():
+                return 0xFF
+            value = self._read(self.reg_ptr)
+            self.reg_ptr = (self.reg_ptr + 1) & 0xFF
+            return value
+
+        # I2C_FINISH, NACK, unknown: the pointer survives, the transfer ends.
+        self.first_byte = True
+        self._cmd_high = None
+        return 0
+
+    def dump_registers(self) -> bytearray:
+        """The registers as a read would find them now."""
+        return bytearray(self._read(reg) for reg in range(256))
+
+    # ── registers ─────────────────────────────────────────────────────────
+
+    def _power_on(self) -> None:
+        self.regs = bytearray(256)
+        for reg, value in MAX17048_RULES['power_on'].items():
+            self.regs[reg] = value
+        self._cmd_high = None
+        self._last_soc = max17048_soc(self.vcell_mv) / MAX17048_RULES['soc_lsb_per_percent']
+
+    def _convert(self, voltage_only: bool) -> None:
+        """One conversion: set the STATUS bits whose condition holds now, and
+        CONFIG.ALRT when any did. `voltage_only` checks VH and VL alone (a
+        write to VALRT)."""
+        r = MAX17048_RULES
+        s = r['status_bits']
+        fired = 0
+        if self.vcell_mv > self.regs[0x15] * r['valrt_mv_per_lsb']:
+            fired |= s['VH']
+        if self.vcell_mv < self.regs[0x14] * r['valrt_mv_per_lsb']:
+            fired |= s['VL']
+        if not voltage_only:
+            soc = max17048_soc(self.vcell_mv) / r['soc_lsb_per_percent']
+            cfg = self.regs[0x0D]
+            threshold = r['athd_full_percent'] - (cfg & r['config_bits']['ATHD'])
+            prev = self._last_soc
+            if prev is not None and prev >= threshold and soc < threshold:
+                fired |= s['HD']
+            if (prev is not None and cfg & r['config_bits']['ALSC']
+                    and _math.floor(soc) != _math.floor(prev)):
+                fired |= s['SC']
+            self._last_soc = soc
+        if fired:
+            self.regs[0x1A] |= fired
+            self.regs[0x0D] |= r['config_bits']['ALRT']
+
+    def _read(self, reg: int) -> int:
+        if reg == 0x02:
+            return max17048_vcell(self.vcell_mv) >> 8
+        if reg == 0x03:
+            return max17048_vcell(self.vcell_mv) & 0xFF
+        if reg == 0x04:
+            return max17048_soc(self.vcell_mv) >> 8
+        if reg == 0x05:
+            return max17048_soc(self.vcell_mv) & 0xFF
+        return self.regs[reg]
+
+    def _write(self, reg: int, value: int) -> bool:
+        """One data byte at `reg`; False is a NACK."""
+        cmd, high, low = MAX17048_RULES['reset_command']
+        if reg == cmd:
+            self._cmd_high = value
+            return True
+        if reg == cmd + 1:
+            reset = self._cmd_high == high and value == low
+            self._cmd_high = None
+            if reset:
+                self._power_on()
+                return False
+            return True
+        self._cmd_high = None
+        if reg in MAX17048_RULES['writable']:
+            self.regs[reg] = value
+        if reg in (0x14, 0x15):
+            self._convert(True)
+        return True
+
+
+def max17048_slave(record: dict):
+    """The worker's copy of a MAX17048, from the part's record, already at
+    the cell voltage the tab sent (`vcell_mv`, or the panel's `voltage`)."""
+    slave = MAX17048Slave(int(record.get('addr', 0x36)))
+    slave.update(**record)
+    return slave
+
 
 def _compiled_slave(sensor_type: str, record: dict, **kwargs):
     """The part's compiled model (wasm_i2c_models.SLAVES, the same bytes the

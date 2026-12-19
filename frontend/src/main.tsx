@@ -19,10 +19,14 @@ const markProOverlaySettled = (): void => {
   markProBoardsSettled();
 };
 import './components/velxio-components/IC74HC595';
+import './components/velxio-components/IlluminatedPushbuttonElements';
 import './components/velxio-components/LogicGateElements';
 import './components/velxio-components/TransistorElements';
 import './components/velxio-components/OpAmpElements';
 import './components/velxio-components/PowerElements';
+import './components/velxio-components/MosfetDriverElement';
+import './components/velxio-components/BatteryElements';
+import './components/velxio-components/NeopixelStripElement';
 import './components/velxio-components/DiodeElements';
 import './components/velxio-components/RelayElements';
 import './components/velxio-components/LogicICElements';

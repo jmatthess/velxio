@@ -1,10 +1,18 @@
 import Editor, { type Monaco } from '@monaco-editor/react';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { editor as MonacoEditor } from 'monaco-editor';
 import { useEditorStore } from '../../store/useEditorStore';
 import { useSimulatorStore } from '../../store/useSimulatorStore';
-import { registerRetroAsm, LANGUAGE_ID as RETRO_ASM_ID } from './retroAsmLanguage';
+import { registerRetroAsm } from './retroAsmLanguage';
+import { getLanguage } from './editorLanguage';
+import {
+  DIAGNOSTIC_MARKER_OWNER,
+  diagnosticsToMarkers,
+  getCompileDiagnostics,
+  getCompileDiagnosticsVersion,
+  subscribeCompileDiagnostics,
+} from '../../lib/compileDiagnostics';
 import { attachIntellisenseMonaco } from '../../lib/intellisenseRegistry';
 import { CHIP_JSON_SCHEMA, CHIP_JSON_SCHEMA_URI } from './chipJsonSchema';
 import { defineVelxioThemes, monacoThemeFor } from './monacoThemes';
@@ -15,22 +23,6 @@ import {
   registerCodeFormatters,
   setFormatterMessages,
 } from './codeFormatters';
-
-function getLanguage(filename: string): string {
-  const ext = filename.split('.').pop()?.toLowerCase() ?? '';
-  if (ext === 's' || ext === 'asm') return RETRO_ASM_ID;
-  if (['ino', 'cpp', 'c', 'cc', 'h', 'hpp'].includes(ext)) return 'cpp';
-  if (ext === 'py') return 'python';
-  if (ext === 'json') return 'json';
-  if (ext === 'md') return 'markdown';
-  // Web files (a page served by an ESP32 sketch, an extension's scene page):
-  // Monaco ships these languages, they only needed naming.
-  if (ext === 'html' || ext === 'htm') return 'html';
-  if (ext === 'css') return 'css';
-  if (ext === 'js' || ext === 'mjs') return 'javascript';
-  if (ext === 'hex') return 'plaintext';
-  return 'plaintext';
-}
 
 export const CodeEditor = () => {
   const { files, activeFileId, setFileContent, fontSize, manifestViewBoardId } =
@@ -48,6 +40,27 @@ export const CodeEditor = () => {
   // Shift+Alt+F run). Re-set on every file switch: the editor is keyed by
   // file id, so each file is a fresh instance and the old one is disposed.
   const [instance, setInstance] = useState<MonacoEditor.IStandaloneCodeEditor | null>(null);
+  const [monacoApi, setMonacoApi] = useState<Monaco | null>(null);
+
+  // Compiler diagnostics (Rust builds) -> Monaco markers on the active file.
+  // They come structured from the backend, so there is no text parsing here.
+  const diagVersion = useSyncExternalStore(
+    subscribeCompileDiagnostics,
+    getCompileDiagnosticsVersion,
+    getCompileDiagnosticsVersion,
+  );
+  const activeFileName = activeFile?.name;
+  const activeGroupId = useEditorStore((s) => s.activeGroupId);
+  useEffect(() => {
+    const model = instance?.getModel();
+    if (!instance || !monacoApi || !model || !activeFileName) return;
+    const markers = diagnosticsToMarkers(getCompileDiagnostics(activeGroupId), activeFileName);
+    monacoApi.editor.setModelMarkers(model, DIAGNOSTIC_MARKER_OWNER, markers);
+    return () => {
+      // The editor is keyed by file, so this model is about to be disposed.
+      if (!model.isDisposed()) monacoApi.editor.setModelMarkers(model, DIAGNOSTIC_MARKER_OWNER, []);
+    };
+  }, [instance, monacoApi, activeFileName, activeGroupId, diagVersion]);
   useEffect(() => {
     // The read-only libraries.json view swaps the editor out without going
     // through onMount, so the last file's instance would otherwise linger.
@@ -142,7 +155,10 @@ export const CodeEditor = () => {
             });
           }
         }}
-        onMount={(ed) => setInstance(ed)}
+        onMount={(ed, monaco) => {
+          setInstance(ed);
+          setMonacoApi(monaco);
+        }}
         onChange={(value) => {
           if (activeFileId) setFileContent(activeFileId, value || '');
         }}

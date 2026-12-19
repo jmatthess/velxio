@@ -11,6 +11,8 @@ if [ -z "$SECRET_KEY" ]; then
         echo "🔑 No SECRET_KEY provided — generating one (saved to $SECRET_FILE)"
         head -c 48 /dev/urandom | base64 | tr -d '\n' > "$SECRET_FILE"
     fi
+    # Root only: the Rust lane's build user must not be able to read it.
+    chmod 600 "$SECRET_FILE" 2>/dev/null || true
     export SECRET_KEY="$(cat "$SECRET_FILE")"
 fi
 
@@ -95,6 +97,26 @@ else
     elif [[ "$ESP32_VER" != ${ESP32_CORE_VERSION} ]]; then
         echo "ESP32 core is $ESP32_VER, need ${ESP32_CORE_VERSION} - reinstalling..."
         arduino-cli core install esp32:esp32@${ESP32_CORE_VERSION}
+    fi
+fi
+
+# Rust (esp-hal) toolchain: appended AFTER the IDF export above so IDF's
+# tools keep priority and `cc` still resolves to /usr/bin/cc. The backend's
+# Rust lane is gated separately by VELXIO_RUST_ENABLE=1.
+RUST_BIN="${VELXIO_CARGO_BIN:-/opt/rust/cargo/bin}"
+if [ -d "$RUST_BIN" ]; then
+    export PATH="$PATH:$RUST_BIN"
+    export RUSTUP_HOME="${RUSTUP_HOME:-/opt/rust/rustup}"
+    export CARGO_HOME="${CARGO_HOME:-/var/cache/cargo}"
+    mkdir -p "$CARGO_HOME"
+    # cargo runs as the unprivileged build user (rust_compiler.build_user).
+    # A cache volume filled by an older image (cargo as root) is handed
+    # over once, here, before anything runs as that user.
+    if [ -n "${VELXIO_RUST_BUILD_USER:-}" ] && id -u "$VELXIO_RUST_BUILD_USER" >/dev/null 2>&1; then
+        if [ "$(stat -c %u "$CARGO_HOME")" != "$(id -u "$VELXIO_RUST_BUILD_USER")" ]; then
+            echo "Handing $CARGO_HOME to $VELXIO_RUST_BUILD_USER (one-time, cargo no longer runs as root)"
+            chown -R "$VELXIO_RUST_BUILD_USER:" "$CARGO_HOME"
+        fi
     fi
 fi
 

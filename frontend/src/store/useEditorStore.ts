@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { RUST_TEMPLATE_FILES } from '../data/rustTemplate.generated';
 import { generateUUID } from '../utils/uuid';
 import { isPiBoardKind } from '../types/board';
 import { getProBoard } from '../lib/proBoardRegistry';
@@ -11,6 +12,30 @@ export interface WorkspaceFile {
 }
 
 const MAIN_ID = 'main-sketch';
+
+function rustBlink(pin: number, onboard: boolean): string {
+  return `// ${onboard ? 'Blink the built-in LED.' : `Connect an LED and resistor from GPIO${pin} to GND.`}
+#![no_std]
+#![no_main]
+
+use esp_backtrace as _;
+use esp_hal::{delay::Delay, gpio::{Level, Output, OutputConfig}};
+
+esp_bootloader_esp_idf::esp_app_desc!();
+
+#[esp_hal::main]
+fn main() -> ! {
+    let peripherals = esp_hal::init(esp_hal::Config::default());
+    let mut led = Output::new(peripherals.GPIO${pin}, Level::${onboard ? 'High' : 'Low'}, OutputConfig::default());
+    let delay = Delay::new();
+
+    loop {
+        led.toggle();
+        delay.delay_millis(1000);
+    }
+}
+`;
+}
 
 /** Trim, collapse slashes/backslashes, strip leading/trailing '/' and any
  *  '.'/'..' segments — folder paths are always workspace-relative. */
@@ -200,6 +225,7 @@ interface EditorState {
   createFileGroup: (
     groupId: string,
     languageModeOrFiles?: string | { name: string; content: string }[],
+    boardKind?: string,
   ) => void;
   deleteFileGroup: (groupId: string) => void;
   setActiveGroup: (groupId: string) => void;
@@ -471,6 +497,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   createFileGroup: (
     groupId: string,
     languageModeOrFiles?: string | { name: string; content: string }[],
+    boardKind?: string,
   ) => {
     set((s) => {
       if (s.fileGroups[groupId]) return s; // already exists
@@ -479,6 +506,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       const initialFiles = Array.isArray(languageModeOrFiles) ? languageModeOrFiles : undefined;
       const languageMode =
         typeof languageModeOrFiles === 'string' ? languageModeOrFiles : undefined;
+      const boardIdPart = groupId.replace(/^group-/, '');
+      const seedBoardKind = boardKind ?? boardIdPart.replace(/-\d+$/, '');
+      const isXiaoC6 = seedBoardKind === 'xiao-esp32c6';
 
       let files: WorkspaceFile[];
       if (initialFiles && initialFiles.length > 0) {
@@ -486,6 +516,22 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           id: i === 0 ? `${groupId}-main` : generateUUID(),
           name: f.name,
           content: f.content,
+          modified: false,
+        }));
+      } else if (languageMode === 'rust') {
+        // Reuse the Cargo project from the Blink + Button example and open
+        // just the starter sketch. The C3 DevKit uses an addressable LED,
+        // so it and the XIAO C3 use an external LED on GPIO10 (the S3 DevKit
+        // too). The XIAO S3's user LED is GPIO21, the Nano ESP32's GPIO48.
+        const isSuperMini = seedBoardKind === 'aitewinrobot-esp32c3-supermini';
+        const isXiaoS3 = seedBoardKind === 'xiao-esp32-s3';
+        const isNanoEsp32 = seedBoardKind === 'arduino-nano-esp32';
+        const ledPin = isXiaoC6 ? 15 : isSuperMini ? 8 : isXiaoS3 ? 21 : isNanoEsp32 ? 48 : 10;
+        const hasOnboardLed = isXiaoC6 || isSuperMini || isXiaoS3 || isNanoEsp32;
+        files = RUST_TEMPLATE_FILES.map((f, i) => ({
+          id: i === 0 ? `${groupId}-main` : generateUUID(),
+          name: f.path,
+          content: f.path === 'src/bin/main.rs' ? rustBlink(ledPin, hasOnboardLed) : f.content,
           modified: false,
         }));
       } else {
@@ -497,7 +543,6 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         // themselves end in digits ('raspberry-pi-3'), so stripping the
         // numeric suffix unconditionally would mangle them ('raspberry-pi'
         // matched nothing and Pis regressed to sketch.ino).
-        const boardIdPart = groupId.replace(/^group-/, '');
         const isPi =
           isPiBoardKind(boardIdPart) || isPiBoardKind(boardIdPart.replace(/-\d+$/, ''));
         const isMicroPython = languageMode === 'micropython';
@@ -509,15 +554,23 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         // (m5stack-core, cardputer-adv), and those used to be seeded the Pico's
         // `Pin(25)` blink, a dead pin on both.
         const isEsp32 =
+          seedBoardKind.includes('esp32') ||
           groupId.includes('esp32') ||
           getProBoard(boardIdPart)?.esp32Family !== undefined ||
           getProBoard(boardIdPart.replace(/-\d+$/, ''))?.esp32Family !== undefined;
         if (languageMode === 'espidf') {
           fileName = 'main.c';
-          content = DEFAULT_ESPIDF_CONTENT;
+          content = isXiaoC6
+            ? DEFAULT_ESPIDF_CONTENT.replace('GPIO_NUM_2', 'GPIO_NUM_15')
+            : DEFAULT_ESPIDF_CONTENT;
         } else if (isMicroPython && isEsp32) {
           fileName = 'main.py';
-          content = DEFAULT_ESP32_MICROPYTHON_CONTENT;
+          content = isXiaoC6
+            ? DEFAULT_ESP32_MICROPYTHON_CONTENT.replace(
+                'Pin(2, Pin.OUT)  # Built-in LED on GPIO 2',
+                'Pin(15, Pin.OUT)  # Built-in LED on GPIO 15',
+              )
+            : DEFAULT_ESP32_MICROPYTHON_CONTENT;
         } else if (isMicroPython) {
           fileName = 'main.py';
           content = DEFAULT_MICROPYTHON_CONTENT;

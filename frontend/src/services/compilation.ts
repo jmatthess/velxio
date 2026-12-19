@@ -25,7 +25,8 @@ export interface CompileExtras {
   // Pure ESP-IDF mode (issue #139): 'espidf' compiles the files as a pure
   // ESP-IDF project (user app_main, no arduino-esp32 component). Omitted /
   // undefined = classic Arduino sketch compile. ESP32 boards only.
-  language?: 'espidf';
+  // 'rust' builds an esp-hal Cargo project (ESP32-C3 family) with cargo.
+  language?: 'espidf' | 'rust';
   // Who triggered the compile — 'agent' when the AI assistant's tool did.
   // Threads through to backend metrics; omitted = manual user action.
   initiatedBy?: 'agent';
@@ -38,6 +39,18 @@ export interface CompileExtras {
   exampleId?: string | null;
 }
 
+/** One compiler diagnostic (Rust builds): primary span of a rustc message. */
+export interface CompileDiagnosticInfo {
+  file: string | null;
+  line: number | null;
+  col: number | null;
+  end_line?: number | null;
+  end_col?: number | null;
+  level: string;
+  code?: string | null;
+  message: string;
+}
+
 export interface CompileResult {
   success: boolean;
   hex_content?: string;
@@ -46,9 +59,16 @@ export interface CompileResult {
   /** RP2040 / RP2350: base64 .uf2 for hardware flash (the .bin above feeds the emulator). */
   uf2_content?: string | null;
   has_wifi?: boolean; // True when sketch uses WiFi (ESP32 only)
+  /** 'rust' for a Rust (cargo) build; absent for the other lanes. */
+  firmware_kind?: string | null;
   stdout: string;
   stderr: string;
   error?: string;
+  /** Structured compiler diagnostics (Rust builds only); rendered text is in stderr. */
+  diagnostics?: CompileDiagnosticInfo[] | null;
+  /** Rust builds: the Cargo.lock cargo wrote when the one sent was stale or
+   *  missing; the editor stores it (lib/cargoLock.ts). */
+  cargo_lock?: string | null;
   core_install_log?: string;
   /** P2.4 — the manifest is missing libraries the build really used. */
   manifest_incomplete?: boolean;

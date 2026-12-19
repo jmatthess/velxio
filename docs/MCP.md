@@ -13,7 +13,7 @@ Velxio exposes a [Model Context Protocol](https://modelcontextprotocol.io/) (MCP
 
 | Tool | Description |
 |------|-------------|
-| `compile_project` | Compile Arduino sketch files → Intel HEX / binary |
+| `compile_project` | Compile Arduino sketch files → Intel HEX / binary; `language="rust"` builds an esp-hal project for ESP32-C3/C6 (compile-only) |
 | `run_project` | Compile and mark artifact as simulation-ready |
 | `import_wokwi_json` | Parse a Wokwi `diagram.json` → Velxio circuit |
 | `export_wokwi_json` | Serialise a Velxio circuit → Wokwi `diagram.json` |
@@ -46,6 +46,51 @@ python mcp_server.py
   }
 }
 ```
+
+### 1b. stdio inside the Docker container (Rust builds)
+
+The Rust lane (`language="rust"`) needs cargo and espflash, which only the
+Docker image ships, and it is off unless `VELXIO_RUST_ENABLE=1` (the local
+`docker-compose.yml` sets it). Run the stdio server inside the running
+container:
+
+```bash
+docker exec -i velxio-dev python /app/mcp_server.py
+```
+
+Claude Code / Claude Desktop config:
+
+```json
+{
+  "mcpServers": {
+    "velxio": {
+      "command": "docker",
+      "args": ["exec", "-i", "velxio-dev", "python", "/app/mcp_server.py"]
+    }
+  }
+}
+```
+
+`compile_project(files, board, language="rust", rust_chip=None)` posts to the
+backend's own `/api/compile/start` (`VELXIO_API_BASE`, default
+`http://127.0.0.1:8001`) and polls `/api/compile/status/{id}`, so it shares the
+build queue, the per-chip workspace locks and the artifact cache with the
+editor. It returns:
+
+| Field | Meaning |
+|---|---|
+| `success` | the build and the image both succeeded |
+| `error`, `error_kind` | summary and class (`compile_error`, `linker_error`, `missing_library`, `core_install_failed`, `unknown`) |
+| `diagnostics` | `[{file, line, col, end_line, end_col, level, code, message}]`, one per rustc error/warning |
+| `stderr` | the rendered rustc messages |
+| `stdout` | the tail of cargo's status output |
+| `image_size` | merged flash image size in bytes |
+
+The image itself is never returned. It is compile-only: run and check the
+program from the Velxio editor (browser). Files use folder paths
+(`Cargo.toml`, `src/bin/main.rs`, ...); the accepted paths are listed in
+[rust-compile-contract.md](rust-compile-contract.md). `board` defaults to
+`esp32:esp32:esp32c3` when left at the Arduino default.
 
 ### 2. SSE / HTTP (web agents, Cursor IDE)
 

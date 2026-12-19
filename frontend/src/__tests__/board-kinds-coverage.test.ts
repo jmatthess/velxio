@@ -69,6 +69,10 @@ const ACCEPTED_UNCOVERED: ReadonlySet<BoardKind> = new Set([
   'xiao-esp32-c3',
   'aitewinrobot-esp32c3-supermini',
 
+  // Seeed XIAO ESP32-C6: its examples (xiao-esp32c6-blink, -rust-blink) live in
+  // data/examples.ts, which this matrix does not scan; covered by xiao-esp32c6.test.ts.
+  'xiao-esp32c6',
+
   // ATtiny85 — fully supported via avr8js but no gallery example
   // showcases its limited (5 GPIO) form factor.  Add one when
   // someone proposes a use case.

@@ -1,0 +1,45 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio qemu-source-98580369 (backport of its esp_systimer.c change; reset of the carry added here)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 8cd62853154eb345e1e2b0ea2da5110345580261 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Thu, 12 Nov 2026 10:49:35 +0000
+Subject: [PATCH 4/33] hw/timer/esp_systimer: carry the sub-tick remainder between
+ counter updates
+
+Backport of the same change in Velxio qemu-source-98580369. One SYSTIMER
+tick is 62.5 ns and each counter update truncated the elapsed time to
+whole ticks, then moved the base to now. Dropping the remainder loses
+time per read rather than per unit of time, so a guest that polls the
+counter (esp-hal Delay / Instant::now, esp_timer busy-waits) sees time
+run several times slower than the virtual clock under -icount.
+
+The remainder is zeroed on reset.
+---
+ hw/timer/esp_systimer.c         | 12 +++++++++++-
+ include/hw/timer/esp_systimer.h |  2 ++
+ 2 files changed, 13 insertions(+), 1 deletion(-)
+
+(Regenerated 2026-12-08 against qemu-source-98580369: that archive already carries the sub-tick carry, so only the reset hunk remains.)
+
+diff --git a/hw/timer/esp_systimer.c b/hw/timer/esp_systimer.c
+index d7a9f4e..4253904 100644
+--- a/hw/timer/esp_systimer.c
++++ b/hw/timer/esp_systimer.c
+@@ -600,6 +600,9 @@ static void esp_systimer_reset_hold(Object *obj, ResetType type)
+         comp->irq = irq;
+         comp->systimer = s;
+     }
++    for (int i = 0; i < ESP_SYSTIMER_COUNTER_COUNT; i++) {
++        s->counter[i].frac = 0;
++    }
+     esp_systimer_default_conf(s);
+ }
+ 

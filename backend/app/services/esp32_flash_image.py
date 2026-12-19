@@ -60,3 +60,28 @@ def firmware_is_micropython(image: bytes) -> bool:
     `date` and `idf_ver` are filled in), so it says nothing there.
     """
     return _MICROPYTHON_BANNER.search(image) is not None
+
+
+# A panic location inside the esp-hal crate: a crates.io registry checkout
+# (".../esp-hal-1.2.2/src/gpio/mod.rs"), or a git / path / vendored copy,
+# whose directory is the crate's own (".../esp-hal/src/gpio/mod.rs").
+_ESP_HAL_SOURCE_PATH = re.compile(rb'esp-hal(?:-\d+\.\d+\.\d+[^/\x00]*)?/src/')
+
+
+def firmware_is_esp_hal(image: bytes) -> bool:
+    """True when a flash image carries a Rust esp-hal (no_std) app.
+
+    rustc keeps the source path of every reachable panic location in
+    .rodata, and every esp-hal build has some inside the esp-hal crate
+    itself (its clock, GPIO and interrupt modules), so the crate's
+    registry directory name is the signature. Checked against esp-generate
+    2.0.0's blocking and embassy templates and the Phase 0 probe images;
+    Arduino / ESP-IDF images carry no such path.
+
+    This is the fallback for an image that arrives without a
+    `firmware_kind` (an upload). A build that strips or remaps panic
+    locations (`--remap-path-prefix`, `-Zlocation-detail=none`,
+    panic_immediate_abort) leaves no path to find, and is then treated
+    like a C/Arduino image.
+    """
+    return _ESP_HAL_SOURCE_PATH.search(image) is not None

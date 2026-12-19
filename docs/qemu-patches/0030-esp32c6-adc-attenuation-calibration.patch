@@ -1,0 +1,178 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From da68d06c74cf7c23b3487269ce0eb5d47ec4ef97 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <velxio@localhost>
+Date: Fri, 13 Nov 2026 12:07:34 +0000
+Subject: [PATCH 30/33] esp32c6: ADC1 one-shot attenuation and conversion time, eFuse
+ ADC calibration
+
+From the real XIAO ESP32-C6 measurements (characterise/adc):
+
+ - A channel's input voltage, when known, goes through a one-shot
+   conversion's attenuation (APB_SARADC_ONETIME_SAMPLE CHANNEL, ATTEN,
+   START): code = mV x D / V clamped to 4095, with (V, D) the calibration
+   points below, so ESP-IDF's calibration turns it back into the voltage.
+   The voltage is the host's new qemu_picsimlab_set_apin_mv(ch, mV), or, for
+   an ADC1 pad (GPIO0-6) on an internal net, its digital level (3.3 V / 0 V,
+   so a PWM on a jumpered pad is sampled as on the chip). A code the host
+   sets with set_apin (or a waveform) is returned as is, as before. ADC1_DONE rises 21 us
+   after START, which gives analogRead() the board's ~36.5 us (27.5 kS/s).
+   Done by the machine around the shared SARADC model (unchanged).
+ - eFuse (no eFuse file): block version 2 (BLK_VERSION_MINOR) and the ADC1
+   calibration voltages (version 2 points 750 / 1000 / 1500 / 2800 mV at
+   2850 / 2850 / 2900 / 2844), as a production chip carries them. Without
+   them analogReadMilliVolts() returned 0 and ESP-IDF logged "calibration
+   efuse version does not match" on every read.
+
+Measured (adc-c6.bin, the D0-D1 jumper as an internal net): 3.3 V at 11 dB 3351 raw / 3296 mV
+(chip 3318-3349 / 3269-3297), at 0 / 2.5 / 6 dB 4095 / 4023 mV (chip 4095
+/ 4030); 0 V 0 / 0 mV; analogRead 36.5 us, analogReadMilliVolts 40.1 us
+(chip 36.5 / 37.6-41.1); no eFuse warnings.
+---
+ hw/riscv/esp32c6_picsimlab.c | 106 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 106 insertions(+)
+
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 1a6bb90..5679043 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -636,8 +636,96 @@ static void c6_set_pin(int pin, int value)
+     qemu_set_irq(c6_pin_irq[pin], value ? 1 : 0);
+ }
+ 
++/* ------------------------------------------------------------------ */
++/*  ADC1 one-shot: attenuation, saturation, conversion time             */
++/* ------------------------------------------------------------------ */
++/*
++ * A channel's input voltage, when known, goes through the attenuation of a
++ * one-shot conversion (APB_SARADC_ONETIME_SAMPLE: CHANNEL [28:25], ATTEN
++ * [24:23], START): code = mV x D / V clamped to 4095. The voltage is the
++ * host's qemu_picsimlab_set_apin_mv(ch, mV), or, for an ADC1 pad (ADC1_CHn
++ * = GPIOn, n < 7) on an internal net, its digital level (3.3 V or 0: a
++ * PWM on a jumpered pad is sampled as the chip samples it). A code the host
++ * sets with set_apin (or a waveform) is returned as is, as before. (V, D) are with (V mV, D) the eFuse calibration points this machine
++ * burns (version 2: 750 / 2850, 1000 / 2850, 1500 / 2900, 2800 / 2844 for
++ * 0 / 2.5 / 6 / 11 dB), so ESP-IDF's calibration turns the code back into
++ * the input voltage: 3.3 V reads ~3352 at 11 dB (XIAO C6: 3318-3349, 3282 mV)
++ * and saturates at 4095 below. ADC1_DONE rises C6_ADC_CONV_NS after START,
++ * which gives analogRead() the board's ~36.5 us (27.5 kS/s).
++ * (Velxio local patch)
++ */
++#define C6_ADC_CONV_NS  21000
++static const uint32_t c6_adc_cal_mv[4] = { 750, 1000, 1500, 2800 };
++static const uint32_t c6_adc_cal_digi[4] = { 2850, 2850, 2900, 2844 };
++static uint32_t c6_adc_atten = 3;
++static uint32_t c6_adc_ch;
++static int64_t c6_adc_done_ns;
++static int32_t c6_adc_mv[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
++
++void qemu_picsimlab_set_apin_mv(int chn, int mv);
++
++void qemu_picsimlab_set_apin_mv(int chn, int mv)
++{
++    if (chn >= 0 && chn < ARRAY_SIZE(c6_adc_mv)) {
++        c6_adc_mv[chn] = MAX(mv, 0);
++    }
++}
++
++static MemoryRegion *c6_saradc_mr(void)
++{
++    return sysbus_mmio_get_region(SYS_BUS_DEVICE(&c6_s->saradc), 0);
++}
++
++static uint64_t c6_adc_ov_read(void *opaque, hwaddr addr, unsigned size)
++{
++    hwaddr reg = (hwaddr) (uintptr_t) opaque;
++    uint64_t v = 0;
++
++    memory_region_dispatch_read(c6_saradc_mr(), reg, &v, MO_32, MEMTXATTRS_UNSPECIFIED);
++    if (reg == 0x2C) {
++        /* SAR1DATA_STATUS: a known voltage through the attenuation */
++        int64_t mv = -1;
++        if (c6_adc_ch < 7 && c6_net_of[c6_adc_ch]) {
++            mv = ((c6_s->gpio.parent.parent.gpio_in >> c6_adc_ch) & 1) ? 3300 : 0;
++        } else if (c6_adc_ch < ARRAY_SIZE(c6_adc_mv)) {
++            mv = c6_adc_mv[c6_adc_ch];
++        }
++        if (mv >= 0) {
++            uint64_t out = (uint64_t) mv * c6_adc_cal_digi[c6_adc_atten] /
++                           c6_adc_cal_mv[c6_adc_atten];
++            v = (v & ~0xFFFull) | MIN(out, 4095);
++        }
++    } else if (reg == 0x44 && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < c6_adc_done_ns) {
++        v &= ~(1ull << 31);     /* ADC1_DONE: still converting */
++    }
++    return v;
++}
++
++static void c6_adc_ov_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    hwaddr reg = (hwaddr) (uintptr_t) opaque;
++
++    if (reg == 0x20 && (value & (1u << 29))) {
++        c6_adc_atten = (value >> 23) & 3;
++        c6_adc_ch = (value >> 25) & 0xF;
++        c6_adc_done_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + C6_ADC_CONV_NS;
++    }
++    memory_region_dispatch_write(c6_saradc_mr(), reg, value, MO_32, MEMTXATTRS_UNSPECIFIED);
++}
++
++static const MemoryRegionOps c6_adc_ov_ops = {
++    .read = c6_adc_ov_read,
++    .write = c6_adc_ov_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
+ static void c6_set_apin(int chn, int value)
+ {
++    if (chn >= 0 && chn < ARRAY_SIZE(c6_adc_mv)) {
++        c6_adc_mv[chn] = -1;        /* a code: returned as is */
++    }
+     if (chn >= 0 && chn < ARRAY_SIZE(c6_s->saradc.ADC_values)) {
+         c6_s->saradc.ADC_values[chn] = value;
+     }
+@@ -1077,6 +1165,14 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_APB_SARADC_BASE, mr, 0);
+         sysbus_connect_irq(SYS_BUS_DEVICE(&ms->saradc), 0,
+                            qdev_get_gpio_in(intmatrix_dev, C6_ETS_APB_ADC_INTR_SOURCE));
++        /* ONETIME_SAMPLE (0x20), SAR1DATA_STATUS (0x2C), INT_RAW (0x44) */
++        static const hwaddr ov[] = { 0x20, 0x2C, 0x44 };
++        for (int i = 0; i < ARRAY_SIZE(ov); i++) {
++            MemoryRegion *o = g_new(MemoryRegion, 1);
++            memory_region_init_io(o, OBJECT(ms), &c6_adc_ov_ops, (void *) (uintptr_t) ov[i],
++                                  "esp32c6.saradc.c6", 4);
++            memory_region_add_subregion_overlap(sys_mem, DR_REG_APB_SARADC_BASE + ov[i], o, 1);
++        }
+     }
+ 
+     /* LEDC (low-speed PWM, 6 channels): the effective duty goes to the host
+@@ -1180,6 +1276,16 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+         ESPEfuseState *e = ESP_EFUSE(&ms->efuse);
+         if (e->blk == NULL && e->mirror != NULL) {
+             e->efuses.blocks.rd_repeat_data3 |= BIT(2);
++            /* ADC calibration, as a chip with eFuse block version 2 carries
++             * it (ESP-IDF: BLK_VERSION_MINOR, BLK1 bits 123-125; the ADC1
++             * calibration voltages, BLK2 bits 185-224, 10-bit sign-magnitude
++             * offsets from 2850 / 2900): without it every
++             * analogReadMilliVolts() returns 0 and logs "calibration efuse
++             * version does not match". Atten 0-2 at the nominal points,
++             * 11 dB at 2844 (-6), as the XIAO C6 reads 3.3 V. */
++            e->efuses.blocks.rd_mac_spi_sys_3 |= 2u << 27;
++            e->efuses.blocks.rd_sys_part1_data6 |= 6u << 23;    /* ATTEN3 [8:0] */
++            e->efuses.blocks.rd_sys_part1_data7 |= 1u;          /* ATTEN3 sign */
+             memcpy(e->mirror, &e->efuses.blocks, sizeof(ESPEfuseBlocks));
+         }
+     }
+-- 
+2.34.1
+

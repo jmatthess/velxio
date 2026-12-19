@@ -27,6 +27,7 @@ export const ACTIVE_METADATA_IDS: ReadonlySet<string> = new Set([
   'mosfet-irf540',
   'mosfet-irf9540',
   'mosfet-fqp27p06',
+  'mosfet-driver',
   // BJTs
   'bjt-2n2222',
   'bjt-2n3055',
@@ -50,6 +51,8 @@ export const ACTIVE_METADATA_IDS: ReadonlySet<string> = new Set([
   'reg-7812',
   'reg-7905',
   'reg-lm317',
+  // Switching converters
+  'boost-converter',
   // Diodes
   'diode',
   'diode-1n4148',

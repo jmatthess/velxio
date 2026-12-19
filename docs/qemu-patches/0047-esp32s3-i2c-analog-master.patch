@@ -1,0 +1,247 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32 and libqemu-xtensa). QEMU and these
+changes are licensed under the GNU GPL version 2 or (at your option) any later
+version; see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive plus docs/qemu-patches/0001-0046.
+Origin: Velxio (this repository)
+Author: Velxio local patch
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 8)
+
+Subject: esp32s3: I2C analog master (BBPLL_CAL_DONE, regi2c bytes)
+
+ESP32-S3 I2C analog master (`hw/misc/esp32s3_i2c_ana_mst.c`, 0x6000E000,
+overlapping priority 1): regi2c reads/writes complete at once (BUSY clear, byte
+in 23:16) into a 256x256 analog byte file; ANA_CONF0 always reports
+BBPLL_CAL_DONE and the o-code calibration bits read done. esp-hal's PLL
+bring-up polls these; without them a Rust image never reaches main().
+velxio_cap_s3 = 2.
+
+diff --git a/hw/misc/esp32s3_i2c_ana_mst.c b/hw/misc/esp32s3_i2c_ana_mst.c
+new file mode 100644
+index 0000000..f9b8074
+--- /dev/null
++++ b/hw/misc/esp32s3_i2c_ana_mst.c
+@@ -0,0 +1,134 @@
++/*
++ * ESP32-S3 I2C analog master (I2C_MST, 0x6000E000)
++ *
++ * The ROM's regi2c routines and esp-hal reach the BBPLL, the bias and the
++ * analog LDOs through this block. A 32-bit transaction word in
++ * I2C0_CTRL / I2C1_CTRL selects an analog block (bits 7:0), a register
++ * (15:8), write data (23:16) and a write strobe (24); bit 25 is BUSY. A
++ * read returns the addressed analog byte in bits 23:16.
++ *
++ * esp-hal's PLL bring-up (esp32s3 clocks, enable_pll_clk) polls ANA_CONF0
++ * bit 24, BBPLL_CAL_DONE, after starting a calibration. Without this model
++ * the catch-all IO region read 0 and that loop never ended.
++ *
++ * The analog blocks are not modelled: the bytes keep what the guest
++ * writes, transactions finish at once (BUSY reads 0) and the calibration
++ * reports done. Same approach as esp32c6_i2c_ana_mst.c at the S3 offsets
++ * (IDF components/soc/esp32s3/include/soc/i2c_mst_reg.h is not public;
++ * offsets from esp-hal esp32s3 regi2c and the ROM's register use).
++ *
++ * Velxio local patch. This program is free software; you can redistribute
++ * it and/or modify it under the terms of the GNU General Public License
++ * version 2 or (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/sysbus.h"
++#include "hw/registerfields.h"
++#include "hw/misc/esp32s3_i2c_ana_mst.h"
++
++REG32(I2C0_CTRL, 0x00)
++    FIELD(I2C0_CTRL, BLOCK,    0,  8)
++    FIELD(I2C0_CTRL, REG_ADDR, 8,  8)
++    FIELD(I2C0_CTRL, WRDATA,   16, 8)
++    FIELD(I2C0_CTRL, WRITE,    24, 1)
++    FIELD(I2C0_CTRL, BUSY,     25, 1)
++REG32(I2C1_CTRL, 0x04)
++/* IDF rtc_init calibrate_ocode() polls this analog byte (block 0x61, the
++ * BBPLL/bias block, register 3) for bits 0 and 3, o-code calibration done.
++ * The C6 model seeds the same value; here a read always reports them. */
++#define ANA_OCODE_BLOCK 0x61
++#define ANA_OCODE_REG   3
++#define ANA_OCODE_DONE  0x09
++
++REG32(ANA_CONF0, 0x40)
++    FIELD(ANA_CONF0, BBPLL_CAL_DONE, 24, 1)
++
++static uint32_t ana_transaction(ESP32S3I2cAnaMstState *s, uint32_t ctrl)
++{
++    uint8_t block = FIELD_EX32(ctrl, I2C0_CTRL, BLOCK);
++    uint8_t reg = FIELD_EX32(ctrl, I2C0_CTRL, REG_ADDR);
++
++    if (FIELD_EX32(ctrl, I2C0_CTRL, WRITE)) {
++        s->ana[block][reg] = FIELD_EX32(ctrl, I2C0_CTRL, WRDATA);
++    }
++    /* The finished transaction: BUSY clear, the addressed byte in 23:16. */
++    uint8_t byte = s->ana[block][reg];
++    if (block == ANA_OCODE_BLOCK && reg == ANA_OCODE_REG) {
++        byte |= ANA_OCODE_DONE;
++    }
++    ctrl &= ~(R_I2C0_CTRL_BUSY_MASK | R_I2C0_CTRL_WRDATA_MASK);
++    return ctrl | ((uint32_t)byte << R_I2C0_CTRL_WRDATA_SHIFT);
++}
++
++static uint64_t esp32s3_i2c_ana_mst_read(void *opaque, hwaddr addr,
++                                          unsigned int size)
++{
++    ESP32S3I2cAnaMstState *s = ESP32S3_I2C_ANA_MST(opaque);
++    uint32_t v = s->regs[addr >> 2];
++
++    if (addr == A_ANA_CONF0) {
++        v |= R_ANA_CONF0_BBPLL_CAL_DONE_MASK;
++    }
++    return v;
++}
++
++static void esp32s3_i2c_ana_mst_write(void *opaque, hwaddr addr,
++                                       uint64_t value, unsigned int size)
++{
++    ESP32S3I2cAnaMstState *s = ESP32S3_I2C_ANA_MST(opaque);
++    uint32_t v = value;
++
++    if (addr == A_I2C0_CTRL || addr == A_I2C1_CTRL) {
++        v = ana_transaction(s, v);
++    }
++    s->regs[addr >> 2] = v;
++}
++
++static const MemoryRegionOps esp32s3_i2c_ana_mst_ops = {
++    .read = esp32s3_i2c_ana_mst_read,
++    .write = esp32s3_i2c_ana_mst_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++};
++
++static void esp32s3_i2c_ana_mst_reset_hold(Object *obj, ResetType type)
++{
++    ESP32S3I2cAnaMstState *s = ESP32S3_I2C_ANA_MST(obj);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->ana, 0, sizeof(s->ana));
++}
++
++static void esp32s3_i2c_ana_mst_init(Object *obj)
++{
++    ESP32S3I2cAnaMstState *s = ESP32S3_I2C_ANA_MST(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp32s3_i2c_ana_mst_ops, s,
++                          TYPE_ESP32S3_I2C_ANA_MST, ESP32S3_I2C_ANA_MST_IO_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++}
++
++static void esp32s3_i2c_ana_mst_class_init(ObjectClass *klass, void *data)
++{
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    rc->phases.hold = esp32s3_i2c_ana_mst_reset_hold;
++}
++
++static const TypeInfo esp32s3_i2c_ana_mst_info = {
++    .name = TYPE_ESP32S3_I2C_ANA_MST,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(ESP32S3I2cAnaMstState),
++    .instance_init = esp32s3_i2c_ana_mst_init,
++    .class_init = esp32s3_i2c_ana_mst_class_init,
++};
++
++static void esp32s3_i2c_ana_mst_register_types(void)
++{
++    type_register_static(&esp32s3_i2c_ana_mst_info);
++}
++
++type_init(esp32s3_i2c_ana_mst_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 19c2186..6629a39 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -213,7 +213,8 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
+   # The S3 LEDC (PWM) and SARADC (ADC) share the C3 register map, so the
+   # esp32s3-picsimlab machine reuses the C3 device models (see esp32s3.c).
+   'esp32c3_ledc.c',
+-  'esp32c3_saradc.c'
++  'esp32c3_saradc.c',
++  'esp32s3_i2c_ana_mst.c'
+ ))
+ 
+ if gcrypt.found()
+diff --git a/hw/xtensa/esp32_picsimlab.c b/hw/xtensa/esp32_picsimlab.c
+index 5d5de81..8fea235 100644
+--- a/hw/xtensa/esp32_picsimlab.c
++++ b/hw/xtensa/esp32_picsimlab.c
+@@ -1475,9 +1475,10 @@ type_init(esp32_machine_type_init);
+  * (qemu-source-98580369 + docs/qemu-patches). Its value is the marker's
+  * revision; 1 = the classic ESP32 behaves as in xtensa 1.2.10.
+  * velxio_cap_s3: revision of the ESP32-S3 model. 1 = marker only, no change
+- * from 1.2.10. Later patches raise it; see docs/BUILD-QEMU.md section 8. */
++ * from 1.2.10; 2 adds the I2C analog master (esp-hal PLL bring-up). See
++ * docs/BUILD-QEMU.md section 8. */
+ __attribute__((used, visibility("default")))
+ const int velxio_cap_xtensa = 1;
+ 
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_s3 = 1;
++const int velxio_cap_s3 = 2;
+diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
+index 2fa289b..1edd8c8 100644
+--- a/hw/xtensa/esp32s3.c
++++ b/hw/xtensa/esp32s3.c
+@@ -73,6 +73,7 @@
+ #include "cpu_esp32s3.h"
+ 
+ #include "hw/misc/esp32c3_jtag.h"
++#include "hw/misc/esp32s3_i2c_ana_mst.h"
+ #include "hw/display/esp_rgb.h"
+ 
+ #define TYPE_ESP32S3_SOC "xtensa.esp32s3"
+@@ -450,6 +451,15 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+ 
+     qemu_register_reset((QEMUResetHandler*) esp32s3_soc_reset, dev);
+ 
++    /* Velxio: I2C analog master (BBPLL calibration done, regi2c bytes).
++     * Above the catch-all IO region, which is added at priority 0. */
++    {
++        DeviceState *ana = qdev_new(TYPE_ESP32S3_I2C_ANA_MST);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(ana), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, ESP32S3_I2C_ANA_MST_BASE,
++            sysbus_mmio_get_region(SYS_BUS_DEVICE(ana), 0), 1);
++    }
++
+     /* TWAI realization */
+     {
+         /* Initialize and realize the TWAI device */
+diff --git a/include/hw/misc/esp32s3_i2c_ana_mst.h b/include/hw/misc/esp32s3_i2c_ana_mst.h
+new file mode 100644
+index 0000000..51ff52e
+--- /dev/null
++++ b/include/hw/misc/esp32s3_i2c_ana_mst.h
+@@ -0,0 +1,24 @@
++/*
++ * ESP32-S3 I2C analog master (I2C_MST)
++ *
++ * Velxio local patch. This program is free software; you can redistribute
++ * it and/or modify it under the terms of the GNU General Public License
++ * version 2 or (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++
++#define TYPE_ESP32S3_I2C_ANA_MST "esp32s3.i2c_ana_mst"
++#define ESP32S3_I2C_ANA_MST(obj) \
++    OBJECT_CHECK(ESP32S3I2cAnaMstState, (obj), TYPE_ESP32S3_I2C_ANA_MST)
++
++#define ESP32S3_I2C_ANA_MST_BASE    0x6000E000
++#define ESP32S3_I2C_ANA_MST_IO_SIZE 0x100
++
++typedef struct {
++    SysBusDevice parent;
++    MemoryRegion iomem;
++    uint32_t regs[ESP32S3_I2C_ANA_MST_IO_SIZE / 4];
++    uint8_t ana[256][256];
++} ESP32S3I2cAnaMstState;

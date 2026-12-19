@@ -96,6 +96,12 @@ export interface I2CDevice {
    * that copy from this one. Nothing in this tree reads it.
    */
   modelMemory?(): WebAssembly.Memory | null;
+  /**
+   * Optional: whether the chip has a supply at all. A chip powered from a
+   * pin of its own (the MAX17048 runs off BAT+) is not on the bus while that
+   * pin is dead: false, and its address is not acknowledged. Absent: powered.
+   */
+  powered?(): boolean;
 }
 
 /**

@@ -15,6 +15,7 @@ import {
   LOLIN32_LITE_TABLE,
 } from './esp32';
 import { ESP32S3_DEVKITC_TABLE, NANO_ESP32_TABLE, XIAO_ESP32S3_TABLE } from './esp32s3';
+import { XIAO_ESP32C6_TABLE } from './esp32c6';
 import { ESP32C3_DEVKITM_TABLE, ESP32C3_SUPERMINI_TABLE, XIAO_ESP32C3_TABLE } from './esp32c3';
 import {
   BLACKPILL_F401_TABLE,
@@ -43,6 +44,7 @@ export const OSS_BOARD_PIN_TABLES: Record<BoardKind, BoardPinFunctions> = {
   'arduino-nano-esp32': NANO_ESP32_TABLE,
   'esp32-c3': ESP32C3_DEVKITM_TABLE,
   'xiao-esp32-c3': XIAO_ESP32C3_TABLE,
+  'xiao-esp32c6': XIAO_ESP32C6_TABLE,
   'aitewinrobot-esp32c3-supermini': ESP32C3_SUPERMINI_TABLE,
   'stm32-bluepill': BLUEPILL_F103_TABLE,
   'stm32-bluepill-f103cb': BLUEPILL_F103_TABLE,

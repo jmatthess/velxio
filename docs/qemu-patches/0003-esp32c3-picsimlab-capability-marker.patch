@@ -1,0 +1,41 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From cbac58ab0b5f8799b25f3478d75f8bfde1ae5e65 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Thu, 12 Nov 2026 10:48:42 +0000
+Subject: [PATCH 3/33] hw/riscv/esp32c3_picsimlab: export velxio_cap_c3_intr_status
+ capability marker
+
+---
+ hw/riscv/esp32c3_picsimlab.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/hw/riscv/esp32c3_picsimlab.c b/hw/riscv/esp32c3_picsimlab.c
+index b22d4f2..348c5c8 100644
+--- a/hw/riscv/esp32c3_picsimlab.c
++++ b/hw/riscv/esp32c3_picsimlab.c
+@@ -309,6 +309,13 @@ static const short int * pinmap = NULL;
+ void (*picsimlab_rmt_event)(const uint8_t channel, const uint32_t config0, const uint32_t value) = place_holder5;
+ void (*picsimlab_gpio_matrix_cb)(int gpio, int signal_id) = place_holder6;
+ 
++/* Capability marker for the host. Its presence tells Velxio's worker that
++ * this library reports INTERRUPT_CORE0_INTR_STATUS_0/1 and latches
++ * GPIO_STATUS, so esp-hal interrupt handlers (and embassy) can run.
++ * The value is the marker's revision. */
++__attribute__((used, visibility("default")))
++const int velxio_cap_c3_intr_status = 1;
++
+ void qemu_picsimlab_register_callbacks(void * arg)
+ {
+   const callbacks_t * callbacks = (const callbacks_t *) arg;
+-- 
+2.34.1
+

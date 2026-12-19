@@ -10,7 +10,15 @@
  *                           LM317:    VIN(0, 24)  ADJ(36, 48)  VOUT(72, 24)
  * Battery    (48 × 64 px):  +(24, 0)  −(24, 64)
  * SigGen     (80 × 64 px):  SIG(80, 32)  GND(80, 48)
+ * Boost      (132 × 60 px): VIN+(0, 18)  VIN-(0, 42)  VOUT+(132, 18)  VOUT-(132, 42)
  */
+
+import {
+  BOOST_EFFICIENCY_DEFAULT,
+  BOOST_VOUT_DEFAULT,
+  boostEfficiency,
+  boostVout,
+} from '../../simulation/boostConverter';
 
 const FILL = '#eaefea';
 const STROKE = '#2a2a2a';
@@ -132,7 +140,119 @@ class SignalGeneratorElement extends HTMLElement {
   }
 }
 
+// ─── DC-DC boost converter module (MT3608-style "2 A adjustable") ────────────
+//
+// The common blue breakout: input pads on the left edge, output pads on the
+// right, the inductor and the SOT-23-6 controller in between and the brass
+// multi-turn trim pot that sets the output. `vout` (5-28 V) is the trim pot
+// setting; the label shows it. VIN- and VOUT- are the same copper
+// (BoostConverterParts registers them as one internal net).
+//
+//   velxio-boost-converter (132 × 60 px)
+//     VIN+(0, 18)   VIN-(0, 42)   VOUT+(132, 18)   VOUT-(132, 42)
+
+const BOOST_W = 132;
+const BOOST_H = 60;
+const BOOST_PCB = '#1d4fa0';
+const BOOST_PCB_EDGE = '#0d2f66';
+const BOOST_SILK = '#f2f5fa';
+const BOOST_PAD = '#d4b35a';
+
+function boostPad(x: number, y: number, edge: number, label: string, labelX: number, anchor: string): string {
+  return `
+      <circle cx="${x}" cy="${y}" r="4.6" fill="${BOOST_PAD}" stroke="#8a6d1e" stroke-width="0.8"/>
+      <circle cx="${x}" cy="${y}" r="2" fill="#2a2a2a"/>
+      <line x1="${Math.min(x, edge)}" y1="${y}" x2="${Math.max(x, edge)}" y2="${y}" stroke="#b8a060" stroke-width="2"/>
+      <text x="${labelX}" y="${y + 2}" text-anchor="${anchor}" font-family="sans-serif" font-size="5.6" font-weight="bold" fill="${BOOST_SILK}">${label}</text>`;
+}
+
+function boostSvg(vout: number): string {
+  const label = `${vout.toFixed(1)} V`;
+  return `
+    <style>${STYLE}svg{display:block;overflow:visible}</style>
+    <svg width="${BOOST_W}" height="${BOOST_H}" viewBox="0 0 ${BOOST_W} ${BOOST_H}" xmlns="http://www.w3.org/2000/svg">
+      <!-- PCB -->
+      <rect x="6" y="2" width="${BOOST_W - 12}" height="${BOOST_H - 4}" rx="3" fill="${BOOST_PCB}" stroke="${BOOST_PCB_EDGE}" stroke-width="1.2"/>
+      <!-- Input / output pads (left: IN, right: OUT) -->
+      ${boostPad(13, 18, 0, 'IN+', 20, 'start')}
+      ${boostPad(13, 42, 0, 'IN-', 20, 'start')}
+      ${boostPad(BOOST_W - 13, 18, BOOST_W, 'OUT+', BOOST_W - 20, 'end')}
+      ${boostPad(BOOST_W - 13, 42, BOOST_W, 'OUT-', BOOST_W - 20, 'end')}
+      <!-- Input capacitor -->
+      <rect x="36" y="9" width="7" height="12" rx="1" fill="#c9a26a" stroke="#7a5e30" stroke-width="0.5"/>
+      <!-- Inductor (22 uH shielded power inductor) -->
+      <rect x="40" y="25" width="24" height="24" rx="3" fill="#3a3a3a" stroke="#111" stroke-width="0.8"/>
+      <circle cx="52" cy="37" r="8" fill="#4a4a4a" stroke="#222" stroke-width="0.6"/>
+      <text x="52" y="39.5" text-anchor="middle" font-family="monospace" font-size="6.5" font-weight="bold" fill="#cfcfcf">220</text>
+      <!-- MT3608 controller (SOT-23-6) -->
+      <rect x="68" y="34" width="11" height="7" rx="0.6" fill="#1b1b1b" stroke="#000" stroke-width="0.4"/>
+      <g stroke="#c0c0c0" stroke-width="0.9">
+        <line x1="70" y1="32" x2="70" y2="34"/><line x1="73.5" y1="32" x2="73.5" y2="34"/><line x1="77" y1="32" x2="77" y2="34"/>
+        <line x1="70" y1="41" x2="70" y2="43"/><line x1="73.5" y1="41" x2="73.5" y2="43"/><line x1="77" y1="41" x2="77" y2="43"/>
+      </g>
+      <!-- Output rectifier + capacitor -->
+      <rect x="68" y="46" width="12" height="6" rx="0.6" fill="#2a2a2a" stroke="#000" stroke-width="0.4"/>
+      <rect x="68" y="46" width="2.2" height="6" fill="#bbb"/>
+      <rect x="88" y="38" width="7" height="12" rx="1" fill="#c9a26a" stroke="#7a5e30" stroke-width="0.5"/>
+      <!-- Multi-turn trim pot (3296, blue body, brass screw) -->
+      <rect x="66" y="6" width="26" height="22" rx="1.5" fill="#2f6fd0" stroke="#163f80" stroke-width="0.8"/>
+      <circle cx="85" cy="12" r="4" fill="#d8b04a" stroke="#8a6d1e" stroke-width="0.8"/>
+      <line x1="82.2" y1="14.8" x2="87.8" y2="9.2" stroke="#7a5a10" stroke-width="1.1"/>
+      <text x="75" y="24" text-anchor="middle" font-family="sans-serif" font-size="4.6" fill="#dbe6f5">103</text>
+      <!-- Set voltage -->
+      <rect x="96" y="24" width="22" height="11" rx="1.5" fill="#0d2f66"/>
+      <text x="107" y="31.8" text-anchor="middle" font-family="monospace" font-size="6.2" font-weight="bold" fill="#7ee08a">${label}</text>
+      <text x="50" y="56" text-anchor="middle" font-family="sans-serif" font-size="4.6" fill="${BOOST_SILK}">BOOST 2A</text>
+    </svg>`;
+}
+
+const BOOST_PINS = [
+  { name: 'VIN+', x: 0, y: 18, signal: 'VCC', desc: 'IN+: input supply, 2-24 V' },
+  { name: 'VIN-', x: 0, y: 42, signal: 'GND', desc: 'IN-: input ground, the same copper as OUT-' },
+  { name: 'VOUT+', x: BOOST_W, y: 18, signal: 'VCC', desc: 'OUT+: boosted output, set by the trim pot (vout, 5-28 V)' },
+  { name: 'VOUT-', x: BOOST_W, y: 42, signal: 'GND', desc: 'OUT-: output ground, the same copper as IN-' },
+];
+
+class BoostConverterElement extends HTMLElement {
+  readonly pinInfo = BOOST_PINS.map((p, i) => ({
+    name: p.name,
+    x: p.x,
+    y: p.y,
+    number: i + 1,
+    description: p.desc,
+    signals: [{ type: 'power', signal: p.signal }] as Array<unknown>,
+  }));
+  private _vout = BOOST_VOUT_DEFAULT;
+  private _efficiency = BOOST_EFFICIENCY_DEFAULT;
+
+  constructor() {
+    super();
+    this.attachShadow({ mode: 'open' });
+    this.render();
+  }
+
+  get vout(): number {
+    return this._vout;
+  }
+  set vout(v: unknown) {
+    this._vout = boostVout(v, this._vout);
+    this.render();
+  }
+
+  get efficiency(): number {
+    return this._efficiency;
+  }
+  set efficiency(v: unknown) {
+    this._efficiency = boostEfficiency(v, this._efficiency);
+  }
+
+  private render(): void {
+    if (this.shadowRoot) this.shadowRoot.innerHTML = boostSvg(this._vout);
+  }
+}
+
 function def(tag: string, cls: CustomElementConstructor) {
+  if (typeof customElements === 'undefined') return;
   if (!customElements.get(tag)) customElements.define(tag, cls);
 }
 
@@ -144,5 +264,4 @@ def('wokwi-battery-9v', Battery9V);
 def('wokwi-battery-aa', BatteryAA);
 def('wokwi-battery-coin-cell', BatteryCoin);
 def('wokwi-signal-generator', SignalGeneratorElement);
-
-export {};
+def('velxio-boost-converter', BoostConverterElement);

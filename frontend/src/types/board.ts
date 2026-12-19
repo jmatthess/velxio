@@ -1,4 +1,5 @@
 import { getProBoard } from '../lib/proBoardRegistry';
+import { esp32BoardKindsWhere } from './esp32Chips';
 
 export type BoardKind =
   | 'arduino-uno'
@@ -21,6 +22,7 @@ export type BoardKind =
   | 'arduino-nano-esp32' // Arduino Nano ESP32 (S3), QEMU (esp32-s3)
   | 'esp32-c3' // RISC-V RV32IMC, QEMU backend
   | 'xiao-esp32-c3' // Seeed XIAO ESP32-C3, QEMU backend
+  | 'xiao-esp32c6' // Seeed XIAO ESP32-C6, QEMU backend (esp32c6-picsimlab)
   | 'aitewinrobot-esp32c3-supermini' // ESP32-C3 SuperMini, QEMU backend
   | 'stm32-bluepill' // STM32F103C8 (Cortex-M3), QEMU backend (libqemu-arm)
   | 'stm32-blackpill' // STM32F411CE (Cortex-M4), QEMU backend (libqemu-arm)
@@ -32,7 +34,7 @@ export type BoardKind =
   | 'stm32-netduino2' // Netduino 2 (F205, Cortex-M3), QEMU (serial until F205 GPIO wired)
   | 'attiny85'; // AVR ATtiny85, browser emulation (avr8js)
 
-export type LanguageMode = 'arduino' | 'micropython' | 'espidf';
+export type LanguageMode = 'arduino' | 'micropython' | 'espidf' | 'rust';
 
 /** Extra QEMU-Linux board kinds registered at runtime by a private overlay
  *  (proBoardRegistry defs with `piFamily: true`). They route through the same
@@ -63,40 +65,58 @@ export function isStm32BoardKind(kind: BoardKind | string): boolean {
 export const BOARD_SUPPORTS_MICROPYTHON = new Set<BoardKind>([
   'raspberry-pi-pico',
   'pi-pico-w',
-  // ESP32 Xtensa (QEMU bridge)
-  'esp32',
-  'esp32-devkit-c-v4',
-  'esp32-cam',
-  'wemos-lolin32-lite',
-  // ESP32-S3 Xtensa (QEMU bridge)
-  'esp32-s3',
-  'xiao-esp32-s3',
-  'arduino-nano-esp32',
-  // ESP32-C3 RISC-V (QEMU bridge)
-  'esp32-c3',
-  'xiao-esp32-c3',
-  'aitewinrobot-esp32c3-supermini',
+  // ESP32 family (QEMU bridge): per chip, from types/esp32Chips.ts
+  ...esp32BoardKindsWhere((f) => f.languages.micropython),
 ]);
 
 /** Boards that can run pure ESP-IDF projects (app_main entry point, IDF
  *  APIs only — no Arduino core). The backend compiles them through the same
  *  ESP-IDF toolchain it already uses for ESP32 Arduino sketches, just
  *  without the arduino-esp32 component. ESP32 family only (issue #139). */
-export const BOARD_SUPPORTS_ESPIDF = new Set<BoardKind>([
-  // ESP32 Xtensa (QEMU bridge)
-  'esp32',
-  'esp32-devkit-c-v4',
-  'esp32-cam',
-  'wemos-lolin32-lite',
-  // ESP32-S3 Xtensa (QEMU bridge)
-  'esp32-s3',
-  'xiao-esp32-s3',
-  'arduino-nano-esp32',
-  // ESP32-C3 RISC-V (QEMU bridge)
-  'esp32-c3',
-  'xiao-esp32-c3',
-  'aitewinrobot-esp32c3-supermini',
-]);
+export const BOARD_SUPPORTS_ESPIDF = new Set<BoardKind>(
+  esp32BoardKindsWhere((f) => f.languages.espidf),
+);
+
+/** Boards that can build Rust (esp-hal, no_std) projects: the RISC-V chips
+ *  whose family entry says so (ESP32-C3, ESP32-C6). */
+export const BOARD_SUPPORTS_RUST = new Set<BoardKind>(
+  esp32BoardKindsWhere((f) => f.languages.rust),
+);
+
+/**
+ * True when `kind` can run `mode`. Arduino is the baseline (a board with no
+ * FQBN simply never gets there); every other mode is opt-in per board. Use it
+ * wherever a persisted/untrusted mode string is applied to a board, so an
+ * old .vlx or a hand-edited project cannot put a Uno into Rust mode.
+ */
+export function boardSupportsLanguageMode(kind: BoardKind, mode: LanguageMode | undefined): boolean {
+  switch (mode) {
+    case undefined:
+    case 'arduino':
+      return true;
+    case 'micropython':
+      return BOARD_SUPPORTS_MICROPYTHON.has(kind);
+    case 'espidf':
+      return BOARD_SUPPORTS_ESPIDF.has(kind);
+    case 'rust':
+      return BOARD_SUPPORTS_RUST.has(kind);
+    default:
+      return false;
+  }
+}
+
+/**
+ * The mode to apply to a board loaded from a saved project. A kind this build
+ * does not know yet is an overlay board whose registration has not run
+ * (registerProBoards is async), so its BOARD_SUPPORTS_* membership is not
+ * known either: keep the saved mode and re-validate once the kind resolves.
+ * A known kind that cannot run the mode falls back to Arduino.
+ */
+export function languageModeForLoad(kind: BoardKind, mode: LanguageMode | undefined): LanguageMode {
+  if (!mode || mode === 'arduino') return 'arduino';
+  if (!isKnownBoardKind(kind)) return mode;
+  return boardSupportsLanguageMode(kind, mode) ? mode : 'arduino';
+}
 
 export interface WifiStatus {
   status: string; // 'initializing' | 'connected' | 'got_ip' | 'disconnected'
@@ -182,6 +202,10 @@ export interface BoardInstance {
   activeFileGroupId: string;
   languageMode: LanguageMode; // 'arduino' (default), 'micropython' or 'espidf'
   hasWifi?: boolean; // set by compiler — true when sketch uses WiFi
+  /** What built compiledProgram, as the compile lane reports it ('rust' for a
+   *  cargo build). The QEMU worker times Rust images differently; null/undefined
+   *  (uploads, older builds) leaves it to the worker's image scan. */
+  firmwareKind?: string | null;
   wifiStatus?: WifiStatus;
   bleStatus?: BleStatus;
   // ESP32-only — populated when the user opens Board Options... on the
@@ -262,6 +286,7 @@ export const BOARD_KIND_LABELS: Record<BoardKind, string> = {
   'arduino-nano-esp32': 'Arduino Nano ESP32',
   'esp32-c3': 'ESP32-C3 DevKit',
   'xiao-esp32-c3': 'XIAO ESP32-C3',
+  'xiao-esp32c6': 'Seeed XIAO ESP32-C6',
   'aitewinrobot-esp32c3-supermini': 'ESP32-C3 SuperMini',
   'stm32-bluepill': 'STM32 Blue Pill',
   'stm32-blackpill': 'STM32 Black Pill',
@@ -273,6 +298,13 @@ export const BOARD_KIND_LABELS: Record<BoardKind, string> = {
   'stm32-netduino2': 'Netduino 2',
   attiny85: 'ATtiny85',
 };
+
+/** Kinds the OSS build itself ships, snapshotted before any overlay patches
+ *  BOARD_KIND_LABELS. The overlay must not re-register or shadow these. */
+const OSS_BOARD_KINDS: ReadonlySet<string> = new Set(Object.keys(BOARD_KIND_LABELS));
+export function isOssBoardKind(kind: string): boolean {
+  return OSS_BOARD_KINDS.has(kind);
+}
 
 /** Display name for a board instance: the user's custom name if set, else the
  *  kind label. Route every user-facing board label through this so renamed
@@ -302,6 +334,7 @@ export const BOARD_KIND_FQBN: Record<BoardKind, string | null> = {
   'arduino-nano-esp32': 'esp32:esp32:nano_nora',
   'esp32-c3': 'esp32:esp32:esp32c3',
   'xiao-esp32-c3': 'esp32:esp32:XIAO_ESP32C3',
+  'xiao-esp32c6': 'esp32:esp32:XIAO_ESP32C6',
   'aitewinrobot-esp32c3-supermini': 'esp32:esp32:esp32c3',
   'stm32-bluepill': 'STMicroelectronics:stm32:GenF1:pnum=BLUEPILL_F103C8',
   'stm32-blackpill': 'STMicroelectronics:stm32:GenF4:pnum=BLACKPILL_F411CE',
@@ -440,6 +473,9 @@ export const BOARD_ONBOARD_LEDS: Record<BoardKind, readonly OnboardLed[]> = {
   // Seeed XIAO ESP32C3: no user LED on the board, and variants/XIAO_ESP32C3
   // defines none.
   'xiao-esp32-c3': NO_ONBOARD_LED,
+  // Seeed XIAO ESP32C6: user LED on GPIO15 (variants/XIAO_ESP32C6 LED_BUILTIN
+  // = 15), sunk by the pin from 3V3, so LOW lights it.
+  'xiao-esp32c6': [{ id: 'led', kind: 'gpio', pin: 15, activeLow: true }],
   // ESP32-C3 SuperMini: a plain blue LED on GPIO8, sunk by the pin from 3V3,
   // so LOW lights it. The generic esp32c3 FQBN the kind builds with declares
   // an RGB LED on that pin instead, so an Arduino LED_BUILTIN write becomes

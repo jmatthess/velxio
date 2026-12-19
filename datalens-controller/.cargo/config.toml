@@ -1,0 +1,30 @@
+# Keep compilation settings in this file and user/runtime settings in `esp-config.toml`.
+include = ["esp-config.toml"]
+
+[target.riscv32imc-unknown-none-elf]
+runner = "espflash flash --monitor --chip esp32c3"
+
+[build]
+rustflags = [
+  # Required to obtain backtraces (e.g. when using the "esp-backtrace" crate.)
+  # NOTE: May negatively impact performance of produced code
+  "-C", "force-frame-pointers",
+]
+
+target = "riscv32imc-unknown-none-elf"
+
+[unstable]
+build-std = ["core"]
+
+# --- Velxio overlay (not from esp-generate) ---
+# Real XIAO ESP32-C6: `cargo c6` builds the esp32c6 feature and flashes it.
+[target.riscv32imac-unknown-none-elf]
+runner = "espflash flash --monitor --chip esp32c6"
+
+[alias]
+c6 = "run --release --no-default-features --features hardware --target riscv32imac-unknown-none-elf"
+c6-build = "build --release --no-default-features --features hardware --target riscv32imac-unknown-none-elf"
+# Buttons/lights test on the real board: same firmware, no Bluetooth crates.
+c6-test = "run --release --no-default-features --features esp32c6,deep-sleep --target riscv32imac-unknown-none-elf"
+c6-test-build = "build --release --no-default-features --features esp32c6,deep-sleep --target riscv32imac-unknown-none-elf"
+# --- end Velxio overlay ---

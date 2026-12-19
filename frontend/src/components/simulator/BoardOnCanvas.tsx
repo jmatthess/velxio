@@ -2,7 +2,7 @@ import React from 'react';
 import { useSimulatorStore } from '../../store/useSimulatorStore';
 import { isBoardSeated } from '../../utils/socketSnap';
 import { getProBoard } from '../../lib/proBoardRegistry';
-import type { BoardInstance, BoardLedVisuals } from '../../types/board';
+import { isOssBoardKind, type BoardInstance, type BoardLedVisuals } from '../../types/board';
 import { ArduinoUno } from '../velxio-components/ArduinoUno';
 import { ArduinoNano } from '../velxio-components/ArduinoNano';
 import { ArduinoMega } from '../velxio-components/ArduinoMega';
@@ -17,6 +17,7 @@ import { RaspberryPi3 } from '../velxio-components/RaspberryPi3';
 import { RaspberryPi4 } from '../velxio-components/RaspberryPi4';
 import { RaspberryPi5 } from '../velxio-components/RaspberryPi5';
 import { Esp32 } from '../velxio-components/Esp32';
+import { isOssEsp32Board } from '../../types/esp32Chips';
 import { Attiny85 } from '../velxio-components/Attiny85';
 import { PiPicoW } from '../velxio-components/PiPicoW';
 import {
@@ -111,13 +112,19 @@ export const BoardOnCanvas = ({
     // a render function or we mount its custom element directly — the element
     // was defined by the overlay's import, and pinInfo lives on the DOM node
     // like any other board Web Component.
-    const proDef = getProBoard(boardKind);
+    // An OSS-owned kind always renders through its OSS case below.
+    const proDef = isOssBoardKind(boardKind) ? undefined : getProBoard(boardKind);
     if (proDef) {
       if (proDef.render) return proDef.render({ id, x, y, running: !!board.running });
       return React.createElement(proDef.tag, {
         id,
         style: { position: 'absolute', left: x, top: y },
       });
+    }
+    // Every OSS ESP32 board is one Web Component (velxio-esp32) that picks its
+    // art and pinout by kind (types/esp32Chips.ts lists the kinds).
+    if (isOssEsp32Board(boardKind)) {
+      return <Esp32 id={id} x={x} y={y} boardKind={boardKind} onboardLeds={onboardLeds} />;
     }
     switch (boardKind) {
       case 'arduino-uno':
@@ -153,17 +160,6 @@ export const BoardOnCanvas = ({
         return <RaspberryPi4 id={id} x={x} y={y} />;
       case 'raspberry-pi-5':
         return <RaspberryPi5 id={id} x={x} y={y} />;
-      case 'esp32':
-      case 'esp32-devkit-c-v4':
-      case 'esp32-cam':
-      case 'wemos-lolin32-lite':
-      case 'esp32-s3':
-      case 'xiao-esp32-s3':
-      case 'arduino-nano-esp32':
-      case 'esp32-c3':
-      case 'xiao-esp32-c3':
-      case 'aitewinrobot-esp32c3-supermini':
-        return <Esp32 id={id} x={x} y={y} boardKind={boardKind} onboardLeds={onboardLeds} />;
       case 'stm32-bluepill':
         return <Stm32BluePill id={id} x={x} y={y} />;
       case 'stm32-blackpill':

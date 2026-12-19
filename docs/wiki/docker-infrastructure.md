@@ -114,14 +114,13 @@ The Dockerfile uses **4 stages** to minimize final image size while building all
 **Purpose:** Provides the pre-built QEMU shared libraries (`.so`) and ESP32 ROM binary files. These are the QEMU emulation libraries built from the `qemu-lcgamboa` fork that enable ESP32 and ESP32-C3 simulation.
 
 Three sources, tried in order: local files in `prebuilt/qemu/`, then velxio.dev's
-gated endpoint when `VELXIO_LICENSE_KEY` is set, then a fail-fast error. They are
+gated endpoint when the `VELXIO_LICENSE_KEY` build secret is supplied, then a fail-fast error. They are
 no longer published to a GitHub Release — see `docs/BUILD-QEMU.md`.
 
 ```dockerfile
 FROM ubuntu:22.04 AS qemu-provider
 
 ARG TARGETARCH
-ARG VELXIO_LICENSE_KEY=
 ARG VELXIO_BINARY_BASE_URL=https://velxio.dev/api/pro/license/downloads
 # Legacy escape hatch for forks proxying the binaries from their own
 # mirror. Empty by default; when set it takes precedence.
@@ -387,45 +386,29 @@ qemu-source-<commit>            (GPL-2.0 corresponding source)
 
 **Location:** `.github/workflows/docker-publish.yml`
 
-**Trigger:** Push to the `master` branch.
-
-This workflow builds the multi-platform Docker image and publishes it to both GHCR and Docker Hub.
+The workflow runs on pushes to `master` and on manual dispatch. It builds
+one multi-platform candidate and pushes it to GHCR and Docker Hub under a
+run-specific tag. A manual run ends after candidate verification.
 
 ### Multi-Platform Build with Buildx
 
-The workflow sets up Docker Buildx with QEMU support for cross-platform building:
+Before running the workflow, place the approved per-architecture QEMU
+libraries in the build asset store. Set the GitHub Actions repository
+variables `QEMU_RISCV32_SHA256_AMD64` and `QEMU_RISCV32_SHA256_ARM64` to
+the lowercase SHA-256 values of those exact files. Update both variables
+when the corresponding hosted assets change. The build verifies both
+library hashes and requires ESP32-C6 support.
 
-```yaml
-- name: Set up QEMU (for multi-arch builds)
-  uses: docker/setup-qemu-action@v3
+The build uses QEMU user-mode emulation for the ARM64 build steps. The
+verification jobs then pull the candidate by digest on separate native
+AMD64 and ARM64 runners. Each checks its platform, builds and runs the
+Rust starters, verifies the C6 download, and exercises Rust SPI and I2C.
+The job logs and packaged library hashes are retained in the candidate
+Rust runtime reports.
 
-- name: Set up Docker Buildx
-  uses: docker/setup-buildx-action@v3
-
-- name: Build and push Docker image
-  uses: docker/build-push-action@v6
-  with:
-    context: .
-    file: Dockerfile.standalone
-    platforms: linux/amd64,linux/arm64
-    push: true
-    tags: ${{ steps.meta.outputs.tags }}
-    labels: ${{ steps.meta.outputs.labels }}
-    build-args: |
-      ESPIDF_IMAGE=ghcr.io/davidmonterocrespo24/velxio-espidf-toolchain:latest
-    cache-from: type=gha
-    cache-to: type=gha,mode=max
-```
-
-**How multi-platform build works:**
-
-1. Buildx creates two parallel build contexts — one for `linux/amd64` and one for `linux/arm64`
-2. For the native architecture (amd64 on GitHub's runners), Docker runs natively
-3. For the foreign architecture (arm64 on amd64 runners), Docker uses QEMU user-mode emulation via `setup-qemu-action`
-4. Each stage in the Dockerfile is built separately for each architecture
-5. The resulting images are combined into a **multi-arch manifest** and pushed as a single tag
-
-When a user runs `docker pull ghcr.io/davidmonterocrespo24/velxio:master`, Docker automatically selects the correct architecture variant.
+On a successful push to `master`, promotion creates release tags from
+the verified candidate digest in each registry. A failure on either
+architecture prevents promotion.
 
 ### Registry Configuration (GHCR + Docker Hub)
 
@@ -804,7 +787,6 @@ healthcheck:
 | Arg | Default | Description |
 |-----|---------|-------------|
 | `TARGETARCH` | (auto-injected by Buildx) | Target architecture: `amd64` or `arm64` |
-| `VELXIO_LICENSE_KEY` | (empty) | Licence key for the gated binary download; free personal keys at velxio.dev/license/signup |
 | `VELXIO_BINARY_BASE_URL` | `https://velxio.dev/api/pro/license/downloads` | Gated endpoint serving the QEMU binaries and their GPL source |
 | `QEMU_RELEASE_URL` | (empty) | Legacy escape hatch: URL prefix for a private mirror of the binaries. Takes precedence when set |
 | `ESPIDF_IMAGE` | (unused, legacy) | Was used for external ESP-IDF image reference |

@@ -1,4 +1,4 @@
-import { PartSimulationRegistry } from './PartSimulationRegistry';
+import { PartSimulationRegistry, type PartSimulationLogic } from './PartSimulationRegistry';
 import { useElectricalStore } from '../../store/useElectricalStore';
 import { useSimulatorStore } from '../../store/useSimulatorStore';
 import { emitPropertyChange, firstBoardPin } from './partUtils';
@@ -228,8 +228,26 @@ function reportLedBurnout(componentId: string, current: number): void {
   );
 }
 
-PartSimulationRegistry.register('led', {
-  attachEvents: (element, simulator, getArduinoPinHelper, componentId, getPinResolver) => {
+type AttachEvents = NonNullable<PartSimulationLogic['attachEvents']>;
+
+/**
+ * Drive an LED-bearing element's `value` / `brightness` from its SPICE branch
+ * current (`v_<componentId>_sense`, emitted by componentToSpice's emitLed),
+ * with burnout and the digital fallback. Shared by `led` and every part with a
+ * built-in LED (the illuminated pushbuttons), so they all glow the same way.
+ * `anodePin` / `cathodePin` are the part's pin names; `ratedMaxA` is the
+ * current at which the glow reaches full brightness.
+ */
+function attachLedGlow(
+  element: HTMLElement,
+  simulator: Parameters<AttachEvents>[1],
+  getArduinoPinHelper: Parameters<AttachEvents>[2],
+  componentId: string,
+  getPinResolver: Parameters<AttachEvents>[4],
+  anodePin = 'A',
+  cathodePin = 'C',
+  ratedMaxA = LED_RATED_MAX_A,
+): () => void {
     const pinManager = (simulator as any).pinManager;
     if (!pinManager) return () => {};
 
@@ -325,7 +343,7 @@ PartSimulationRegistry.register('led', {
           seen = true;
           const a = Math.abs(i);
           if (a > peak) peak = a;
-          mean += st.weight * Math.min(1, a / LED_RATED_MAX_A);
+          mean += st.weight * Math.min(1, a / ratedMaxA);
         }
         if (seen) {
           windowBrightness = mean;
@@ -369,7 +387,7 @@ PartSimulationRegistry.register('led', {
         lastSpiceBrightness =
           windowBrightness !== undefined && windowPeak !== undefined
             ? windowBrightness
-            : Math.min(1, current / LED_RATED_MAX_A);
+            : Math.min(1, current / ratedMaxA);
         lastSpiceTs = Date.now();
         el.value = windowBrightness !== undefined ? windowBrightness > 1e-3 : current > 1e-6;
         el.brightness = lastSpiceBrightness;
@@ -392,8 +410,8 @@ PartSimulationRegistry.register('led', {
     // (gets SPICE-aware behavior for free in later phases); legacy
     // direct-pinManager path is kept for builds without Phase 0.
     if (useResolver) {
-      const cathodeResolver = getPinResolver!('C');
-      const anodeResolver = getPinResolver!('A');
+      const cathodeResolver = getPinResolver!(cathodePin);
+      const anodeResolver = getPinResolver!(anodePin);
       if (cathodeResolver) {
         // Seed initial state. -1 (wired to GND) becomes 'LOW' via the
         // resolver's GND special case, which sets cathodeLow = true.
@@ -415,22 +433,22 @@ PartSimulationRegistry.register('led', {
         );
       }
     } else {
-      const cathodePin = getArduinoPinHelper('C');
-      if (cathodePin === -1) {
+      const cathodeBoardPin = getArduinoPinHelper(cathodePin);
+      if (cathodeBoardPin === -1) {
         cathodeLow = true;
-      } else if (cathodePin !== null && cathodePin >= 0) {
+      } else if (cathodeBoardPin !== null && cathodeBoardPin >= 0) {
         unsubs.push(
-          pinManager.onPinChange(cathodePin, (_: number, state: boolean) => {
+          pinManager.onPinChange(cathodeBoardPin, (_: number, state: boolean) => {
             cathodeLow = !state;
             update();
           }),
         );
       }
 
-      const anodePin = getArduinoPinHelper('A');
-      if (anodePin !== null && anodePin >= 0) {
+      const anodeBoardPin = getArduinoPinHelper(anodePin);
+      if (anodeBoardPin !== null && anodeBoardPin >= 0) {
         unsubs.push(
-          pinManager.onPinChange(anodePin, (_: number, state: boolean) => {
+          pinManager.onPinChange(anodeBoardPin, (_: number, state: boolean) => {
             anodeHigh = state;
             update();
           }),
@@ -457,8 +475,69 @@ PartSimulationRegistry.register('led', {
     return () => {
       unsubs.forEach((u) => u());
     };
-  },
+}
+
+PartSimulationRegistry.register('led', {
+  attachEvents: (element, simulator, getArduinoPinHelper, componentId, getPinResolver) =>
+    attachLedGlow(element, simulator, getArduinoPinHelper, componentId, getPinResolver),
 });
+
+/**
+ * Illuminated momentary pushbuttons (Adafruit #1477 16 mm / #3105 mini
+ * power-symbol). Two independent halves, exactly like the real part:
+ *
+ *  - the switch (SW1–SW2, normally open) behaves like `pushbutton`: a press
+ *    flips the `pressed` property, which re-solves the circuit, and the board's
+ *    SPICE-driven input connector reads the GPIO from the real wiring (so
+ *    `GPIO → SW1, SW2 → GND` with INPUT_PULLUP reads LOW while held). Boards
+ *    without spiceDrivenInputs get the same direct active-low seed as
+ *    `pushbutton`;
+ *  - the LED (LED+ → LED-) glows from its SPICE branch current like `led`.
+ *
+ * `ratedMaxA` is the LED current at which the glow is full: Adafruit gives
+ * ~10 mA for the mini; the 16 mm page gives no current, so it uses the
+ * standard 20 mA of `led`.
+ */
+function registerIlluminatedPushbutton(metadataId: string, ratedMaxA: number): void {
+  PartSimulationRegistry.register(metadataId, {
+    attachEvents: (element, simulator, getArduinoPinHelper, componentId, getPinResolver) => {
+      const arduinoPin = firstBoardPin(getArduinoPinHelper, ['SW1', 'SW2']);
+      if (arduinoPin !== null && !spiceDriven(simulator)) simulator.setPinState(arduinoPin, true);
+
+      const onPress = () => {
+        if (arduinoPin !== null && !spiceDriven(simulator)) simulator.setPinState(arduinoPin, false);
+        (element as any).pressed = true;
+        emitPropertyChange(componentId, 'pressed', true);
+      };
+      const onRelease = () => {
+        if (arduinoPin !== null && !spiceDriven(simulator)) simulator.setPinState(arduinoPin, true);
+        (element as any).pressed = false;
+        emitPropertyChange(componentId, 'pressed', false);
+      };
+      element.addEventListener('button-press', onPress);
+      element.addEventListener('button-release', onRelease);
+
+      const detachLed = attachLedGlow(
+        element,
+        simulator,
+        getArduinoPinHelper,
+        componentId,
+        getPinResolver,
+        'LED+',
+        'LED-',
+        ratedMaxA,
+      );
+      return () => {
+        element.removeEventListener('button-press', onPress);
+        element.removeEventListener('button-release', onRelease);
+        detachLed();
+      };
+    },
+  });
+}
+
+registerIlluminatedPushbutton('illuminated-pushbutton-16mm', LED_RATED_MAX_A);
+registerIlluminatedPushbutton('illuminated-pushbutton-mini-power', 0.01);
 
 /**
  * LED Bar Graph — 10 LEDs, each driven by one pin

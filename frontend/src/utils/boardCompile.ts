@@ -11,6 +11,8 @@ import { useProjectStore } from '../store/useProjectStore';
 import { fqbnForLanguage, type BoardInstance } from '../types/board';
 import { isNoiseBuildLine } from './compilationLogger';
 import { publishCompileOutput } from '../lib/intellisenseRegistry';
+import { publishCompileDiagnostics } from '../lib/compileDiagnostics';
+import { applyCargoLock } from '../lib/cargoLock';
 import { fingerprintSources } from './sourceFingerprint';
 
 /** Per-board compile extras (ESP32 options, SPIFFS, manifest, language, analytics). */
@@ -27,10 +29,17 @@ export function compileOptionsForBoard(
     // two boards can use different libraries without clashing.
     // Three-state (see manifestFieldFor): undefined = never declared,
     // [] = declared empty, else the list. Not coerced here.
-    libraries: board?.libraries,
+    // A Rust project has no Arduino library manifest (crates live in Cargo.toml).
+    libraries: board?.languageMode === 'rust' ? undefined : board?.libraries,
     // Pure ESP-IDF mode (issue #139): compile the user's app_main() sources
     // without the arduino-esp32 component.
-    language: board?.languageMode === 'espidf' ? 'espidf' : undefined,
+    // Rust (esp-hal) mode: the backend runs cargo instead of ESP-IDF/arduino-cli.
+    language:
+      board?.languageMode === 'espidf'
+        ? 'espidf'
+        : board?.languageMode === 'rust'
+          ? 'rust'
+          : undefined,
     ...more,
   };
 }
@@ -126,6 +135,10 @@ export async function compileBoardForFlash(
     publishCompileOutput(
       result.success ? '' : [result.stderr, result.error].filter(Boolean).join('\n'),
     );
+    // Structured diagnostics (Rust) -> editor markers; empty clears them.
+    publishCompileDiagnostics(board.activeFileGroupId, result.diagnostics);
+    // Rust: cargo re-resolved a stale Cargo.lock; store the new one.
+    applyCargoLock(board.activeFileGroupId, result.cargo_lock);
     const elapsedMs = performance.now() - t0;
     if (!result.success) {
       const text = [result.stderr, result.error].filter(Boolean).join('\n').trim();
@@ -139,7 +152,10 @@ export async function compileBoardForFlash(
     const uf2 = result.uf2_content ?? null;
     if (opts.record !== false) {
       const sim = useSimulatorStore.getState();
-      sim.compileBoardProgram(board.id, program, { uf2 });
+      sim.compileBoardProgram(board.id, program, {
+        uf2,
+        firmwareKind: result.firmware_kind ?? null,
+      });
       if (result.has_wifi !== undefined) sim.updateBoard(board.id, { hasWifi: result.has_wifi });
     }
     return { ok: true, program, uf2, elapsedMs };

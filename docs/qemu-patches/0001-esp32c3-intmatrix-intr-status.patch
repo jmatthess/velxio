@@ -1,0 +1,58 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Espressif QEMU commit cbf704f7e9ece18f645e9dac9d34afa86577b481 (esp-develop), unchanged
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From f06143d18ce11036b1c21b677a20aa73f4fae0d7 Mon Sep 17 00:00:00 2001
+From: "Ivan Grokhotkov (bot)" <ivan+devbot@espressif.com>
+Date: Fri, 6 Nov 2026 10:26:03 +0100
+Subject: [PATCH 1/33] hw/riscv/esp32c3: implement the interrupt matrix status
+ registers
+
+INTR_STATUS_0..1 read 0, so a guest cannot see which sources are
+asserted.
+
+Silicon reports the raw level of each source here, the same for a
+mapped and an unmapped source. Checked with a software-raised source on
+a board.
+---
+ hw/riscv/esp32c3_intmatrix.c         | 4 ++++
+ include/hw/riscv/esp32c3_intmatrix.h | 2 ++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/hw/riscv/esp32c3_intmatrix.c b/hw/riscv/esp32c3_intmatrix.c
+index c1376b7..b22171d 100644
+--- a/hw/riscv/esp32c3_intmatrix.c
++++ b/hw/riscv/esp32c3_intmatrix.c
+@@ -113,6 +113,10 @@ static uint64_t esp32c3_intmatrix_read(void* opaque, hwaddr addr, unsigned int s
+ 
+     if (index < ESP32C3_INT_MATRIX_INPUTS) {
+         r = s->irq_map[index];
++    } else if (index >= ESP32C3_INTMATRIX_IO_STATUS_START &&
++               index < ESP32C3_INTMATRIX_IO_STATUS_END) {
++        /* Raw source levels, whatever the mapping. Read-only. */
++        r = s->irq_levels >> ((index - ESP32C3_INTMATRIX_IO_STATUS_START) * 32);
+     } else if (index >= ESP32C3_INTMATRIX_IO_PRIO_START && index < ESP32C3_INTMATRIX_IO_PRIO_END) {
+         /* Interrupts start at 1, omit the first entry */
+         const uint32_t line = index - ESP32C3_INTMATRIX_IO_PRIO_START + 1;
+diff --git a/include/hw/riscv/esp32c3_intmatrix.h b/include/hw/riscv/esp32c3_intmatrix.h
+index e829d71..cc8d3da 100644
+--- a/include/hw/riscv/esp32c3_intmatrix.h
++++ b/include/hw/riscv/esp32c3_intmatrix.h
+@@ -45,6 +45,8 @@
+ /**
+  * Index where priority registers start
+  */
++#define ESP32C3_INTMATRIX_IO_STATUS_START (0xf8 / sizeof(uint32_t))
++#define ESP32C3_INTMATRIX_IO_STATUS_END   (0x100 / sizeof(uint32_t))
+ #define ESP32C3_INTMATRIX_IO_PRIO_START (0x118 / sizeof(uint32_t))
+ 
+ #define ESP32C3_INTMATRIX_IO_PRIO_END   (0x190 / sizeof(uint32_t))
+-- 
+2.34.1
+

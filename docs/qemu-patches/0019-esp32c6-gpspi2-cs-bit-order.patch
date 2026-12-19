@@ -1,0 +1,308 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From f3ff07b172704b9dab40cb5110a121848272103c Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Fri, 13 Nov 2026 00:08:37 +0000
+Subject: [PATCH 19/33] hw/ssi/esp32c6_gpspi: CS0-CS5 and the C6 bit order
+
+The S3 GPSPI model the C6 GPSPI2 reuses drives CS0 only and has no
+bit-order handling (it reads neither the S3's single-bit RD/WR_BIT_ORDER at
+25/26 nor the C6's 2-bit fields). The C6 wrapper now handles both around
+the CMD.USR write that runs a transaction (a pass-through region over
+CMD..MISC that keeps copies of CTRL, USER and MISC):
+
+ - Chip selects: six CS lines (SSI_GPIO_CS 0-5). CS0 stays the S3 model's;
+   CS1-5 go low around the transaction when their MISC CSn_DIS bit is 0
+   (MISC resets to 0x3E, CS1-5 disabled, as on the chip). The machine
+   reports them as before, picsimlab_spi_event(0, ((cs << 1 | level) << 8)
+   | 1): CS0-3 decode as on the classic ESP32, CS4/5 need the whole data
+   byte. IDF spi_master with five devices drives CS0..CS4 in turn.
+ - Bit order: CTRL RD_BIT_ORDER [24:23] / WR_BIT_ORDER [26:25], non-zero =
+   LSB first (IDF and Arduino write 1, i.e. bits 23 and 25). With WR LSB
+   first each byte is bit-reversed before it leaves, so the host, which
+   reads bytes in wire order MSB first, gets what a device on the wire gets;
+   with RD LSB first each received byte is reversed into the W registers;
+   the W registers read back the guest's bytes when nothing was received.
+   Arduino SPISettings(LSBFIRST): transfer(0x01) reaches the host as 0x80,
+   and a host answer of 0x01 reads back as 0x80; MSBFIRST is unchanged.
+---
+ hw/riscv/esp32c6_picsimlab.c   |   8 +-
+ hw/ssi/esp32c6_gpspi.c         | 155 ++++++++++++++++++++++++++++++++-
+ include/hw/ssi/esp32c6_gpspi.h |   8 +-
+ 3 files changed, 165 insertions(+), 6 deletions(-)
+
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 882b6fb..2723484 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -334,12 +334,14 @@ static void c6_psync_irq_handler(void *opaque, int n, int dir)
+     picsimlab_dir_pin(-1, dir);
+ }
+ 
+-/* GPSPI2 CS0-2 edges, the classic ESP32's event shape: controller id 0 (the
+- * one host SPI shim), op 0x01, ((cs << 1) | level) in the data byte */
++/* GPSPI2 CS0-5 edges, the classic ESP32's event shape: controller id 0 (the
++ * one host SPI shim), op 0x01, ((cs << 1) | level) in the data byte. CS0-3
++ * read the same as on the classic ESP32 ((event >> 9) & 3); CS4/CS5 need the
++ * whole byte ((event >> 9) & 0x7F = 4, 5). */
+ static void c6_spi_cs_irq_handler(void *opaque, int n, int level)
+ {
+     if (picsimlab_spi_cs_events) {
+-        picsimlab_spi_event(n >> 2, ((((n & 3) << 1) | level) << 8) | 0x01);
++        picsimlab_spi_event(0, (((n << 1) | (level ? 1 : 0)) << 8) | 0x01);
+     }
+ }
+ 
+diff --git a/hw/ssi/esp32c6_gpspi.c b/hw/ssi/esp32c6_gpspi.c
+index 5bf4f0d..b8bcad4 100644
+--- a/hw/ssi/esp32c6_gpspi.c
++++ b/hw/ssi/esp32c6_gpspi.c
+@@ -13,6 +13,22 @@
+  * interrupt from; Arduino's SPIClass polls CMD.USR, which the S3 model
+  * clears. GDMA transfers (IDF spi_master over 64 bytes) are not modelled.
+  *
++ * Two C6 differences the S3 model does not see are handled here, around the
++ * CMD.USR write that runs a transaction:
++ *  - chip selects: the S3 model drives CS0 only; the C6 has CS0-CS5, each
++ *    active when its MISC CSn_DIS bit is 0 (reset: CS1-5 disabled). This
++ *    device has six CS lines: CS0 is the S3 model's, CS1-5 it drives low
++ *    around the transaction itself.
++ *  - bit order: the C6 has 2-bit RD_BIT_ORDER [24:23] and WR_BIT_ORDER
++ *    [26:25] in CTRL (non-zero = LSB first; IDF and Arduino write 1); the S3
++ *    model has no bit-order handling at all (it neither reads the S3's
++ *    single-bit fields at 25/26 nor reverses anything). With WR LSB first,
++ *    each byte is bit-reversed before it leaves, so the host, which takes
++ *    bytes in wire order MSB first, sees what a device on the wire sees
++ *    (0x01 arrives as 0x80); with RD LSB first, each received byte is
++ *    reversed into the W registers. The W registers read back what the
++ *    guest wrote when nothing was received.
++ *
+  * Copyright (c) 2026 Velxio local patch
+  *
+  * This program is free software; you can redistribute it and/or modify
+@@ -27,6 +43,8 @@
+ #include "hw/qdev-core.h"
+ #include "hw/ssi/ssi.h"
+ #include "hw/registerfields.h"
++#include "qemu/host-utils.h"
++#include "exec/memory.h"
+ #include "hw/ssi/esp32c6_gpspi.h"
+ 
+ REG32(C6SPI_DMA_INT_ENA, 0x34)
+@@ -38,6 +56,19 @@ REG32(C6SPI_DMA_INT_SET, 0x44)
+ #define C6SPI_INT_MASK        0x1FFFFF          /* bits 0-20 */
+ #define C6SPI_INT_TRANS_DONE  (1u << 12)
+ 
++REG32(C6SPI_CMD, 0x00)
++    FIELD(C6SPI_CMD, USR, 24, 1)
++REG32(C6SPI_CTRL, 0x08)
++    FIELD(C6SPI_CTRL, RD_BIT_ORDER, 23, 2)
++    FIELD(C6SPI_CTRL, WR_BIT_ORDER, 25, 2)
++REG32(C6SPI_USER, 0x10)
++    FIELD(C6SPI_USER, USR_MISO, 28, 1)
++REG32(C6SPI_MISC, 0x20)
++#define C6SPI_CTRL_REGS_SIZE  0x24
++#define C6SPI_MISC_RESET      0x3E              /* CS1-CS5 disabled */
++#define C6SPI_W0              0x98
++#define C6SPI_W_WORDS         16
++
+ static void esp32c6_gpspi_update_irq(Esp32C6GpspiState *s)
+ {
+     qemu_set_irq(s->irq, (s->int_raw & s->int_ena) != 0);
+@@ -90,6 +121,116 @@ static void esp32c6_gpspi_int_write(void *opaque, hwaddr addr, uint64_t value,
+     esp32c6_gpspi_update_irq(s);
+ }
+ 
++static MemoryRegion *esp32c6_gpspi_inner(Esp32C6GpspiState *s)
++{
++    return sysbus_mmio_get_region(SYS_BUS_DEVICE(s->gpspi), 0);
++}
++
++static uint32_t esp32c6_gpspi_inner_read(Esp32C6GpspiState *s, hwaddr addr)
++{
++    uint64_t v = 0;
++    memory_region_dispatch_read(esp32c6_gpspi_inner(s), addr, &v, MO_32,
++                                MEMTXATTRS_UNSPECIFIED);
++    return v;
++}
++
++static void esp32c6_gpspi_inner_write(Esp32C6GpspiState *s, hwaddr addr, uint32_t v)
++{
++    memory_region_dispatch_write(esp32c6_gpspi_inner(s), addr, v, MO_32,
++                                 MEMTXATTRS_UNSPECIFIED);
++}
++
++/* Reverse the bits of each byte of the W0-W15 buffer */
++static void esp32c6_gpspi_reverse_w(Esp32C6GpspiState *s)
++{
++    for (int i = 0; i < C6SPI_W_WORDS; i++) {
++        uint32_t w = esp32c6_gpspi_inner_read(s, C6SPI_W0 + 4 * i), r = 0;
++        for (int b = 0; b < 4; b++) {
++            r |= (uint32_t) revbit8((w >> (8 * b)) & 0xFF) << (8 * b);
++        }
++        esp32c6_gpspi_inner_write(s, C6SPI_W0 + 4 * i, r);
++    }
++}
++
++/* CMD.USR: one transaction, with CS1-5 and the bit order around the S3 model */
++static void esp32c6_gpspi_transaction(Esp32C6GpspiState *s, uint32_t cmd)
++{
++    bool wr_lsb = FIELD_EX32(s->ctrl, C6SPI_CTRL, WR_BIT_ORDER) != 0;
++    bool rd_lsb = FIELD_EX32(s->ctrl, C6SPI_CTRL, RD_BIT_ORDER) != 0;
++    bool miso = FIELD_EX32(s->user, C6SPI_USER, USR_MISO);
++
++    if (wr_lsb) {
++        esp32c6_gpspi_reverse_w(s);
++    }
++    for (int n = 1; n < ESP32C6_GPSPI_CS_COUNT; n++) {
++        if (!(s->misc & (1u << n))) {
++            qemu_set_irq(s->cs[n], 0);
++        }
++    }
++    esp32c6_gpspi_inner_write(s, A_C6SPI_CMD, cmd);     /* CS0 and the transfer */
++    for (int n = 1; n < ESP32C6_GPSPI_CS_COUNT; n++) {
++        if (!(s->misc & (1u << n))) {
++            qemu_set_irq(s->cs[n], 1);
++        }
++    }
++    if (miso ? rd_lsb : wr_lsb) {
++        /* received bytes in LSB-first order, or the guest's own bytes back */
++        esp32c6_gpspi_reverse_w(s);
++    }
++}
++
++static uint64_t esp32c6_gpspi_ctrl_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    Esp32C6GpspiState *s = ESP32C6_GPSPI(opaque);
++    if (addr == A_C6SPI_MISC) {
++        return s->misc;
++    }
++    return esp32c6_gpspi_inner_read(s, addr);
++}
++
++static void esp32c6_gpspi_ctrl_write(void *opaque, hwaddr addr, uint64_t value,
++                                     unsigned int size)
++{
++    Esp32C6GpspiState *s = ESP32C6_GPSPI(opaque);
++    uint32_t v = value;
++
++    switch (addr) {
++    case A_C6SPI_CMD:
++        if (FIELD_EX32(v, C6SPI_CMD, USR)) {
++            esp32c6_gpspi_transaction(s, v);
++            return;
++        }
++        break;
++    case A_C6SPI_CTRL:
++        s->ctrl = v;
++        break;
++    case A_C6SPI_USER:
++        s->user = v;
++        break;
++    case A_C6SPI_MISC:
++        s->misc = v;
++        break;
++    default:
++        break;
++    }
++    esp32c6_gpspi_inner_write(s, addr, v);
++}
++
++static const MemoryRegionOps esp32c6_gpspi_ctrl_ops = {
++    .read = esp32c6_gpspi_ctrl_read,
++    .write = esp32c6_gpspi_ctrl_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++};
++
++/* The S3 model's CS0 */
++static void esp32c6_gpspi_cs0(void *opaque, int n, int level)
++{
++    Esp32C6GpspiState *s = ESP32C6_GPSPI(opaque);
++    qemu_set_irq(s->cs[0], level);
++}
++
+ static const MemoryRegionOps esp32c6_gpspi_int_ops = {
+     .read = esp32c6_gpspi_int_read,
+     .write = esp32c6_gpspi_int_write,
+@@ -108,12 +249,16 @@ static void esp32c6_gpspi_realize(DeviceState *dev, Error **errp)
+     memory_region_add_subregion_overlap(&s->container, 0,
+                                         sysbus_mmio_get_region(SYS_BUS_DEVICE(s->gpspi), 0), 0);
+     memory_region_add_subregion_overlap(&s->container, A_C6SPI_DMA_INT_ENA, &s->int_iomem, 1);
++    memory_region_add_subregion_overlap(&s->container, A_C6SPI_CMD, &s->ctrl_iomem, 1);
+ 
+     qdev_init_gpio_in_named(dev, esp32c6_gpspi_done, "gpspi-done", 1);
+     sysbus_connect_irq(SYS_BUS_DEVICE(s->gpspi), 0,
+                        qdev_get_gpio_in_named(dev, "gpspi-done", 0));
+-    /* CS0-2 (SSI_GPIO_CS) of the S3 device become this device's lines */
+-    qdev_pass_gpios(s->gpspi, dev, SSI_GPIO_CS);
++    /* CS0-CS5 (SSI_GPIO_CS): CS0 is the S3 device's, CS1-5 this device's */
++    qdev_init_gpio_out_named(dev, s->cs, SSI_GPIO_CS, ESP32C6_GPSPI_CS_COUNT);
++    qdev_init_gpio_in_named(dev, esp32c6_gpspi_cs0, "gpspi-cs0", 1);
++    qdev_connect_gpio_out_named(s->gpspi, SSI_GPIO_CS, 0,
++                                qdev_get_gpio_in_named(dev, "gpspi-cs0", 0));
+ }
+ 
+ static void esp32c6_gpspi_reset_hold(Object *obj, ResetType type)
+@@ -121,6 +266,9 @@ static void esp32c6_gpspi_reset_hold(Object *obj, ResetType type)
+     Esp32C6GpspiState *s = ESP32C6_GPSPI(obj);
+     s->int_ena = 0;
+     s->int_raw = 0;
++    s->ctrl = 0;
++    s->user = 0;
++    s->misc = C6SPI_MISC_RESET;
+     qemu_irq_lower(s->irq);
+ }
+ 
+@@ -136,6 +284,9 @@ static void esp32c6_gpspi_init(Object *obj)
+     memory_region_init(&s->container, obj, TYPE_ESP32C6_GPSPI, ESP32C6_GPSPI_IO_SIZE);
+     memory_region_init_io(&s->int_iomem, obj, &esp32c6_gpspi_int_ops, s,
+                           TYPE_ESP32C6_GPSPI ".dma_int", C6SPI_INT_REGS_SIZE);
++    memory_region_init_io(&s->ctrl_iomem, obj, &esp32c6_gpspi_ctrl_ops, s,
++                          TYPE_ESP32C6_GPSPI ".ctrl", C6SPI_CTRL_REGS_SIZE);
++    s->misc = C6SPI_MISC_RESET;
+     sysbus_init_mmio(sbd, &s->container);
+     sysbus_init_irq(sbd, &s->irq);
+ }
+diff --git a/include/hw/ssi/esp32c6_gpspi.h b/include/hw/ssi/esp32c6_gpspi.h
+index ea5e1af..37d991a 100644
+--- a/include/hw/ssi/esp32c6_gpspi.h
++++ b/include/hw/ssi/esp32c6_gpspi.h
+@@ -19,18 +19,24 @@
+ #define TYPE_ESP32S3_GPSPI "ssi.esp32s3.gpspi"
+ 
+ #define ESP32C6_GPSPI_IO_SIZE  0x1000
+-#define ESP32C6_GPSPI_CS_COUNT 3
++#define ESP32C6_GPSPI_CS_COUNT 6       /* CS0-CS5 (FSPICS0-5) */
+ 
+ typedef struct Esp32C6GpspiState {
+     SysBusDevice parent_obj;
+ 
+     MemoryRegion container;
+     MemoryRegion int_iomem;
++    MemoryRegion ctrl_iomem;    /* CMD..MISC, passed through with a look */
+     DeviceState *gpspi;         /* the ESP32-S3 GPSPI device */
+     qemu_irq irq;
++    qemu_irq cs[ESP32C6_GPSPI_CS_COUNT];
+ 
+     uint32_t int_ena;
+     uint32_t int_raw;
++    /* Copies of the registers the wrapper acts on (the S3 model has them too) */
++    uint32_t ctrl;
++    uint32_t user;
++    uint32_t misc;
+ } Esp32C6GpspiState;
+ 
+ /* The SPI bus the transfers go out on ("spi" of the S3 device) */
+-- 
+2.34.1
+

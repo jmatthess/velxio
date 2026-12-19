@@ -1,0 +1,62 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local QEMU patch, based on patches 0001-0038.
+
+Report the measured C6 24-byte GDMA TX prefetch limit and full flag.
+
+diff --git a/hw/dma/esp32c6_gdma.c b/hw/dma/esp32c6_gdma.c
+index b360b31..b931fdb 100644
+--- a/hw/dma/esp32c6_gdma.c
++++ b/hw/dma/esp32c6_gdma.c
+@@ -97,6 +97,7 @@ static void esp32c6_gdma_class_init(ObjectClass *klass, void *data)
+ {
+     ESPGdmaClass *c = ESP_GDMA_CLASS(klass);
+     c->ram_addr = 0x40800000;
++    c->tx_fifo_capacity = 24;
+     c->m_channel_count = ESP32C6_GDMA_CHANNEL_COUNT;
+     c->is_periph_invalid = c6_invalid_peripheral;
+ }
+diff --git a/hw/dma/esp_gdma.c b/hw/dma/esp_gdma.c
+index 616778e..1370db1 100644
+--- a/hw/dma/esp_gdma.c
++++ b/hw/dma/esp_gdma.c
+@@ -896,8 +896,13 @@ static uint32_t esp_gdma_tx_fifo_status(ESPGdmaState *s, unsigned chan)
+             unsigned length = (le32_to_cpu(words[0]) >> 12) & 0xfff;
+             bool owner = le32_to_cpu(words[0]) >> 31;
+             if (length && (owner || !(c->conf1 & R_GDMA_OUT_CONF1_CHECK_OWNER_MASK))) {
+-                /* OUTFIFO_CNT counts bytes, not AHB words. The prefetch
+-                 * occupancy cap still needs a physical FIFO-depth check. */
++                unsigned capacity = ESP_GDMA_GET_CLASS(s)->tx_fifo_capacity;
++                if (capacity) {
++                    /* C6 reports the L1 prefetch count in bytes and sets FULL
++                     * once the idle peripheral's FIFO reaches capacity. */
++                    unsigned count = MIN(length, capacity);
++                    return (count << 2) | (count == capacity);
++                }
+                 return MIN(length, 32) << 2;
+             }
+         }
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 53d6477..0046c8d 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -110,7 +110,7 @@
+  * resolved in QEMU for peripheral pad waveforms; 6 adds the RMT TX waveform
+  * on the pads and the RMT RX channels. */
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_c6 = 10;
++const int velxio_cap_c6 = 11;
+ 
+ struct Esp32C6PicsimlabState {
+     MachineState parent;
+diff --git a/include/hw/dma/esp_gdma.h b/include/hw/dma/esp_gdma.h
+index 22cbf08..0e5d263 100644
+--- a/include/hw/dma/esp_gdma.h
++++ b/include/hw/dma/esp_gdma.h
+@@ -131,6 +131,7 @@ typedef struct ESPGdmaClass {
+     size_t m_channel_count;
+     /* Base of the internal RAM that descriptor addresses are relative to */
+     uint32_t ram_addr;
++    unsigned tx_fifo_capacity;
+ 
+     /* Virtual methods */
+     /**

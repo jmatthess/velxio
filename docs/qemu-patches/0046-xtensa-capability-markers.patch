@@ -1,0 +1,35 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32 and libqemu-xtensa). QEMU and these
+changes are licensed under the GNU GPL version 2 or (at your option) any later
+version; see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive plus docs/qemu-patches/0001-0045.
+Origin: Velxio (this repository)
+Author: Velxio local patch
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 8)
+
+Subject: xtensa: velxio_cap_xtensa and velxio_cap_s3 capability markers
+
+Exports `velxio_cap_xtensa = 1` (this libqemu-xtensa was built from Velxio's
+single tree) and `velxio_cap_s3`, the ESP32-S3 model revision (1 here; later
+patches raise it). No behaviour change.
+
+diff --git a/hw/xtensa/esp32_picsimlab.c b/hw/xtensa/esp32_picsimlab.c
+index 378c9f1..5d5de81 100644
+--- a/hw/xtensa/esp32_picsimlab.c
++++ b/hw/xtensa/esp32_picsimlab.c
+@@ -1469,3 +1469,15 @@ static void esp32_machine_type_init(void)
+ 
+ type_init(esp32_machine_type_init);
+ 
++
++/* Capability markers for the host (Velxio worker, qemu_capabilities.py).
++ * velxio_cap_xtensa: this library was built from Velxio's single QEMU tree
++ * (qemu-source-98580369 + docs/qemu-patches). Its value is the marker's
++ * revision; 1 = the classic ESP32 behaves as in xtensa 1.2.10.
++ * velxio_cap_s3: revision of the ESP32-S3 model. 1 = marker only, no change
++ * from 1.2.10. Later patches raise it; see docs/BUILD-QEMU.md section 8. */
++__attribute__((used, visibility("default")))
++const int velxio_cap_xtensa = 1;
++
++__attribute__((used, visibility("default")))
++const int velxio_cap_s3 = 1;

@@ -126,6 +126,7 @@ const BOARD_DEFS: Record<string, CompDef> = {
   'arduino-nano-esp32': { svg: 'arduino-nano-esp32.svg', w: 170, h: 72 },
   'esp32-c3': { svg: 'esp32-c3.svg', w: 95, h: 161 },
   'xiao-esp32-c3': { svg: 'xiao-esp32-c3.svg', w: 68, h: 88 },
+  'xiao-esp32c6': { svg: 'xiao-esp32c6.svg', w: 68, h: 88 },
   'aitewinrobot-esp32c3-supermini': { svg: 'esp32c3-supermini.svg', w: 68, h: 92 },
   // ATtiny85 — DIP-8, drawn inline (no wokwi element ships its SVG).
   attiny85: { svg: '', inline: Attiny85InlinePreview, w: 160, h: 100 },

@@ -32,6 +32,8 @@ interface CardHoverApi {
 }
 import type { BoardKind } from '../types/board';
 import { BOARD_KIND_LABELS } from '../types/board';
+import { ESP32_BOARD_KINDS } from '../types/esp32Chips';
+import { boardMachineIssue, useQemuCapabilities } from '../services/qemuCapabilities';
 import { isProBoardKind } from '../lib/proBoardGate';
 import { matchesSearch } from '../utils/searchMatch';
 import { boardSearchKeywords } from '../data/componentSearchKeywords';
@@ -108,6 +110,7 @@ const BOARD_DESCRIPTIONS: Record<BoardKind, string> = {
   'arduino-nano-esp32': 'Nano form-factor, ESP32-S3, RGB LED (QEMU)',
   'esp32-c3': 'RISC-V single-core, WiFi+BLE, 22 GPIO (QEMU)',
   'xiao-esp32-c3': 'Seeed XIAO ESP32-C3 mini board (QEMU)',
+  'xiao-esp32c6': 'Seeed XIAO ESP32-C6, RISC-V, 31 GPIO; radio not simulated (QEMU)',
   'aitewinrobot-esp32c3-supermini': 'ESP32-C3 SuperMini (QEMU)',
   'stm32-bluepill': 'STM32F103C8 Cortex-M3, 64KB flash, 37 GPIO (QEMU)',
   'stm32-blackpill': 'STM32F411CE Cortex-M4, 512KB flash, 50 GPIO (QEMU)',
@@ -234,16 +237,8 @@ const ALL_BOARDS: BoardKind[] = [
   'raspberry-pi-3',
   'raspberry-pi-4',
   'raspberry-pi-5',
-  'esp32',
-  'esp32-devkit-c-v4',
-  'esp32-cam',
-  'wemos-lolin32-lite',
-  'esp32-s3',
-  'xiao-esp32-s3',
-  'arduino-nano-esp32',
-  'esp32-c3',
-  'xiao-esp32-c3',
-  'aitewinrobot-esp32c3-supermini',
+  // Every OSS ESP32 board, in table order (types/esp32Chips.ts).
+  ...ESP32_BOARD_KINDS,
   'stm32-bluepill',
   'stm32-blackpill',
   'stm32-bluepill-f103cb',
@@ -391,7 +386,10 @@ export const ComponentPickerModal: React.FC<ComponentPickerModalProps> = ({
 
   // Boards list: static OSS kinds + overlay-registered boards (proBoardRegistry).
   const allBoards = useMemo(() => {
-    return [...ALL_BOARDS, ...(listProBoards().map((d) => d.kind) as BoardKind[])];
+    // OSS first; an overlay def for a kind the OSS list already carries adds no second card.
+    return Array.from(
+      new Set([...ALL_BOARDS, ...(listProBoards().map((d) => d.kind) as BoardKind[])]),
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [proBoardsVersion]);
 
@@ -979,6 +977,28 @@ const PI_BOARD_ART: Record<string, string> = {
   'velxio-raspberry-pi-5': raspberryPi5Png,
 };
 
+/** Grey pill on a board this server's QEMU cannot run (review M5). */
+const MachineMissingBadge: React.FC<{ title: string }> = ({ title }) => (
+  <span
+    title={title}
+    style={{
+      position: 'absolute',
+      top: 8,
+      right: 8,
+      zIndex: 1,
+      padding: '3px 10px',
+      borderRadius: 999,
+      fontSize: 11,
+      fontWeight: 700,
+      letterSpacing: 0.6,
+      color: 'var(--wb-12)',
+      background: 'var(--wb-7)',
+    }}
+  >
+    NO QEMU
+  </span>
+);
+
 /** Gold PRO pill shown on cards for paid-gated boards (Pi Linux + STM32). */
 const ProBadge: React.FC = () => (
   <span
@@ -1166,16 +1186,8 @@ const BOARD_TAG: Partial<Record<BoardKind, string>> = {
   'arduino-mega': 'wokwi-arduino-mega',
   'raspberry-pi-pico': 'wokwi-nano-rp2040-connect',
   'pi-pico-w': 'velxio-pi-pico-w',
-  esp32: 'velxio-esp32',
-  'esp32-devkit-c-v4': 'velxio-esp32',
-  'esp32-cam': 'velxio-esp32',
-  'wemos-lolin32-lite': 'velxio-esp32',
-  'esp32-s3': 'velxio-esp32',
-  'xiao-esp32-s3': 'velxio-esp32',
-  'arduino-nano-esp32': 'velxio-esp32',
-  'esp32-c3': 'velxio-esp32',
-  'xiao-esp32-c3': 'velxio-esp32',
-  'aitewinrobot-esp32c3-supermini': 'velxio-esp32',
+  // Every OSS ESP32 board is the one velxio-esp32 element.
+  ...Object.fromEntries(ESP32_BOARD_KINDS.map((k) => [k, 'velxio-esp32'])),
   'stm32-bluepill': 'velxio-stm32-bluepill',
   'stm32-blackpill': 'velxio-stm32-blackpill',
   'stm32-bluepill-f103cb': 'velxio-stm32-bluepill-f103cb',
@@ -1196,6 +1208,7 @@ const BoardCard: React.FC<BoardCardProps> = ({ kind, onSelect, hoverApi }) => {
   const thumbnailRef = React.useRef<HTMLDivElement>(null);
   const cardRef = React.useRef<HTMLButtonElement>(null);
   const nearViewport = useNearViewport(cardRef);
+  const machineIssue = boardMachineIssue(useQemuCapabilities(), kind);
   const hover = useCardHover(
     () => ({
       id: kind,
@@ -1286,10 +1299,12 @@ const BoardCard: React.FC<BoardCardProps> = ({ kind, onSelect, hoverApi }) => {
       className="component-card"
       ref={cardRef}
       onClick={onSelect}
-      style={{ position: 'relative' }}
+      title={machineIssue ?? undefined}
+      style={{ position: 'relative', ...(machineIssue ? { opacity: 0.6 } : {}) }}
       {...hover}
     >
       {isProBoardKind(kind) && <ProBadge />}
+      {machineIssue && <MachineMissingBadge title={machineIssue} />}
       <div className="card-thumbnail">
         {reactThumbnail ? reactThumbnail : <div ref={thumbnailRef} className="component-preview" />}
       </div>

@@ -40,6 +40,8 @@ from typing import AsyncIterator
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
 
+from app.core.request_guard import TRUSTED
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
@@ -109,7 +111,7 @@ def _safe_port_label(port: str) -> str:
     return re.sub(r"[^\w./\\:-]", "_", port)[:64]
 
 
-@router.post("/upload")
+@router.post("/upload", dependencies=TRUSTED)
 async def flash_upload(
     board_id: str = Form(..., description="Frontend's board UUID, echoed in log"),
     port: str = Form(..., description="Serial port: COM3 / /dev/ttyUSB0 / /dev/cu.*"),

@@ -1,0 +1,447 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 1420f3c84f6206fb18c91a8b4c2277aecab06e64 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Thu, 12 Nov 2026 10:48:12 +0000
+Subject: [PATCH 2/33] hw/gpio/esp32c3: pin interrupts per the TRM (GPIO_STATUS,
+ PCPU_INT, pad pulls)
+
+GPIO_STATUS stayed 0 and STATUS_W1TC only dropped the source when no
+level-type pin in the written mask was still active, then lowered the
+source even if other pins were pending. esp-hal reads GPIO_STATUS in
+is_interrupt_set(), disables a pin by clearing INT_ENA in its handler,
+and clears with STATUS_W1TC, so its GPIO interrupts stormed.
+
+Per the ESP32-C3 TRM:
+- the INT_TYPE event sets the pin status bit whether or not INT_ENA is
+  set; an edge bit stays until W1TC; a level bit is set again while the
+  level holds;
+- GPIO_PCPU_INT = STATUS & INT_ENA bit 0, and only that raises the GPIO
+  interrupt source; GPIO_PCPU_NMI_INT = STATUS & INT_ENA bit 1 is
+  readable but does not raise the ordinary source;
+- the input sees the pad: an output-enabled pin's own level goes through
+  the same edge/latch path, and an input pad that nothing drives (no
+  guest output, no host level yet) reads its IO_MUX pull (FUN_WPU /
+  FUN_WPD), applied when IO_MUX is written. Without that, a pulled-up
+  input still read the reset 0 when a low-level interrupt was armed
+  (pinMode(INPUT_PULLUP) + attachInterrupt(ONLOW), esp-hal
+  Event::LowLevel) and fired until the host injected the pull;
+- reset clears the pin configuration, the status and the per-CPU
+  registers and lowers the source.
+
+The C3 keeps its PCPU registers in ESP32C3GPIOState (pcpu_int,
+pcpu_nmi_int) instead of reusing the ESP32 app/pro-CPU fields. The ESP32
+(Xtensa) path is unchanged: the C3 installs its input handler through a
+new Esp32GpioClass hook, and the C3 IO_MUX reports pad writes through an
+optional callback the C3 picsimlab machine wires to the GPIO block.
+---
+ hw/gpio/esp32_gpio.c            |   6 +
+ hw/gpio/esp32c3_gpio.c          | 215 ++++++++++++++++++++++++++++----
+ hw/misc/esp32c3_iomux.c         |   4 +
+ hw/riscv/esp32c3_picsimlab.c    |   9 ++
+ include/hw/gpio/esp32_gpio.h    |   4 +
+ include/hw/gpio/esp32c3_gpio.h  |  12 ++
+ include/hw/misc/esp32c3_iomux.h |   4 +
+ 7 files changed, 228 insertions(+), 26 deletions(-)
+
+(Regenerated 2026-12-08 against qemu-source-98580369: the context of the GPIO hunks moved.)
+
+diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
+index 2d20025..3c5449c 100644
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -135,6 +135,12 @@ static int get_triggering(int int_type, int oldval, int val) {
+ 
+ static void set_gpio(void *opaque, int n, int val) {
+     Esp32GpioState *s = ESP32_GPIO(opaque);
++    Esp32GpioClass *k = ESP32_GPIO_GET_CLASS(s);
++    /* A subclass with its own interrupt model (ESP32-C3) takes the input. */
++    if (k->set_input) {
++        k->set_input(s, n, val);
++        return;
++    }
+     const Esp32GpioLayout *l = esp32_gpio_layout_of(s);
+     if (n < 32) {
+         int oldval = (s->gpio_in >> n) & 1;
+diff --git a/hw/gpio/esp32c3_gpio.c b/hw/gpio/esp32c3_gpio.c
+index 08e72fb..7b2b77e 100644
+--- a/hw/gpio/esp32c3_gpio.c
++++ b/hw/gpio/esp32c3_gpio.c
+@@ -26,6 +26,142 @@
+  * SIGSEGV). */
+ extern void (*picsimlab_gpio_matrix_cb)(int gpio, int signal_id);
+ 
++/*
++ * Pin interrupts, as the ESP32-C3 TRM (GPIO chapter) describes them:
++ *
++ * - GPIO_PINn_INT_TYPE (bits 9:7) picks the event: 1 rising, 2 falling,
++ *   3 any edge, 4 low level, 5 high level, 0 none. When the event happens,
++ *   the pin's bit in GPIO_STATUS_REG is set, whether or not the pin's
++ *   interrupt is enabled. An edge bit stays set until software writes it
++ *   to GPIO_STATUS_W1TC_REG. A level bit is set again while the level holds.
++ * - GPIO_PINn_INT_ENA (bits 17:13): bit 0 (PIN bit 13) routes the pin to
++ *   the CPU interrupt, bit 1 (PIN bit 14) to the CPU NMI.
++ * - GPIO_PCPU_INT_REG reads GPIO_STATUS & (pins with INT_ENA bit 0 set), and
++ *   the GPIO interrupt source to the interrupt matrix is high while it is
++ *   non-zero. GPIO_PCPU_NMI_INT_REG reads the NMI-enabled bits; the NMI has
++ *   its own path on silicon and never raises the ordinary GPIO source. That
++ *   path (the GPIO NMI interrupt source) is NOT modelled: a pin routed to
++ *   the NMI shows in GPIO_PCPU_NMI_INT_REG and raises nothing.
++ * - The input sees the pad: an output-enabled pin reads its own output
++ *   (and that edge counts like any other), and an input pad that nothing
++ *   drives reads its IO_MUX pull (FUN_WPU bit 8 -> 1, FUN_WPD bit 7 -> 0).
++ *
++ * esp-hal relies on all of this: its GPIO handler disables a pin's
++ * INT_ENA and leaves the status bit for is_interrupt_set(), and
++ * clear_interrupt() writes STATUS_W1TC.
++ */
++#define ESP32C3_GPIO_PINS       22
++#define ESP32C3_GPIO_PIN_MASK   ((1u << ESP32C3_GPIO_PINS) - 1)
++#define ESP32C3_PIN_INT_TYPE(v) (((v) >> 7) & 7)
++#define ESP32C3_PIN_INT_CPU     (1u << 13)
++#define ESP32C3_PIN_INT_NMI     (1u << 14)
++#define ESP32C3_IOMUX_FUN_WPD   (1u << 7)
++#define ESP32C3_IOMUX_FUN_WPU   (1u << 8)
++
++static bool esp32c3_gpio_level_active(int int_type, int level)
++{
++    return (int_type == 4 && level == 0) || (int_type == 5 && level != 0);
++}
++
++static bool esp32c3_gpio_event(int int_type, int oldval, int val)
++{
++    switch (int_type) {
++    case 1:
++        return val > oldval;
++    case 2:
++        return val < oldval;
++    case 3:
++        return val != oldval;
++    case 4:
++    case 5:
++        return esp32c3_gpio_level_active(int_type, val);
++    default:
++        return false;
++    }
++}
++
++/* Set the status bit of every level-type pin whose level is active. */
++static void esp32c3_gpio_latch_levels(Esp32GpioState *s)
++{
++    for (int i = 0; i < ESP32C3_GPIO_PINS; i++) {
++        const int level = (s->gpio_in >> i) & 1;
++        if (esp32c3_gpio_level_active(ESP32C3_PIN_INT_TYPE(s->gpio_pin[i]), level)) {
++            s->gpio_status |= (1u << i);
++        }
++    }
++}
++
++/* Recompute GPIO_PCPU_INT / GPIO_PCPU_NMI_INT and the interrupt source level. */
++static void esp32c3_gpio_update_irq(Esp32GpioState *s)
++{
++    ESP32C3GPIOState *c = ESP32C3_GPIO(s);
++    uint32_t cpu = 0;
++    uint32_t nmi = 0;
++
++    s->gpio_status &= ESP32C3_GPIO_PIN_MASK;
++    for (int i = 0; i < ESP32C3_GPIO_PINS; i++) {
++        if (!(s->gpio_status & (1u << i))) {
++            continue;
++        }
++        if (s->gpio_pin[i] & ESP32C3_PIN_INT_CPU) {
++            cpu |= (1u << i);
++        }
++        if (s->gpio_pin[i] & ESP32C3_PIN_INT_NMI) {
++            nmi |= (1u << i);
++        }
++    }
++    c->pcpu_int = cpu;
++    c->pcpu_nmi_int = nmi;
++    qemu_set_irq(s->irq, cpu != 0);
++}
++
++/* The level the pin's input sees changed, whatever drove it. */
++static void esp32c3_gpio_input_changed(Esp32GpioState *s, int n, int val)
++{
++    val = val ? 1 : 0;
++    const int oldval = (s->gpio_in >> n) & 1;
++    s->gpio_in = (s->gpio_in & ~(1u << n)) | ((uint32_t)val << n);
++    if (esp32c3_gpio_event(ESP32C3_PIN_INT_TYPE(s->gpio_pin[n]), oldval, val)) {
++        s->gpio_status |= (1u << n);
++    }
++    esp32c3_gpio_update_irq(s);
++}
++
++/* An input pad that nothing drives (no guest output, no host level) follows its pull. */
++static void esp32c3_gpio_apply_pull(Esp32GpioState *s, int n)
++{
++    ESP32C3GPIOState *c = ESP32C3_GPIO(s);
++
++    if ((c->host_driven | s->gpio_enable) & (1u << n)) {
++        return;
++    }
++    if (c->pad_pull[n] == 1) {
++        esp32c3_gpio_input_changed(s, n, 1);
++    } else if (c->pad_pull[n] == 2) {
++        esp32c3_gpio_input_changed(s, n, 0);
++    }
++}
++
++/* A host level on a pin (qemu_picsimlab_set_pin). From then on the host owns it. */
++static void esp32c3_gpio_set_input(Esp32GpioState *s, int n, int val)
++{
++    if (n < 0 || n >= ESP32C3_GPIO_PINS) {
++        return;
++    }
++    ESP32C3_GPIO(s)->host_driven |= (1u << n);
++    esp32c3_gpio_input_changed(s, n, val);
++}
++
++/* Called by the C3 IO_MUX on every IO_MUX_GPIOn_REG write. */
++void esp32c3_gpio_pad_config(ESP32C3GPIOState *c, int n, uint32_t iomux_reg)
++{
++    if (n < 0 || n >= ESP32C3_GPIO_PINS) {
++        return;
++    }
++    c->pad_pull[n] = (iomux_reg & ESP32C3_IOMUX_FUN_WPU) ? 1 :
++                     (iomux_reg & ESP32C3_IOMUX_FUN_WPD) ? 2 : 0;
++    esp32c3_gpio_apply_pull(&c->parent, n);
++}
+ 
+ static uint64_t esp32c3_gpio_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+@@ -49,7 +185,10 @@ static uint64_t esp32c3_gpio_read(void *opaque, hwaddr addr, unsigned int size)
+             r = s->gpio_status;
+             break;
+         case 0x5C: //GPIO_PCPU_INT_REG
+-            r = s->gpio_acpu_int; //using ESP32 GPIO support
++            r = ESP32C3_GPIO(s)->pcpu_int; //STATUS & INT_ENA bit 0
++            break;
++        case 0x60: //GPIO_PCPU_NMI_INT_REG
++            r = ESP32C3_GPIO(s)->pcpu_nmi_int; //STATUS & INT_ENA bit 1
+             break;
+         default:
+             break;
+@@ -72,7 +211,6 @@ static uint64_t esp32c3_gpio_read(void *opaque, hwaddr addr, unsigned int size)
+ static void esp32c3_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+                              unsigned int size) {
+     Esp32GpioState *s = ESP32_GPIO(opaque);
+-    int clearirq;
+     uint32_t oldvalue;
+     uint32_t oldenable;
+     oldvalue = s->gpio_out;
+@@ -101,31 +239,28 @@ static void esp32c3_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+             break;
+         case 0x44: //GPIO_STATUS_REG
+             s->gpio_status = value;
++            esp32c3_gpio_latch_levels(s);
++            esp32c3_gpio_update_irq(s);
+             break;
+-        case 0x48: //GPIO_STATUS_W1TS_REG 
++        case 0x48: //GPIO_STATUS_W1TS_REG
+             s->gpio_status |= value;
++            esp32c3_gpio_update_irq(s);
+             break;
+-        case 0x4c: //GPIO_STATUS_W1TC_REG 
+-            clearirq = 1;
+-            for (int i = 0; i < 32; i++) {
+-                if ((1 << i) & value) {
+-                    int int_type = (s->gpio_pin[i] >> 7) & 7;
+-                    if ((int_type == 4 && !(s->gpio_in & (1 << i))) ||
+-                        (int_type == 5 && (s->gpio_in & (1 << i))))
+-                        clearirq = 0;
+-                }
+-            }
+-            if (clearirq) {
+-                s->gpio_status &= ~value;
+-                s->gpio_pcpu_int &= ~value;
+-                s->gpio_acpu_int &= ~value;
+-                qemu_set_irq(s->irq, 0);
+-            }
++        case 0x4c: //GPIO_STATUS_W1TC_REG
++            /* Clear the bits; a level that still holds sets its bit again. */
++            s->gpio_status &= ~value;
++            esp32c3_gpio_latch_levels(s);
++            esp32c3_gpio_update_irq(s);
+             break;
+     }
+     if (addr >= 0x74 && addr < 0xCC) { //GPIO_PINXX_REG
+         int n = (addr - 0x74) / 4;
+         s->gpio_pin[n] = value;
++        /* INT_TYPE or INT_ENA may have changed: a level type latches at once,
++         * and clearing INT_ENA drops the pin from PCPU_INT (esp-hal's GPIO
++         * handler does exactly that). */
++        esp32c3_gpio_latch_levels(s);
++        esp32c3_gpio_update_irq(s);
+     }
+     else if (addr >= 0x154 && addr < 0x354) { //GPIO_FUNCY_IN_SEL_CFG_REG
+         int n = (addr - 0x154) / 4;
+@@ -150,11 +285,10 @@ static void esp32c3_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+         for (int i = 0; i < 32; i++) {
+             if (((1 << i) & diff)&&((1 << i) & s->gpio_enable)){
+                 qemu_set_irq(s->gpios[i], (s->gpio_out & (1 << i)) ? 1 : 0);
+-                if(s->gpio_out & (1 << i)){
+-                   s->gpio_in |= (1 << i);
+-                }else{
+-                   s->gpio_in &= ~(1 << i); 
+-                } 
++                /* The pad's input reads the driven level, edges included. */
++                if (i < ESP32C3_GPIO_PINS) {
++                    esp32c3_gpio_input_changed(s, i, (s->gpio_out >> i) & 1);
++                }
+             }
+         }
+     }
+@@ -162,7 +296,11 @@ static void esp32c3_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+         uint32_t diff =(s->gpio_enable ^ oldenable);
+         for (int i = 0; i < 32; i++) {
+             if ((1 << i) & diff){
+-                qemu_set_irq(s->gpios_dir[i], (s->gpio_enable & (1 << i)) ? 1 : 0); 
++                qemu_set_irq(s->gpios_dir[i], (s->gpio_enable & (1 << i)) ? 1 : 0);
++                /* Back to input: an undriven pad follows its pull again. */
++                if (i < ESP32C3_GPIO_PINS && !(s->gpio_enable & (1u << i))) {
++                    esp32c3_gpio_apply_pull(s, i);
++                }
+             }
+         }
+     }                  
+@@ -187,9 +325,34 @@ static void esp32c3_gpio_init(Object *obj)
+ 
+ /* If we need to override any function from the parent (reset, realize, ...), it shall be done
+  * in this class_init function */
++static void esp32c3_gpio_reset_hold(Object *obj, ResetType type)
++{
++    ESP32C3GPIOState *c = ESP32C3_GPIO(obj);
++    Esp32GpioState *s = &c->parent;
++    ESP32C3GPIOClass *k = ESP32C3_GPIO_GET_CLASS(obj);
++
++    if (k->parent_phases.hold) {
++        k->parent_phases.hold(obj, type);
++    }
++    /* Pins, status, the per-CPU registers and the pad pulls (the IO_MUX
++     * registers reset with the chip) reset; the host levels (gpio_in,
++     * host_driven) are the board's. */
++    memset(s->gpio_pin, 0, sizeof(s->gpio_pin));
++    memset(c->pad_pull, 0, sizeof(c->pad_pull));
++    s->gpio_status = 0;
++    c->pcpu_int = 0;
++    c->pcpu_nmi_int = 0;
++    qemu_irq_lower(s->irq);
++}
++
+ static void esp32c3_gpio_class_init(ObjectClass *klass, void *data)
+ {
+-   // DeviceClass *dc = DEVICE_CLASS(klass);
++    Esp32GpioClass *gc = ESP32_GPIO_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    gc->set_input = esp32c3_gpio_set_input;
++    resettable_class_set_parent_phases(rc, NULL, esp32c3_gpio_reset_hold, NULL,
++                                       &ESP32C3_GPIO_CLASS(klass)->parent_phases);
+ }
+ 
+ static const TypeInfo esp32c3_gpio_info = {
+diff --git a/hw/misc/esp32c3_iomux.c b/hw/misc/esp32c3_iomux.c
+index 163e4b3..21dee1c 100644
+--- a/hw/misc/esp32c3_iomux.c
++++ b/hw/misc/esp32c3_iomux.c
+@@ -43,7 +43,11 @@ static void esp32c3_iomux_write(void *opaque, hwaddr addr, uint64_t value,
+     int n = (addr - 4)/4;
+ 
+     if(n <= 21 ){
++        Esp32C3IomuxState *c = ESP32C3_IOMUX(opaque);
+         s->muxgpios[n]= value;
++        if (c->pad_written) {
++            c->pad_written(c->pad_opaque, n, value);
++        }
+         qemu_set_irq(s->iomux_sync[0], (0x4000 | n));
+     }
+ }
+diff --git a/hw/riscv/esp32c3_picsimlab.c b/hw/riscv/esp32c3_picsimlab.c
+index 887b151..b22d4f2 100644
+--- a/hw/riscv/esp32c3_picsimlab.c
++++ b/hw/riscv/esp32c3_picsimlab.c
+@@ -386,6 +386,11 @@ spi_cs_irq_handler(void *opaque, int n, int level)
+ }
+ */
+ 
++static void esp32c3_iomux_pad_written(void *opaque, int n, uint32_t value)
++{
++    esp32c3_gpio_pad_config(opaque, n, value);
++}
++
+ static bool addr_in_range(hwaddr addr, hwaddr start, hwaddr end)
+ {
+     return addr >= start && addr < end;
+@@ -834,6 +839,10 @@ static void esp32c3_machine_init(MachineState *machine)
+ 
+     /* IOMUX realization */
+     {
++        /* A pad's FUN_WPU/FUN_WPD reach the GPIO input at once, so a
++         * pulled-up input never reads the reset 0 when its interrupt arms. */
++        ms->iomux.pad_written = esp32c3_iomux_pad_written;
++        ms->iomux.pad_opaque = &ms->gpio;
+         sysbus_realize(SYS_BUS_DEVICE(&ms->iomux), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->iomux), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_IO_MUX_BASE, mr, 0);
+diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
+index bdb3979..552889a 100644
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -80,4 +80,8 @@ typedef struct Esp32GpioLayout {
+ typedef struct Esp32GpioClass {
+     SysBusDeviceClass parent_class;
+     const Esp32GpioLayout *layout;
++    /* Optional: handles a level change on an input pin instead of the
++     * ESP32 default (used by the ESP32-C3, whose interrupt status works
++     * differently). NULL keeps the ESP32 behaviour. */
++    void (*set_input)(Esp32GpioState *s, int n, int val);
+ } Esp32GpioClass;
+diff --git a/include/hw/gpio/esp32c3_gpio.h b/include/hw/gpio/esp32c3_gpio.h
+index 6fe8b72..5f0616f 100644
+--- a/include/hw/gpio/esp32c3_gpio.h
++++ b/include/hw/gpio/esp32c3_gpio.h
+@@ -17,8 +17,20 @@
+ 
+ typedef struct ESP32C3State {
+     Esp32GpioState parent;
++    /* GPIO_PCPU_INT_REG / GPIO_PCPU_NMI_INT_REG (STATUS & INT_ENA bit 0 / 1) */
++    uint32_t pcpu_int;
++    uint32_t pcpu_nmi_int;
++    /* Pins the host has set a level on (qemu_picsimlab_set_pin) */
++    uint32_t host_driven;
++    /* IO_MUX pull per pad: 0 none, 1 up (FUN_WPU), 2 down (FUN_WPD) */
++    uint8_t pad_pull[22];
+ } ESP32C3GPIOState;
+ 
+ typedef struct ESP32C3GPIOClass {
+     Esp32GpioClass parent;
++    /* The ESP32 GPIO class's reset phases, chained from ours */
++    ResettablePhases parent_phases;
+ } ESP32C3GPIOClass;
++
++/* IO_MUX_GPIOn_REG was written: take the pad's pull from it. */
++void esp32c3_gpio_pad_config(ESP32C3GPIOState *s, int n, uint32_t iomux_reg);
+diff --git a/include/hw/misc/esp32c3_iomux.h b/include/hw/misc/esp32c3_iomux.h
+index b71ca72..73646f8 100644
+--- a/include/hw/misc/esp32c3_iomux.h
++++ b/include/hw/misc/esp32c3_iomux.h
+@@ -12,6 +12,10 @@
+             
+ typedef struct Esp32C3IomuxState {
+     Esp32IomuxState parent;
++    /* Optional: called on every IO_MUX_GPIOn_REG write (the machine wires
++     * it to the GPIO block, which applies the pad's pull to its input). */
++    void (*pad_written)(void *opaque, int n, uint32_t value);
++    void *pad_opaque;
+ } Esp32C3IomuxState;
+ 
+ typedef struct Esp32C3IomuxClass {

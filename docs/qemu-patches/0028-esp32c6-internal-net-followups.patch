@@ -1,0 +1,236 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 3f6e55396460d0ab21abe9f4f55ec9a4780675a9 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <velxio@localhost>
+Date: Fri, 13 Nov 2026 12:53:00 +0000
+Subject: [PATCH 28/33] esp32c6: internal nets and RMT pad follow-ups (re-check of
+ 0026/0027)
+
+ - qemu_picsimlab_set_internal_nets / set_internal_net before the machine
+   exists store the nets and return, instead of taking the BQL (which
+   aborted when called before qemu_init), as set_ledc_waveform_pads does.
+ - A pad's output-enable change (the host pin-direction callback) resyncs
+   it: an RMT signal's current level, or the GPIO latch, reaches its net and
+   its own input now; a level pushed while the pad was not yet an output was
+   dropped and never retried (the RMT caches its pad level).
+ - The latch goes to the pad's own input too when only an input peripheral
+   samples it (io_loop_back without a net); an open-drain pad whose latch is
+   1 drives nothing.
+ - A net change also resyncs the RMT pad levels and lets an endless TX_CONTI
+   loop that nobody watched play on its pad again.
+ - RMT RX: the writer's holding word is cleared on reset and MEM_WR_RST; after
+   an end marker in a lower half the writer goes on at the next whole word,
+   so a following frame does not start in the end marker's upper half.
+ - The GPIO input hook has no opaque pointer (it was never set);
+   velxio_cap_c6's comment names set_internal_nets.
+---
+ hw/gpio/esp32c3_gpio.c         |  2 +-
+ hw/misc/esp32c6_rmt.c          | 26 ++++++++++++++++++++
+ hw/riscv/esp32c6_picsimlab.c   | 44 +++++++++++++++++++++++++++-------
+ include/hw/gpio/esp32c3_gpio.h |  3 +--
+ include/hw/misc/esp32c6_rmt.h  |  4 ++++
+ 5 files changed, 68 insertions(+), 11 deletions(-)
+
+diff --git a/hw/gpio/esp32c3_gpio.c b/hw/gpio/esp32c3_gpio.c
+index 9a4367d..2e87464 100644
+--- a/hw/gpio/esp32c3_gpio.c
++++ b/hw/gpio/esp32c3_gpio.c
+@@ -128,7 +128,7 @@ static void esp32c3_gpio_input_changed(Esp32GpioState *s, int n, int val)
+     esp32c3_gpio_update_irq(s);
+     ESP32C3GPIOState *c = ESP32C3_GPIO(s);
+     if (c->input_hook) {
+-        c->input_hook(c->input_hook_opaque, n, val);
++        c->input_hook(NULL, n, val);
+     }
+ }
+ 
+diff --git a/hw/misc/esp32c6_rmt.c b/hw/misc/esp32c6_rmt.c
+index 652a5de..47d0edc 100644
+--- a/hw/misc/esp32c6_rmt.c
++++ b/hw/misc/esp32c6_rmt.c
+@@ -592,6 +592,11 @@ static void esp32c6_rmt_rx_idle(Esp32C6RmtState *s, int r)
+     if (!x->active) {
+         return;
+     }
++    /* the writer goes on at the next whole word: a following frame does not
++     * start in the end marker's upper half */
++    if (x->wr & 1) {
++        x->wr++;
++    }
+     x->active = false;
+     esp32c6_rmt_raise(s, C6RMT_INT_RX_END(r));
+ }
+@@ -686,6 +691,25 @@ void esp32c6_rmt_pad_resync(Esp32C6RmtState *s, int ch)
+     }
+ }
+ 
++void esp32c6_rmt_watch_changed(Esp32C6RmtState *s)
++{
++    for (int ch = 0; ch < ESP32C6_RMT_TX_CHANNELS; ch++) {
++        Esp32C6RmtTxChannel *c = &s->tx[ch];
++        uint32_t conf0 = rmt_conf0(s, ch);
++        uint32_t lim = rmt_reg(s, A_C6RMT_CH0_TX_LIM + 4 * ch);
++
++        esp32c6_rmt_pad_resync(s, ch);
++        /* An endless loop stays busy without playing while nobody looks */
++        if (c->running && !timer_pending(&c->timer) && !c->stalled && !c->waiting &&
++            FIELD_EX32(conf0, C6RMT_CH0CONF0, TX_CONTI_MODE) &&
++            !FIELD_EX32(lim, C6RMT_CH0_TX_LIM, TX_LOOP_CNT_EN) &&
++            s->pad_wanted && s->pad_wanted(s->pad_opaque, ESP32C6_RMT_SIG_BASE + ch)) {
++            c->rd = 0;
++            esp32c6_rmt_send_chunk(s, ch);
++        }
++    }
++}
++
+ static void esp32c6_rmt_write_rx_conf1(Esp32C6RmtState *s, int r, uint32_t v)
+ {
+     Esp32C6RmtRxChannel *x = &s->rx[r];
+@@ -695,6 +719,7 @@ static void esp32c6_rmt_write_rx_conf1(Esp32C6RmtState *s, int r, uint32_t v)
+     s->regs[C6RMT_RX_CONF1(r) / 4] = v & ~((1u << 1) | (1u << 2) | (1u << 14) | (1u << 15));
+     if (v & (1u << 1)) {
+         x->wr = 0;
++        x->last_word = 0;
+     }
+     bool on = esp32c6_rmt_rx_on(s, r);
+     if (on != was_on) {
+@@ -861,6 +886,7 @@ static void esp32c6_rmt_reset_hold(Object *obj, ResetType type)
+         s->rx[r].active = false;
+         s->rx[r].raw = s->rx[r].level = 0;
+         s->rx[r].wr = 0;
++        s->rx[r].last_word = 0;
+     }
+     memset(s->regs, 0, sizeof(s->regs));
+     memset(s->ram, 0, sizeof(s->ram));
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index ffcda36..10a5cbe 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -103,10 +103,11 @@
+  * qemu_picsimlab_set_ledc_waveform_pads (LEDC PWM on the pads); 4 adds
+  * the UART line decode of same-board relays, the GPIO_EXT flex glitch
+  * filters on host input and get_internals(9) = GPIO_PINn registers (PAD_DRIVER
+- * bit 2: open drain); 5 adds PCNT and qemu_picsimlab_set_internal_net /
+- * qemu_picsimlab_clear_internal_nets (same-board nets resolved in QEMU for
+- * peripheral pad waveforms); 6 adds the RMT TX waveform on the pads and the
+- * RMT RX channels. */
++ * bit 2: open drain); 5 adds PCNT and the internal (same-board) nets,
++ * qemu_picsimlab_set_internal_nets(pairs, n) (atomic) and the older
++ * qemu_picsimlab_set_internal_net / qemu_picsimlab_clear_internal_nets,
++ * resolved in QEMU for peripheral pad waveforms; 6 adds the RMT TX waveform
++ * on the pads and the RMT RX channels. */
+ __attribute__((used, visibility("default")))
+ const int velxio_cap_c6 = 6;
+ 
+@@ -328,12 +329,17 @@ static void c6_net_drive(int gpio, int level)
+     }
+ }
+ 
+-/* Pad `gpio` is a plain GPIO output again (or its net changed): its peers
+- * take its latch, not the last level of a waveform that left it */
++/* Pad `gpio` is a plain GPIO output again (or its net or output enable
++ * changed): its peers and its own input take its latch, not the last level
++ * of a waveform that left it. An open-drain 1 drives nothing. */
+ static void c6_net_drive_plain(int gpio)
+ {
+-    if (c6_pad_output(gpio) && (c6_out_sel(gpio) & 0xFF) == 128 && c6_net_of[gpio]) {
+-        c6_net_drive(gpio, (c6_s->gpio.parent.parent.gpio_out >> gpio) & 1);
++    int latch = (c6_s->gpio.parent.parent.gpio_out >> gpio) & 1;
++    bool od = c6_s->gpio.parent.parent.gpio_pin[gpio] & 4;     /* PAD_DRIVER */
++
++    if (c6_pad_output(gpio) && (c6_out_sel(gpio) & 0xFF) == 128 &&
++        c6_pad_wave_wanted(gpio) && !(od && latch)) {
++        c6_net_drive(gpio, latch);
+     }
+ }
+ 
+@@ -350,6 +356,7 @@ static void c6_nets_replace(const int8_t *net_of)
+         return;     /* taken when the machine starts */
+     }
+     esp32c6_ledc_wave_update(&c6_s->ledc);
++    esp32c6_rmt_watch_changed(&c6_s->rmt);
+     for (int g = 0; g < ESP32C6_GPIO_COUNT; g++) {
+         c6_net_drive_plain(g);
+     }
+@@ -386,6 +393,10 @@ void qemu_picsimlab_set_internal_nets(const int *pairs, int n)
+     for (int i = 0; i < n; i++) {
+         c6_nets_add(net_of, pairs[2 * i], pairs[2 * i + 1]);
+     }
++    if (!c6_s) {
++        memcpy(c6_net_of, net_of, sizeof(c6_net_of));  /* before the machine */
++        return;
++    }
+     if (!locked) {
+         bql_lock();
+     }
+@@ -400,6 +411,10 @@ void qemu_picsimlab_set_internal_net(int a, int b)
+     int8_t net_of[ESP32C6_GPIO_COUNT];
+     bool locked = bql_locked();
+ 
++    if (!c6_s) {
++        c6_nets_add(c6_net_of, a, b);   /* before the machine */
++        return;
++    }
+     if (!locked) {
+         bql_lock();
+     }
+@@ -657,6 +672,19 @@ static void c6_pout_irq_handler(void *opaque, int n, int level)
+ 
+ static void c6_pdir_irq_handler(void *opaque, int n, int dir)
+ {
++    /* An output enable change: a level a waveform or the latch put on the
++     * pad while it was not an output reaches its net now */
++    for (int g = 0; g < ESP32C6_GPIO_COUNT; g++) {
++        if (c6_slot_of_gpio[g] == n) {
++            uint32_t sig = c6_out_sel(g) & 0xFF;
++            if (sig == 71 || sig == 72) {
++                esp32c6_rmt_pad_resync(&c6_s->rmt, sig - 71);
++            } else {
++                c6_net_drive_plain(g);
++            }
++            break;
++        }
++    }
+     picsimlab_dir_pin(n, dir);
+ }
+ 
+diff --git a/include/hw/gpio/esp32c3_gpio.h b/include/hw/gpio/esp32c3_gpio.h
+index 8df4c49..09fdf17 100644
+--- a/include/hw/gpio/esp32c3_gpio.h
++++ b/include/hw/gpio/esp32c3_gpio.h
+@@ -29,8 +29,7 @@ typedef struct ESP32C3State {
+     /* Called whenever a pad's input level is (re)computed, whatever drove
+      * it (host, pull, loopback): the machine's input peripherals sample
+      * pads from here. NULL (the default, the C3) = nothing. */
+-    void (*input_hook)(void *opaque, int n, int level);
+-    void *input_hook_opaque;
++    void (*input_hook)(void *opaque, int n, int level);   /* opaque: NULL */
+ } ESP32C3GPIOState;
+ 
+ /* A peripheral output drives pad n: its own input sees the level (not a
+diff --git a/include/hw/misc/esp32c6_rmt.h b/include/hw/misc/esp32c6_rmt.h
+index 3ecbc0a..0da03e9 100644
+--- a/include/hw/misc/esp32c6_rmt.h
++++ b/include/hw/misc/esp32c6_rmt.h
+@@ -101,6 +101,10 @@ void esp32c6_rmt_pad_changed(Esp32C6RmtState *s, int gpio);
+ /* TX channel ch's signal was (re)routed to a pad: put its current level there */
+ void esp32c6_rmt_pad_resync(Esp32C6RmtState *s, int ch);
+ 
++/* Who looks at the TX signals may have changed (nets, routing): resync the
++ * pad levels and let an endless loop nobody watched play again */
++void esp32c6_rmt_watch_changed(Esp32C6RmtState *s);
++
+ REG32(C6RMT_CH0DATA, 0x00)
+ REG32(C6RMT_CH0CONF0, 0x10)
+     FIELD(C6RMT_CH0CONF0, TX_START, 0, 1)
+-- 
+2.34.1
+

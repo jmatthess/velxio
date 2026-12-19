@@ -8,7 +8,7 @@
  *   Frontend → Backend
  *     { type: 'start_esp32',        data: { board: BoardKind, firmware_b64?: string } }
  *     { type: 'stop_esp32' }
- *     { type: 'load_firmware',      data: { firmware_b64: string } }
+ *     { type: 'load_firmware',      data: { firmware_b64: string, firmware_kind?: 'rust' } }
  *     { type: 'esp32_serial_input', data: { bytes: number[], uart?: number } }
  *     { type: 'esp32_gpio_in',      data: { pin: number, state: 0 | 1 } }
  *     { type: 'esp32_adc_set',      data: { channel: number, millivolts: number } }
@@ -50,29 +50,32 @@ import { withHostClock } from './parts/hostClock';
 import type { LineSupport } from './line/LineHost';
 import { recordPartGap } from './line/requestLine';
 import { generateUUID } from '../utils/uuid';
+import {
+  ESP32_FAMILY,
+  USJ_UART_ID,
+  isEsp32FamilyName,
+  ossEsp32Family,
+  type Esp32Family,
+} from '../types/esp32Chips';
 
 /**
- * Map any ESP32-family board kind to the 3 base QEMU machine types understood
- * by the backend esp_qemu_manager.
+ * Map any ESP32-family board kind to the base QEMU board type understood by
+ * the backend esp_qemu_manager (ESP32_FAMILY[family].qemuBoardType).
  */
-export function toQemuBoardType(kind: BoardKind): 'esp32' | 'esp32-s3' | 'esp32-c3' | 'esp32-c6' {
+export function toQemuBoardType(kind: BoardKind): Esp32Family {
   // Overlay-registered boards carry their base chip in the registry.
   const proFam = getProBoard(kind)?.esp32Family;
-  // Chips with NO QEMU machine anywhere (backend esp_qemu_manager knows
-  // esp32/s3/c3 only; c6 is at least mapped): reaching this bridge means the
-  // JS engine was skipped for a chip that has no other path — fail loudly
-  // instead of booting the wrong machine and wedging on the first register.
+  // Chips with NO QEMU machine anywhere (no ESP32_FAMILY entry): reaching
+  // this bridge means the JS engine was skipped for a chip that has no other
+  // path — fail loudly instead of booting the wrong machine and wedging on
+  // the first register.
   if (proFam === 'esp32-p4' || proFam === 'esp32-c5') {
     throw new Error(
       `${kind}: the ${proFam} has no QEMU machine - it runs only on its in-browser engine`,
     );
   }
   if (proFam) return proFam;
-  if (kind === 'esp32-s3' || kind === 'xiao-esp32-s3' || kind === 'arduino-nano-esp32')
-    return 'esp32-s3';
-  if (kind === 'esp32-c3' || kind === 'xiao-esp32-c3' || kind === 'aitewinrobot-esp32c3-supermini')
-    return 'esp32-c3';
-  return 'esp32'; // esp32, esp32-devkit-c-v4, esp32-cam, wemos-lolin32-lite
+  return ESP32_FAMILY[ossEsp32Family(kind) ?? 'esp32'].qemuBoardType;
 }
 
 /**
@@ -200,11 +203,19 @@ export interface ChipFramebufferFrame {
 }
 
 export class Esp32Bridge {
+  /** Backend uart id for the USB-Serial-JTAG console (ESP32-C6). */
+  static readonly USB_SERIAL_JTAG_UART = USJ_UART_ID;
   readonly boardId: string;
   readonly boardKind: BoardKind;
 
   /** Set to true before connect() to enable WiFi NIC in QEMU. */
   wifiEnabled = false;
+
+  /**
+   * What built the pending firmware ('rust' from the Rust compile lane), sent
+   * with it so the worker need not guess from the image. null = unknown.
+   */
+  firmwareKind: string | null = null;
 
   /**
    * Base64 FAT16 image for the BOARD's own microSD slot, set before connect().
@@ -326,6 +337,10 @@ export class Esp32Bridge {
   onDisconnected: (() => void) | null = null;
   onError: ((msg: string) => void) | null = null;
   onSystemEvent: ((event: string, data: Record<string, unknown>) => void) | null = null;
+  /** A worker `system` notice (code, message) the user must see (review M5/M6). */
+  onNotice: ((code: string, message: string) => void) | null = null;
+  /** Serial copies of notices still to arrive (dropped, already shown). */
+  private _pendingNoticeEchoes = new Set<string>();
   onCrash: ((data: Record<string, unknown>) => void) | null = null;
   onWifiStatus: ((status: WifiStatus) => void) | null = null;
   onBleStatus: ((status: BleStatus) => void) | null = null;
@@ -368,21 +383,12 @@ export class Esp32Bridge {
    * explicitly remaps via `Serial.setPins()`.
    */
   private uart0TxPin(): number {
-    switch (this.boardKind) {
-      case 'esp32-s3':
-      case 'xiao-esp32-s3':
-      case 'arduino-nano-esp32':
-        return 43;
-      case 'esp32-c6':
-        return 16; // U0TXD default on the C6 (silkscreen TX on the DevKitC-1)
-      case 'esp32-c3':
-      case 'xiao-esp32-c3':
-      case 'aitewinrobot-esp32c3-supermini':
-        return 21;
-      default:
-        // esp32, esp32-devkit-c-v4, esp32-cam, wemos-lolin32-lite, …
-        return 1;
-    }
+    // The board's chip; a bridge built for a bare family name ('esp32-c6')
+    // answers for that family. Overlay kinds default to the classic ESP32.
+    const family =
+      ossEsp32Family(this.boardKind) ??
+      (isEsp32FamilyName(this.boardKind) ? this.boardKind : 'esp32');
+    return ESP32_FAMILY[family].uart0TxGpio;
   }
 
   /**
@@ -487,6 +493,7 @@ export class Esp32Bridge {
           // A clock chip's record says the tab's time as of this start.
           sensors: withHostClock(this._pendingSensors),
           wifi_enabled: this.wifiEnabled,
+          ...(this.firmwareKind ? { firmware_kind: this.firmwareKind } : {}),
         },
       });
     };
@@ -503,11 +510,18 @@ export class Esp32Bridge {
         case 'serial_output': {
           const text = (msg.data.data as string) ?? '';
           const uart = msg.data.uart as number | undefined;
+          // The worker's serial copy of a notice already shown above: not
+          // guest output, so no monitor echo, waveform or part feed.
+          if (!uart && this._pendingNoticeEchoes.delete(text)) break;
           // What the console shows can be narrower than what the wire carried:
           // a MicroPython upload filters its own protocol out (see below). The
           // waveform below still gets every byte — they really were on the pin.
           let shown = text;
-          if (this.onUartTxBytes) {
+          // USB-Serial-JTAG output (ESP32-C6, uart id 0x10, same id as the
+          // backend) is the board's main serial console but never crosses a
+          // pad: no UART TX waveform, no custom-chip byte feed, no scope trace.
+          const isUsj = uart === Esp32Bridge.USB_SERIAL_JTAG_UART;
+          if (this.onUartTxBytes && !isUsj) {
             const b64 = msg.data.b64;
             const raw =
               typeof b64 === 'string'
@@ -519,7 +533,7 @@ export class Esp32Bridge {
           // oscilloscope shows a real frame, matching how a real ESP32
           // drives the pin.  Falls back to UART0 when no uart index is
           // provided (which is the case for all current backend events).
-          if (this.onPinChangeWithTime) {
+          if (this.onPinChangeWithTime && !isUsj) {
             for (let i = 0; i < text.length; i++) {
               this.emitUartTxFrame(text.charCodeAt(i) & 0xff, uart ?? 0);
             }
@@ -530,6 +544,11 @@ export class Esp32Bridge {
           // also decides what the serial console gets to see: its own hundreds
           // of protocol exchanges stay out, the banner and the program's output
           // go through.
+          // On a C6 the MicroPython REPL is a dupterm: every byte arrives once
+          // on UART0 and once on the USJ. Only the console stream reaches the
+          // session and the monitor; the UART0 copy (and the ROM/bootloader
+          // text that precedes the app, UART0 only) is dropped there.
+          if (this.isMpyDuplicateStream(uart)) break;
           if (this._mpySession) {
             shown = this._mpySession.feed(text);
           }
@@ -667,8 +686,13 @@ export class Esp32Bridge {
           if (op === 0x00) {
             this.onSpiBatch?.(Uint8Array.of((event >> 8) & 0xff));
           } else if (op === 0x01) {
-            const csIdx = (event >> 9) & 0x3;
-            const level = (event >> 8) & 0x1;
+            // The worker decodes the index per chip (the C6 has CS0-CS5, the
+            // classic encoding only fits CS0-CS3) and sends it as `cs`/`level`;
+            // an older worker sends only the raw event.
+            const csIdx =
+              typeof msg.data.cs === 'number' ? (msg.data.cs as number) : (event >> 9) & 0x3;
+            const level =
+              typeof msg.data.level === 'number' ? (msg.data.level as number) & 0x1 : (event >> 8) & 0x1;
             // Level 0 is the ASSERTED state: every controller we model drives
             // its chip select low to select. This read `level === 1` until
             // F4, which was harmless only because nothing consumed the
@@ -680,6 +704,19 @@ export class Esp32Bridge {
         }
         case 'system': {
           const evt = msg.data.event as string;
+          // A capability notice from the worker (no C6 machine in the
+          // library, C6 without buses, no radio model): shown on the monitor
+          // whatever the console filter (a MicroPython run on a C6 drops
+          // UART0, where the worker's own copy of the line arrives).
+          if (evt === 'notice') {
+            const message = String(msg.data.message ?? '');
+            if (message) {
+              this._pendingNoticeEchoes.add(`[Velxio] ${message}\n`);
+              if (this.onSerialData) for (const ch of `[Velxio] ${message}\r\n`) this.onSerialData(ch, 0);
+              this.onNotice?.(String(msg.data.code ?? ''), message);
+            }
+            break;
+          }
           // Before the log line: a card write is a sector of base64 per event.
           if (evt === 'bus_blob') {
             const b64 = typeof msg.data.data === 'string' ? msg.data.data : '';
@@ -785,10 +822,17 @@ export class Esp32Bridge {
    * Load a compiled firmware (base64-encoded .bin) into the running ESP32.
    * If not yet connected, the firmware will be sent on next connect().
    */
-  loadFirmware(firmwareBase64: string): void {
+  loadFirmware(firmwareBase64: string, firmwareKind: string | null = null): void {
     this._pendingFirmware = firmwareBase64;
+    this.firmwareKind = firmwareKind;
     if (this._connected) {
-      this._send({ type: 'load_firmware', data: { firmware_b64: firmwareBase64 } });
+      this._send({
+        type: 'load_firmware',
+        data: {
+          firmware_b64: firmwareBase64,
+          ...(firmwareKind ? { firmware_kind: firmwareKind } : {}),
+        },
+      });
     }
   }
 
@@ -801,6 +845,52 @@ export class Esp32Bridge {
   sendSerialBytes(bytes: number[], uart = 0): void {
     if (bytes.length === 0) return;
     this._send({ type: 'esp32_serial_input', data: { bytes, uart } });
+  }
+
+  /**
+   * Input typed into the serial monitor. It goes to UART0 and, on a board
+   * whose console can be the USB-Serial-JTAG (the ESP32-C6, where `Serial`
+   * is HWCDC by default), to the USJ as well: which of the two the sketch
+   * reads depends on CDCOnBoot. Only the monitor does this. A peer board or
+   * a UART part wired to the RX pad calls `sendSerialBytes(bytes, 0)`, and
+   * that must not reach `Serial` over USB, so the backend never copies a
+   * uart-0 send to the USJ by itself.
+   *
+   * A MicroPython run on a USJ board uses the USJ console alone (see
+   * `consoleUart`): its REPL listens on both consoles, so a copy on each
+   * would type every character twice.
+   */
+  sendMonitorBytes(bytes: number[]): void {
+    if (this.micropythonMode && this.hasUsbSerialJtag()) {
+      this.sendSerialBytes(bytes, Esp32Bridge.USB_SERIAL_JTAG_UART);
+      return;
+    }
+    this.sendSerialBytes(bytes, 0);
+    if (this.hasUsbSerialJtag()) {
+      this.sendSerialBytes(bytes, Esp32Bridge.USB_SERIAL_JTAG_UART);
+    }
+  }
+
+  /**
+   * The console a MicroPython run talks on: the USJ on a C6 (what a XIAO C6
+   * user sees over USB), UART0 everywhere else.
+   */
+  private get consoleUart(): number {
+    return this.micropythonMode && this.hasUsbSerialJtag() ? Esp32Bridge.USB_SERIAL_JTAG_UART : 0;
+  }
+
+  /** True for the UART0 copy of a MicroPython REPL whose console is the USJ. */
+  private isMpyDuplicateStream(uart: number | undefined): boolean {
+    return this.consoleUart !== 0 && (uart ?? 0) !== this.consoleUart;
+  }
+
+  /** True when the emulated chip has a USB-Serial-JTAG console (the C6). */
+  hasUsbSerialJtag(): boolean {
+    try {
+      return ESP32_FAMILY[toQemuBoardType(this.boardKind)]?.hasUsbSerialJtag ?? false;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -881,8 +971,8 @@ export class Esp32Bridge {
    * number is translated at the one place it leaves the tab.
    */
   private workerAdcSlot(channel: number): number {
-    if (toQemuBoardType(this.boardKind) !== 'esp32') return channel; // the S3 stub takes 10-19 as is
-    return channel >= 10 ? 8 + (channel - 10) : channel;
+    const spec = ESP32_FAMILY[toQemuBoardType(this.boardKind)];
+    return spec ? spec.workerAdcSlot(channel) : channel;
   }
 
   /** Set an ADC channel voltage (millivolts, 0–3300) */
@@ -985,8 +1075,14 @@ export class Esp32Bridge {
    * overlay's delegating bridge forwards every `on*` field to the bridge it
    * builds per Run, so the question reaches the one that opens the socket.
    */
-  onBusMapRequest: (() => { i2c?: unknown[]; uart?: unknown[]; pulls?: unknown[] } | null) | null =
-    null;
+  onBusMapRequest:
+    | (() => {
+        i2c?: unknown[];
+        uart?: unknown[];
+        pulls?: unknown[];
+        board_nets?: number[][];
+      } | null)
+    | null = null;
 
   /** The last map, replayed after a reconnect: the worker starts empty. */
   private _busMap: unknown[] = [];
@@ -999,6 +1095,21 @@ export class Esp32Bridge {
 
   /** The last pulls half, or null when none was ever given. */
   private _busMapPulls: unknown[] | null = null;
+
+  /** The last same-board nets, or null when none was ever given. */
+  private _boardNets: number[][] | null = null;
+
+  /**
+   * The wires that join pads of this board and nothing else, as GPIO lists
+   * (simulation/sameBoardNets.ts). The worker relays them itself, in guest
+   * time: a jumper from D0 to D1 is seen by the guest's next digitalRead, and
+   * a UART TX jumpered to an RX pad feeds that UART. The Interconnect stops
+   * relaying those wires. Sent when the nets changed; replayed at start.
+   */
+  sendBoardNets(nets: number[][]): void {
+    this._boardNets = nets.map((n) => [...n]);
+    if (this._connected) this._send({ type: 'esp32_bus_map', data: { board_nets: this._boardNets } });
+  }
 
   /**
    * The module pulls on the board's pins alone (buses/remotePulls.ts): which
@@ -1018,12 +1129,14 @@ export class Esp32Bridge {
     i2c?: unknown[];
     uart?: unknown[];
     pulls?: unknown[];
+    board_nets?: number[][];
   } {
     try {
       const fresh = this.onBusMapRequest?.();
       if (fresh?.i2c) this._busMapI2c = fresh.i2c;
       if (fresh?.uart) this._busMapUart = fresh.uart;
       if (fresh?.pulls) this._busMapPulls = fresh.pulls;
+      if (fresh?.board_nets) this._boardNets = fresh.board_nets;
     } catch (e) {
       console.warn(`[Esp32Bridge:${this.boardId}] the I2C and UART maps could not be built`, e);
     }
@@ -1032,6 +1145,7 @@ export class Esp32Bridge {
       ...(this._busMapI2c ? { i2c: this._busMapI2c } : {}),
       ...(this._busMapUart ? { uart: this._busMapUart } : {}),
       ...(this._busMapPulls ? { pulls: this._busMapPulls } : {}),
+      ...(this._boardNets ? { board_nets: this._boardNets } : {}),
     };
   }
 
@@ -1145,7 +1259,7 @@ export class Esp32Bridge {
     this._mpySession?.dispose();
     this._mpySession = this._pendingMicroPythonProgram
       ? new MicroPythonSession(
-          (bytes) => this.sendSerialBytes(bytes),
+          (bytes) => this.sendSerialBytes(bytes, this.consoleUart),
           this._pendingMicroPythonProgram,
           {
             tag: `Esp32Bridge:${this.boardId}`,
@@ -1156,7 +1270,7 @@ export class Esp32Bridge {
             pokeDelayMs: 800,
             stageDelayMs: 200,
             onNotice: (line) => {
-              for (const ch of line) this.onSerialData?.(ch, 0);
+              for (const ch of line) this.onSerialData?.(ch, this.consoleUart);
             },
           },
         )

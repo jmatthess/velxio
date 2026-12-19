@@ -514,6 +514,26 @@ function collectNode(
 }
 
 /**
+ * The component pins on the node of (componentId, pinName): every pin the
+ * wires and breadboard strips join to it without crossing a component. Used to
+ * find what drives a pin that no board pin reaches (a WS2812 DIN wired to the
+ * DOUT of the pixel before it). Collection stops at the first driven board pad,
+ * so on a node that reaches a GPIO the list may be partial: ask traceDetailed
+ * first.
+ */
+export function nodePins(
+  state: TraceState,
+  componentId: string,
+  pinName: string,
+): Array<{ componentId: string; pinName: string; metadataId?: string }> {
+  return collectNode(state, componentId, pinName, new Map(), 0, undefined).pins.map((p) => ({
+    componentId: p.componentId,
+    pinName: p.pinName,
+    metadataId: p.comp?.metadataId,
+  }));
+}
+
+/**
  * The board GPIO owning this component pin, or null when the walk reached a
  * supply pad, a custom-chip net, or nothing at all. This is the shape a caller
  * that wants to talk to REAL hardware wants: a rail and a synthetic chip pin

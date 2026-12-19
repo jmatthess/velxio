@@ -1,9 +1,12 @@
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -13,6 +16,7 @@ from fastapi.responses import JSONResponse
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, field_validator, model_validator
 
+from app.core.request_guard import JSON_WRITE, TRUSTED
 from app.core.hooks import (
     compile_admission,
     scope_fingerprint,
@@ -28,6 +32,8 @@ from app.services import build_queue
 from app.services import espidf_compiler as espidf_compiler_module
 from app.services.arduino_cli import ArduinoCLIService
 from app.services.espidf_compiler import espidf_compiler
+from app.services import rust_compiler as rust_compiler_module
+from app.services.rust_compiler import RUST_TEMPLATE_VERSION, rust_compiler
 
 logger = logging.getLogger(__name__)
 
@@ -102,10 +108,14 @@ def _toolchain_epoch() -> str:
     cache kept its stale image forever — measured when turning FatFs long
     names on reached only sketches nobody had compiled before (2026-09-06).
     Hash that tree too, path and bytes, in a stable order.
+
+    The Rust lane adds its module and RUST_TEMPLATE_VERSION (bumped when the
+    seed template or the build recipe changes what a request builds to).
     """
     h = hashlib.sha256()
     here = Path(__file__).resolve().parents[2] / "services"
-    for name in ("espidf_compiler.py", "arduino_cli.py"):
+    h.update(f"rust-template:{RUST_TEMPLATE_VERSION}|".encode())
+    for name in ("espidf_compiler.py", "arduino_cli.py", "rust_compiler.py"):
         try:
             h.update((here / name).read_bytes())
         except OSError:
@@ -302,17 +312,25 @@ _EMA_ALPHA = 0.3
 _DURATION_EMA: dict[str, float] = {}
 
 
-def _estimate_key(lane: str, board_fqbn: str) -> str:
-    return f"{lane}:{_build_identity(board_fqbn)}"
+def _estimate_key(lane: str, board_fqbn: str, language: str | None = None) -> str:
+    # A Rust build of an esp32c3 board has nothing in common with an ESP-IDF
+    # one of the same board (seconds warm vs minutes cold), so a non-default
+    # language keys its own estimate. 'arduino' / None keep the old key.
+    base = f"{lane}:{_build_identity(board_fqbn)}"
+    if language and language != "arduino":
+        return f"{base}:{language}"
+    return base
 
 
-def _estimated_seconds(lane: str, board_fqbn: str) -> float:
+def _estimated_seconds(lane: str, board_fqbn: str, language: str | None = None) -> float:
     return _DURATION_EMA.get(
-        _estimate_key(lane, board_fqbn), _SEED_ESTIMATE_S.get(lane, 60.0)
+        _estimate_key(lane, board_fqbn, language), _SEED_ESTIMATE_S.get(lane, 60.0)
     )
 
 
-def _record_duration(lane: str, board_fqbn: str, seconds: float) -> None:
+def _record_duration(
+    lane: str, board_fqbn: str, seconds: float, language: str | None = None
+) -> None:
     """Fold one completed build's wall time into the running estimate.
 
     Only the BUILD is measured — queue time is excluded by the caller, or a
@@ -321,7 +339,7 @@ def _record_duration(lane: str, board_fqbn: str, seconds: float) -> None:
     """
     if seconds <= 0 or seconds > 3600:
         return
-    key = _estimate_key(lane, board_fqbn)
+    key = _estimate_key(lane, board_fqbn, language)
     prev = _DURATION_EMA.get(key)
     _DURATION_EMA[key] = seconds if prev is None else (
         _EMA_ALPHA * seconds + (1 - _EMA_ALPHA) * prev
@@ -449,6 +467,7 @@ def _job_key(
     language: str | None = None,
     custom_wifi_ssids: list[str] | None = None,
     scope_fingerprint: str | None = None,
+    rust_chip: str | None = None,
 ) -> str:
     """Stable content hash of (files, board, options, spiffs, libraries, owner)
     used as the deduplication key.
@@ -527,6 +546,11 @@ def _job_key(
         # omitted) keeps the historical key.
         h.update(b"lang:")
         h.update(language.encode())
+        h.update(b"\0")
+    if rust_chip:
+        # The same Rust sources build a C3 or a C6 image.
+        h.update(b"rust-chip:")
+        h.update(rust_chip.encode())
         h.update(b"\0")
     return h.hexdigest()
 
@@ -632,6 +656,10 @@ class CompileRequest(BaseModel):
     # the arduino-esp32 component is left out of the build entirely. None /
     # 'arduino' = classic Arduino sketch compile. ESP32 boards only.
     language: str | None = None
+    # Rust mode only (language='rust'): build for this chip instead of the
+    # board's ('esp32c3' | 'esp32c6'), e.g. a C6 image to download from a
+    # C3 canvas board. None = the board's chip.
+    rust_chip: str | None = None
     # Who triggered this compile: None/'user' = manual UI action,
     # 'agent' = the AI assistant's compile_sketch tool. Metrics overlays
     # use it to keep agent activity distinguishable from the user's own.
@@ -674,6 +702,19 @@ class CompileResponse(BaseModel):
     # core_install_failed is the build server's problem and rewriting the
     # sketch cannot fix it.
     error_kind: str | None = None
+    # Rust lane only: one entry per rustc error / warning at its primary span
+    # ({file, line, col, end_line, end_col, level, code, message}; see
+    # docs/rust-compile-contract.md). The editor draws its markers from this
+    # instead of parsing rustc text. None from the other lanes.
+    diagnostics: list[dict] | None = None
+    # What built the program: 'rust' from the Rust lane, None from the others.
+    # The frontend passes it to the QEMU worker with the firmware, which times
+    # a Rust esp-hal image differently (esp32_worker.icount_shift_for_run).
+    firmware_kind: str | None = None
+    # Rust lane only: the Cargo.lock cargo wrote, when it differs from the one
+    # the request sent (the user added a crate). The editor stores it as the
+    # project's Cargo.lock so the next build is --locked again.
+    cargo_lock: str | None = None
 
     @model_validator(mode="after")
     def _classify(self) -> "CompileResponse":
@@ -814,7 +855,7 @@ async def _admit_compile(
                 "file_count": len(files),
                 "refused": True,
                 "http_status": status,
-                "initiated_by": request.initiated_by,
+                "initiated_by": request.initiated_by, "language": request.language or "arduino",
                 "board_kind": request.board_kind,
                 "example_id": request.example_id,
                 **{k: v for k, v in refuse.items() if k not in ("success", "error", "stderr")},
@@ -919,6 +960,40 @@ async def _run_compile(
             stdout="",
             stderr="",
             error="ESP-IDF toolchain is not available on this server.",
+        )
+
+    if request.language == "rust":
+        # Ahead of the ESP-IDF branch, which would otherwise take every
+        # esp32: FQBN. Availability (VELXIO_RUST_ENABLE, cargo, espflash) and
+        # the chip are checked by the compiler, which names what is missing.
+        if not request.board_fqbn.startswith("esp32:"):
+            return CompileResponse(
+                success=False,
+                stdout="",
+                stderr="",
+                error="Rust mode is only supported on ESP32-C3 / ESP32-C6 boards.",
+                error_kind="compile_error",
+                diagnostics=[],
+            )
+        logger.info(f"[compile] Using cargo for {request.board_fqbn} (Rust mode)")
+        result = await rust_compiler.compile(
+            files, request.board_fqbn,
+            rust_chip=request.rust_chip,
+            progress_callback=progress_callback,
+            cpu_nice=cpu_nice,
+        )
+        return CompileResponse(
+            success=result["success"],
+            binary_content=result.get("binary_content"),
+            binary_type=result.get("binary_type"),
+            has_wifi=False,
+            stdout=result.get("stdout", ""),
+            stderr=result.get("stderr", ""),
+            error=result.get("error"),
+            error_kind=result.get("error_kind"),
+            diagnostics=result.get("diagnostics") or [],
+            firmware_kind="rust" if result["success"] else None,
+            cargo_lock=result.get("cargo_lock"),
         )
 
     # One report per compile: never inherit the previous job's.
@@ -1068,24 +1143,27 @@ async def _compile_job(
     started_at = job["started_at"]
     job_key = job.get("key")
 
-    # Live stdout buffer — written from a worker thread (espidf_compiler
-    # drain threads). dict[str].update with a single str assignment is GIL-
-    # protected so we don't need an explicit lock; the polling endpoint
-    # reads the same field.
+    # Live stdout buffer — written from worker threads (the compilers' drain
+    # threads, one per pipe). The append is a read-modify-write, so two
+    # threads calling at once (the Rust lane streams stdout AND stderr) would
+    # drop one line without the lock. The polling endpoint only reads the
+    # field, and a single str assignment is atomic under the GIL.
     COMPILE_JOBS[job_id]["stdout_buffer"] = ""
+    buffer_lock = threading.Lock()
 
     def on_progress_line(line: str) -> None:
         # Cap buffer at 256 KB so a runaway build can't OOM the process.
         # Keep the tail (most recent output) — that's what the user wants
         # to see anyway.
-        current = COMPILE_JOBS.get(job_id)
-        if current is None:
-            return
-        new = (current.get("stdout_buffer", "") or "") + line
-        if len(new) > 262_144:
-            new = new[-262_144:]
-        current["stdout_buffer"] = new
-        _scan_progress(line, current)
+        with buffer_lock:
+            current = COMPILE_JOBS.get(job_id)
+            if current is None:
+                return
+            new = (current.get("stdout_buffer", "") or "") + line
+            if len(new) > 262_144:
+                new = new[-262_144:]
+            current["stdout_buffer"] = new
+            _scan_progress(line, current)
 
     heavy = _is_heavy_compile(request.board_fqbn)
     lane_name = "heavy" if heavy else "light"
@@ -1121,7 +1199,7 @@ async def _compile_job(
             # render as already half-finished the instant it starts.
             COMPILE_JOBS[job_id]["run_started_at"] = time.time()
             COMPILE_JOBS[job_id]["estimate_s"] = _estimated_seconds(
-                lane_name, request.board_fqbn
+                lane_name, request.board_fqbn, request.language
             )
             build_started = time.monotonic()
             scope_retry_allowed.set(retry_allowed)
@@ -1132,7 +1210,8 @@ async def _compile_job(
             compiler_timing = dict(espidf_compiler_module.build_timing.get() or {})
         if response.success:
             _record_duration(
-                lane_name, request.board_fqbn, time.monotonic() - build_started
+                lane_name, request.board_fqbn, time.monotonic() - build_started,
+                request.language,
             )
         COMPILE_JOBS[job_id] = {
             **_job_display_fields(job_id),
@@ -1164,7 +1243,7 @@ async def _compile_job(
                 "file_count": len(files),
                 "has_wifi": response.has_wifi,
                 "async": True,
-                "initiated_by": request.initiated_by,
+                "initiated_by": request.initiated_by, "language": request.language or "arduino",
                 "board_kind": request.board_kind,
                 "example_id": request.example_id,
                 "gallery": gallery,
@@ -1217,11 +1296,11 @@ async def _compile_job(
             success=False,
             duration_ms=int((time.monotonic() - started) * 1000),
             error_kind="exception",
-            extra={"file_count": len(files), "exception": str(exc)[:200], "async": True, "initiated_by": request.initiated_by, "board_kind": request.board_kind, "example_id": request.example_id},
+            extra={"file_count": len(files), "exception": str(exc)[:200], "async": True, "initiated_by": request.initiated_by, "language": request.language or "arduino", "board_kind": request.board_kind, "example_id": request.example_id},
         )
 
 
-@router.post("/", response_model=CompileResponse)
+@router.post("/", response_model=CompileResponse, dependencies=JSON_WRITE)
 async def compile_sketch(
     request: CompileRequest,
     http_request: Request,
@@ -1294,7 +1373,7 @@ async def compile_sketch(
             success=False,
             duration_ms=int((time.monotonic() - started) * 1000),
             error_kind="exception",
-            extra={"file_count": len(files), "exception": str(e)[:200], "initiated_by": request.initiated_by, "board_kind": request.board_kind, "example_id": request.example_id},
+            extra={"file_count": len(files), "exception": str(e)[:200], "initiated_by": request.initiated_by, "language": request.language or "arduino", "board_kind": request.board_kind, "example_id": request.example_id},
             request=http_request,
         )
         raise HTTPException(status_code=500, detail=str(e))
@@ -1310,7 +1389,7 @@ async def compile_sketch(
         extra={
             "file_count": len(files),
             "has_wifi": response.has_wifi,
-            "initiated_by": request.initiated_by,
+            "initiated_by": request.initiated_by, "language": request.language or "arduino",
                 "board_kind": request.board_kind,
                 "example_id": request.example_id,
             "partition_scheme": (request.board_options or {}).get("partitionScheme"),
@@ -1369,7 +1448,7 @@ class CompileStatusResponse(BaseModel):
     priority: bool = False
 
 
-@router.post("/start", response_model=CompileStartResponse)
+@router.post("/start", response_model=CompileStartResponse, dependencies=JSON_WRITE)
 async def compile_start(
     request: CompileRequest,
     http_request: Request,
@@ -1427,6 +1506,7 @@ async def compile_start(
         language=request.language,
         custom_wifi_ssids=request.custom_wifi_ssids,
         scope_fingerprint=fingerprint,
+        rust_chip=request.rust_chip if request.language == "rust" else None,
     )
     existing_id = JOB_BY_KEY.get(key)
     if existing_id is not None:
@@ -1459,7 +1539,11 @@ async def compile_start(
         _CACHE_BYPASS_TOKEN
         and http_request.headers.get("x-velxio-cache-bypass", "") == _CACHE_BYPASS_TOKEN
     )
-    cached = None if bypass_cache else _artifact_load(key)
+    # A Rust image cached while the lane was enabled must not be handed out
+    # once it is off (VELXIO_RUST_ENABLE unset, or the toolchain gone): the
+    # build then reports "disabled" like any other Rust compile.
+    rust_lane_off = request.language == "rust" and not rust_compiler.available
+    cached = None if (bypass_cache or rust_lane_off) else _artifact_load(key)
     if cached is not None:
         job_id = uuid.uuid4().hex
         now = time.time()
@@ -1487,7 +1571,7 @@ async def compile_start(
                 "file_count": len(files),
                 "async": True,
                 "cached": True,
-                "initiated_by": request.initiated_by,
+                "initiated_by": request.initiated_by, "language": request.language or "arduino",
                 "board_kind": request.board_kind,
                 "example_id": request.example_id,
                 "gallery": gallery,
@@ -1528,7 +1612,7 @@ async def compile_start(
     return CompileStartResponse(job_id=job_id)
 
 
-@router.get("/status/{job_id}", response_model=CompileStatusResponse)
+@router.get("/status/{job_id}", response_model=CompileStatusResponse, dependencies=TRUSTED)
 async def compile_status(job_id: str):
     """Poll the status of an async compile job submitted via /compile/start.
 
@@ -1566,12 +1650,109 @@ async def compile_status(job_id: str):
     )
 
 
+class ElfToImageRequest(BaseModel):
+    # base64 of an ESP32-C3 / C6 ELF (what `cargo build` leaves in target/).
+    elf_base64: str
+    # 'esp32c3' | 'esp32c6'. Omitted: derived from board_fqbn, else esp32c3.
+    chip: str | None = None
+    board_fqbn: str | None = None
+
+
+class ElfToImageResponse(BaseModel):
+    success: bool
+    binary_content: str | None = None
+    binary_type: str | None = None
+    chip: str | None = None
+    size: int | None = None
+    stdout: str = ""
+    stderr: str = ""
+    error: str | None = None
+
+
+# base64 of the 16 MB ELF cap, plus slack for line breaks.
+_MAX_ELF_B64_CHARS = (rust_compiler_module.MAX_ELF_BYTES * 4) // 3 + 4096
+
+# elf-to-image is not behind VELXIO_RUST_ENABLE: that flag exists because a
+# cargo build runs the project's build.rs and proc-macros as root, and this
+# endpoint runs none of the user's code — only espflash parsing an ELF. It
+# does cost CPU, memory (a 16 MB body + a temp copy) and disk, though, and it
+# is outside the compile queue, so it gets its own small bound: at most two
+# conversions at once, a request waits at most this long for a slot (then
+# 503), and espflash itself is killed after ESPFLASH_TIMEOUT_S.
+_ELF_TO_IMAGE_CONCURRENCY = 2
+_ELF_TO_IMAGE_WAIT_S = 30.0
+_elf_to_image_slots: asyncio.Semaphore | None = None
+
+
+def _elf_slots() -> asyncio.Semaphore:
+    global _elf_to_image_slots
+    if _elf_to_image_slots is None:
+        _elf_to_image_slots = asyncio.Semaphore(_ELF_TO_IMAGE_CONCURRENCY)
+    return _elf_to_image_slots
+
+
+@router.post("/elf-to-image", response_model=ElfToImageResponse, dependencies=JSON_WRITE)
+async def elf_to_image(request: ElfToImageRequest):
+    """Turn an uploaded ESP32-C3/C6/S3 ELF into a merged flash image.
+
+    The Wokwi-style local workflow: build with cargo yourself, load the ELF.
+    `espflash save-image --merge` adds the bootloader and partition table the
+    way a Velxio Rust build does, so the result boots in the emulator (a
+    flattened ELF does not). Only espflash runs; no user code is executed,
+    which is why it works without VELXIO_RUST_ENABLE (see the bound above).
+    """
+    if len(request.elf_base64) > _MAX_ELF_B64_CHARS:
+        raise HTTPException(status_code=413, detail="ELF is larger than 16 MB")
+    try:
+        data = base64.b64decode(request.elf_base64, validate=False)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=422, detail="elf_base64 is not valid base64")
+    if len(data) > rust_compiler_module.MAX_ELF_BYTES:
+        raise HTTPException(status_code=413, detail="ELF is larger than 16 MB")
+    problem = rust_compiler_module.check_esp_elf(data)
+    if problem:
+        raise HTTPException(status_code=422, detail=problem)
+
+    chip = (request.chip or "").strip().lower() or None
+    if chip is None and request.board_fqbn:
+        chip = rust_compiler_module.chip_for_board(request.board_fqbn)
+    if chip is None:
+        # The old default, for RISC-V ELFs only: an Xtensa ELF names its chip.
+        if rust_compiler_module.elf_machine(data) != 243:
+            raise HTTPException(
+                status_code=422,
+                detail="an Xtensa ELF needs chip (esp32s3) or an ESP32-S3 board_fqbn",
+            )
+        chip = "esp32c3"
+    if chip not in rust_compiler_module.RUST_CHIPS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"chip {chip!r} is not supported; use esp32c3, esp32c6 or esp32s3",
+        )
+    problem = rust_compiler_module.check_esp_elf(data, chip)
+    if problem:
+        raise HTTPException(status_code=422, detail=problem)
+    slots = _elf_slots()
+    try:
+        await asyncio.wait_for(slots.acquire(), timeout=_ELF_TO_IMAGE_WAIT_S)
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=503, detail="ELF conversion is busy; try again shortly")
+    try:
+        result = await rust_compiler_module.elf_to_image(data, chip)
+    finally:
+        slots.release()
+    if result.get("unavailable"):
+        raise HTTPException(status_code=503, detail=result["error"])
+    result.pop("unavailable", None)
+    return ElfToImageResponse(**result)
+
+
 @router.get("/setup-status")
 async def setup_status():
     return await arduino_cli.get_setup_status()
 
 
-@router.post("/ensure-core")
+@router.post("/ensure-core", dependencies=JSON_WRITE)
 async def ensure_core(request: CompileRequest):
     fqbn = request.board_fqbn
     result = await arduino_cli.ensure_core_for_board(fqbn)

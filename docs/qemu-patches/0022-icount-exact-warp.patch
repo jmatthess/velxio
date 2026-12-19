@@ -1,0 +1,92 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From aacbc646aa832f88d79a2e5495efb08fc14e1291 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Fri, 13 Nov 2026 02:29:33 +0000
+Subject: [PATCH 22/33] accel/tcg/icount: optional exact warp to the next virtual
+ timer
+
+With -icount and sleep on, when every vCPU sleeps QEMU_CLOCK_VIRTUAL is
+moved forward by the host time that passed (icount_warp_rt), and the host
+timer behind it fires late by the host's scheduling latency, so the warp
+overshoots the deadline that ended the sleep and every device callback runs
+that much late in virtual time (20-35 us, sometimes hundreds, measured on
+the C6 timer group).
+
+A new global, icount_warp_exact (default false: every machine that does not
+set it, and the Xtensa library, keep QEMU's behaviour), caps the warp at the
+earliest pending QEMU_CLOCK_VIRTUAL timer, so its callback runs at its
+deadline. Real-time pacing is kept: the virtual clock just does not
+overshoot (it may fall behind the host by the latency, as before the warp
+it never ran ahead of it). The esp32c6-picsimlab machine sets it.
+---
+ accel/tcg/icount-common.c   | 17 +++++++++++++++++
+ include/sysemu/cpu-timers.h |  2 ++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/accel/tcg/icount-common.c b/accel/tcg/icount-common.c
+index 30bf850..ca093c8 100644
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -245,6 +245,10 @@ static void icount_warp_rt(void)
+         return;
+     }
+ 
++    /* Time left until the earliest virtual timer (icount_warp_exact) */
++    int64_t max_warp = icount_warp_exact ?
++        qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL, ~QEMU_TIMER_ATTR_EXTERNAL) : -1;
++
+     seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                        &timers_state.vm_clock_lock);
+     if (runstate_is_running()) {
+@@ -267,6 +271,9 @@ static void icount_warp_rt(void)
+             }
+             warp_delta = MIN(warp_delta, delta);
+         }
++        if (max_warp >= 0) {
++            warp_delta = MIN(warp_delta, max_warp);
++        }
+         qatomic_set_i64(&timers_state.qemu_icount_bias,
+                         timers_state.qemu_icount_bias + warp_delta);
+     }
+@@ -279,6 +286,16 @@ static void icount_warp_rt(void)
+     }
+ }
+ 
++/*
++ * Velxio local patch: when set (by a machine; default off, so every other
++ * user keeps QEMU's behaviour), a warp of QEMU_CLOCK_VIRTUAL while the vCPUs
++ * sleep stops at the earliest pending virtual timer instead of running on by
++ * the host's timer latency: the device callback then runs at its deadline,
++ * not tens of microseconds after it. Real-time pacing is kept; the virtual
++ * clock just does not overshoot.
++ */
++bool icount_warp_exact;
++
+ static void icount_timer_cb(void *opaque)
+ {
+     /*
+diff --git a/include/sysemu/cpu-timers.h b/include/sysemu/cpu-timers.h
+index 7bfa960..f8c0ea1 100644
+--- a/include/sysemu/cpu-timers.h
++++ b/include/sysemu/cpu-timers.h
+@@ -55,6 +55,8 @@ int64_t icount_get(void);
+  * runtime in adaptive mode.
+  */
+ int64_t icount_to_ns(int64_t icount);
++/* Velxio local patch: a sleeping-vCPU warp stops at the next virtual timer */
++extern bool icount_warp_exact;
+ 
+ /**
+  * icount_configure: configure the icount options, including "shift"
+-- 
+2.34.1
+

@@ -8,6 +8,7 @@
 
 import { get as idbGet, set as idbSet } from 'idb-keyval';
 import type { BoardKind } from '../types/board';
+import { ESP32_FAMILY, ossEsp32Family, type Esp32Family } from '../types/esp32Chips';
 
 interface FirmwareConfig {
   remote: string;
@@ -26,6 +27,14 @@ const FIRMWARE_MAP: Record<string, FirmwareConfig> = {
     cacheKey: 'micropython-esp32s3-v1.28.0',
     fallback: '/firmware/micropython-esp32s3.bin',
   },
+  // The XIAO ESP32-C6 runs the bundled build only: it is the one the QEMU
+  // machine is validated against (flash layout, USJ console), so there is no
+  // micropython.org download for it.
+  'esp32-c6': {
+    remote: '/firmware/micropython-esp32c6.bin',
+    cacheKey: 'micropython-esp32c6-bundled-v1',
+    fallback: '/firmware/micropython-esp32c6.bin',
+  },
   'esp32-c3': {
     remote: 'https://micropython.org/resources/firmware/ESP32_GENERIC_C3-20260406-v1.28.0.bin',
     cacheKey: 'micropython-esp32c3-v1.28.0',
@@ -33,23 +42,9 @@ const FIRMWARE_MAP: Record<string, FirmwareConfig> = {
   },
 };
 
-/** Map any ESP32-family board kind to firmware variant key */
-export function toFirmwareVariant(boardKind: BoardKind): 'esp32' | 'esp32-s3' | 'esp32-c3' {
-  if (
-    boardKind === 'esp32-s3' ||
-    boardKind === 'xiao-esp32-s3' ||
-    boardKind === 'arduino-nano-esp32'
-  ) {
-    return 'esp32-s3';
-  }
-  if (
-    boardKind === 'esp32-c3' ||
-    boardKind === 'xiao-esp32-c3' ||
-    boardKind === 'aitewinrobot-esp32c3-supermini'
-  ) {
-    return 'esp32-c3';
-  }
-  return 'esp32';
+/** Map any ESP32-family board kind to firmware variant key (ESP32_FAMILY). */
+export function toFirmwareVariant(boardKind: BoardKind): Esp32Family {
+  return ESP32_FAMILY[ossEsp32Family(boardKind) ?? 'esp32'].firmwareVariant;
 }
 
 /**

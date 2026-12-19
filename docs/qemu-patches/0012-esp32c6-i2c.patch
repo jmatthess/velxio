@@ -1,0 +1,95 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From ede064941fef50ef79477b7887d695a68b8535b9 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Thu, 12 Nov 2026 17:48:02 +0000
+Subject: [PATCH 12/33] hw/riscv/esp32c6_picsimlab: I2C_EXT0 with the host I2C shim
+
+I2C_EXT0 at 0x60004000 on interrupt source 50: the ESP32 I2C model
+(hw/i2c/esp32_i2c.c, unchanged) with I2C_MODEL_ESP32C3, whose register map
+and command opcodes the C6 HP I2C shares (COMD 0x58, opcodes WRITE 1 STOP 2
+READ 3 END 4 RSTART 6, STATUS RXFIFO_CNT at bit 8). A picsimlab_i2c slave on
+its bus answers every address no other slave claims through
+picsimlab_i2c_event(0, addr, event), the C3 event shape. Realized on the
+system bus, so a machine reset resets it.
+
+Arduino-ESP32 3.x Wire (the IDF 5.5 i2c_master driver) on the XIAO C6
+(SDA GPIO22, SCL GPIO23): a bus scan finds only the host BMP280 at 0x76,
+the chip id reads 0x58 through a repeated start, a 24-byte burst read
+returns the calibration block, and a write to an absent 0x3C fails with the
+same error the C3 reports. The LP_I2C is not modelled.
+---
+ hw/riscv/esp32c6_picsimlab.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 0828300..5513bc1 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -51,6 +51,7 @@
+ #include "hw/misc/esp32c3_iomux.h"
+ #include "hw/misc/esp32c3_saradc.h"
+ #include "hw/misc/esp32c6_ledc.h"
++#include "hw/i2c/esp32_i2c.h"
+ #include "hw/misc/unimp.h"
+ #include "hw/char/esp32c6_uart.h"
+ #include "hw/gpio/esp32c6_gpio.h"
+@@ -81,6 +82,8 @@
+ #define C6_ETS_APB_ADC_INTR_SOURCE  60
+ #define DR_REG_LEDC_BASE            0x60007000
+ #define C6_ETS_LEDC_INTR_SOURCE     45
++#define DR_REG_I2C_EXT0_BASE        0x60004000
++#define C6_ETS_I2C_EXT0_INTR_SOURCE 50
+ #define ESP32C6_GPIO_COUNT          31
+ 
+ /* Capability marker for the host: this library has the esp32c6-picsimlab
+@@ -103,6 +106,7 @@ struct Esp32C6PicsimlabState {
+     Esp32C3IomuxState iomux;
+     Esp32c3SarAdcState saradc;
+     Esp32C6LEDCState ledc;
++    Esp32I2CState i2c;
+     ESP32C6CacheState cache;
+     ESP32C6EfuseState efuse;
+     ESP32C6ClockState clock;
+@@ -469,6 +473,9 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+     object_initialize_child(OBJECT(machine), "iomux", &ms->iomux, TYPE_ESP32C3_IOMUX);
+     object_initialize_child(OBJECT(machine), "saradc", &ms->saradc, TYPE_ESP32C3_SARADC);
+     object_initialize_child(OBJECT(machine), "ledc", &ms->ledc, TYPE_ESP32C6_LEDC);
++    object_initialize_child(OBJECT(machine), "i2c0", &ms->i2c, TYPE_ESP32_I2C);
++    /* I2C_EXT0 has the C3 register map and command opcodes */
++    ms->i2c.model = I2C_MODEL_ESP32C3;
+     object_initialize_child(OBJECT(machine), "extmem", &ms->cache, TYPE_ESP32C6_CACHE);
+     object_initialize_child(OBJECT(machine), "efuse", &ms->efuse, TYPE_ESP32C6_EFUSE);
+     object_initialize_child(OBJECT(machine), "clock", &ms->clock, TYPE_ESP32C6_CLOCK);
+@@ -590,6 +597,20 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+                            qdev_get_gpio_in(intmatrix_dev, C6_ETS_LEDC_INTR_SOURCE));
+     }
+ 
++    /* I2C_EXT0 (HP I2C): the ESP32 I2C model with the C3 layout, and the host
++     * shim (picsimlab_i2c, id 0) answering every address no other slave
++     * claims: picsimlab_i2c_event(0, addr, event) as on the C3. The C6's
++     * LP_I2C is not modelled. */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ms->i2c), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->i2c), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_I2C_EXT0_BASE, mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->i2c), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_I2C_EXT0_INTR_SOURCE));
++        I2CBus *i2c_bus = I2C_BUS(qdev_get_child_bus(DEVICE(&ms->i2c), "i2c"));
++        i2c_slave_create_simple(i2c_bus, "picsimlab_i2c", 0x00);
++    }
++
+     /* Cache (EXTMEM) */
+     {
+         if (blk) {
+-- 
+2.34.1
+

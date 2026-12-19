@@ -22,6 +22,7 @@ export const WORKER_I2C_MODELS: ReadonlySet<string> = new Set([
   'bmp280',
   'ds1307',
   'ds3231',
+  'max17048',
   'ssd1306',
   'pcf8574',
   'i2c-write-sink',

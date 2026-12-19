@@ -1,0 +1,156 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From f8ecbb269d37db6d347d726b760077bf0abb5103 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Thu, 12 Nov 2026 23:37:58 +0000
+Subject: [PATCH 16/33] hw/char/esp32c6_uart: C6 CONF1 / TOUT_CONF / FIFO-reset
+ layout
+
+The C6 UART (Espressif's esp32c6_uart.c, a C3 UART subclass) decoded CONF1
+and MEM_CONF by the C3 layout. On the C6 (ESP-IDF v5.5 soc/esp32c6 uart_reg.h)
+CONF1 (0x24) holds only RXFIFO_FULL_THRHD [7:0] and TXFIFO_EMPTY_THRHD
+[15:8]; the RX timeout enable and threshold (bit times) are in
+TOUT_CONF_SYNC (0x64): RX_TOUT_EN bit 0, RX_TOUT_THRHD [11:2]; MEM_CONF
+(0x60) has no timeout field; RXFIFO_RST / TXFIFO_RST are CONF0 bits 22/23.
+Read the C3 way, CONF1's CLK_EN (bit 21) became RX_TOUT_EN, the thresholds
+took the wrong bits and MEM_CONF overwrote the timeout threshold, so a
+burst shorter than the 120-byte full threshold Arduino and IDF program
+never raised RXFIFO_TOUT and the driver never read it: Serial1 (UART1)
+received nothing from the host or a loopback.
+
+The C6 class now wraps the C3 layer's register access (the ESP32 UART
+class's uart_write / uart_read, overridden in class_init) for those four
+registers and passes everything else through. The C3 machine is untouched.
+
+Arduino-ESP32 3.x on the XIAO C6: Serial1 on RX=D7 / TX=D6 now receives
+bytes the host sends to uart 1, and the hardware loopback self-test's
+uart1_loopback (D6 -> D7, 26 bytes in 200 ms) passes, as on the real board.
+---
+ hw/char/esp32c6_uart.c         | 74 ++++++++++++++++++++++++++++++++++
+ include/hw/char/esp32c6_uart.h | 10 +++++
+ 2 files changed, 84 insertions(+)
+
+diff --git a/hw/char/esp32c6_uart.c b/hw/char/esp32c6_uart.c
+index 7dcb4ac..c359c48 100644
+--- a/hw/char/esp32c6_uart.c
++++ b/hw/char/esp32c6_uart.c
+@@ -9,15 +9,89 @@
+  */
+ #include "qemu/osdep.h"
+ #include "qemu/module.h"
++#include "qemu/fifo8.h"
+ #include "hw/char/esp32c6_uart.h"
+ 
++/*
++ * The C6 moved fields the C3 layer decodes by the C3 layout: CONF1 holds
++ * only the two FIFO thresholds (8 bits each), the RX timeout enable and
++ * threshold (in bit times) are in TOUT_CONF_SYNC (0x64), MEM_CONF (0x60)
++ * has no timeout field, and the FIFO resets are CONF0 bits 22/23. Decoded
++ * the C3 way, CONF1's CLK_EN (bit 21) read as RX_TOUT_EN and MEM_CONF
++ * overwrote the threshold, so a short burst on UART0/1 (below the 120-byte
++ * full threshold Arduino and IDF set) never raised RXFIFO_TOUT and the
++ * driver never read it: Serial1 received nothing. (Velxio local patch)
++ */
++static void esp32c6_uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    ESP32C6UARTClass *class = ESP32C6_UART_GET_CLASS(opaque);
++    ESP32C3UARTState *c3 = ESP32C3_UART(opaque);
++    ESP32UARTState *s = ESP32_UART(opaque);
++    uint32_t v = value;
++
++    switch (addr) {
++    case ESP32C6_UART_CONF0_SYNC:
++        if (v & (1u << 22)) {
++            fifo8_reset(&s->rx_fifo);
++            s->rxfifo_tout = false;
++        }
++        if (v & (1u << 23)) {
++            fifo8_reset(&s->tx_fifo);
++        }
++        class->c3_uart_write(opaque, addr, v, size);
++        esp32_uart_update_irq(s);
++        return;
++    case ESP32C6_UART_CONF1:
++        c3->conf1 = v;      /* the C3 layer reads CONF1 back from here */
++        s->reg[addr / 4] = v;
++        s->rx_full_threshold = v & 0xFF;
++        s->tx_empty_threshold = (v >> 8) & 0xFF;
++        esp32_uart_update_irq(s);
++        return;
++    case ESP32C6_UART_MEM_CONF:
++        s->reg[addr / 4] = v;
++        return;
++    case ESP32C6_UART_TOUT_CONF_SYNC:
++        s->reg[addr / 4] = v;
++        s->rx_tout_ena = v & 1;
++        s->rx_tout_thres = (v >> 2) & 0x3FF;
++        esp32_uart_set_rx_timeout(s);
++        esp32_uart_update_irq(s);
++        return;
++    default:
++        class->c3_uart_write(opaque, addr, value, size);
++        return;
++    }
++}
++
++static uint64_t esp32c6_uart_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    ESP32C6UARTClass *class = ESP32C6_UART_GET_CLASS(opaque);
++    ESP32UARTState *s = ESP32_UART(opaque);
++
++    switch (addr) {
++    case ESP32C6_UART_MEM_CONF:
++    case ESP32C6_UART_TOUT_CONF_SYNC:
++        return s->reg[addr / 4];
++    default:
++        return class->c3_uart_read(opaque, addr, size);
++    }
++}
++
+ static void esp32c6_uart_init(Object *obj)
+ {
+ }
+ 
+ static void esp32c6_uart_class_init(ObjectClass *klass, void *data)
+ {
++    ESP32UARTClass *esp32 = ESP32_UART_CLASS(klass);
++    ESP32C6UARTClass *c6 = ESP32C6_UART_CLASS(klass);
++
+     ESP32C3_UART_CLASS(klass)->rxd_cnt_reg = ESP32C6_UART_RXD_CNT_REG;
++    c6->c3_uart_write = esp32->uart_write;
++    c6->c3_uart_read = esp32->uart_read;
++    esp32->uart_write = esp32c6_uart_write;
++    esp32->uart_read = esp32c6_uart_read;
+ }
+ 
+ static const TypeInfo esp32c6_uart_info = {
+diff --git a/include/hw/char/esp32c6_uart.h b/include/hw/char/esp32c6_uart.h
+index e49532e..de60dfe 100644
+--- a/include/hw/char/esp32c6_uart.h
++++ b/include/hw/char/esp32c6_uart.h
+@@ -22,4 +22,14 @@ typedef struct ESP32C6UARTState {
+ 
+ typedef struct ESP32C6UARTClass {
+     ESP32C3UARTClass parent_class;
++    /* The C3 layer's register access, which the C6 one wraps */
++    void (*c3_uart_write)(void *opaque, hwaddr addr, uint64_t value, unsigned int size);
++    uint64_t (*c3_uart_read)(void *opaque, hwaddr addr, unsigned int size);
+ } ESP32C6UARTClass;
++
++/* Registers where the C6 layout differs from the C3 one (ESP-IDF v5.5
++ * soc/esp32c6/register/soc/uart_reg.h) */
++#define ESP32C6_UART_CONF0_SYNC     0x20    /* RXFIFO_RST 22, TXFIFO_RST 23 */
++#define ESP32C6_UART_CONF1          0x24    /* RXFIFO_FULL_THRHD 7:0, TXFIFO_EMPTY_THRHD 15:8 */
++#define ESP32C6_UART_MEM_CONF       0x60
++#define ESP32C6_UART_TOUT_CONF_SYNC 0x64    /* RX_TOUT_EN 0, RX_TOUT_THRHD 11:2 */
+-- 
+2.34.1
+

@@ -1,0 +1,224 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 6e1279722ce870bd5ddd79b4add85ad182bde71e Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Fri, 13 Nov 2026 00:06:07 +0000
+Subject: [PATCH 18/33] hw/misc/esp32c6_ledc: latch on PARA_UP; 0 % to the host on
+ reset
+
+As on the chip (C6 TRM, LEDC_PARA_UP_CHn / LEDC_TIMERn_PARA_UP), a
+channel's TIMER_SEL and SIG_OUT_EN and a pending DUTY_START take effect at
+the channel's PARA_UP, and a timer's DUTY_RES and CLK_DIV at the timer's
+PARA_UP. Until then the registers read what was written and the output
+keeps what was latched. IDLE_LV, PAUSE and RST still act at once. A
+DUTY_START written to CONF1 reads 1 until PARA_UP takes it; the fade end,
+DUTY_R and DUTY_CHNG_END follow then. IDF (ledc_update_duty,
+ledc_ls_timer_update) and esp-hal set PARA_UP after every change, so
+Arduino ledcWrite / analogWrite / ledcFade / ESP32Servo report the same
+duties as before.
+
+A reset now takes every output to 0 and tells the host: a channel whose
+duty the host was told is non-zero gets a 0 % event (0x5000 | ch << 8 on the
+sync line, 0.0 in the duty table), and a pad the waveform drove high goes
+low. Before, the tab kept showing the last duty across a guest reset
+(esp_restart: 50 % then, after the reset, 0 %, then 50 % again from setup).
+---
+ hw/misc/esp32c6_ledc.c         | 89 +++++++++++++++++++++++++---------
+ include/hw/misc/esp32c6_ledc.h |  4 ++
+ 2 files changed, 71 insertions(+), 22 deletions(-)
+
+diff --git a/hw/misc/esp32c6_ledc.c b/hw/misc/esp32c6_ledc.c
+index c055f19..f5ae40d 100644
+--- a/hw/misc/esp32c6_ledc.c
++++ b/hw/misc/esp32c6_ledc.c
+@@ -17,8 +17,12 @@
+  * (picsimlab_dir_pin(-1, ...) on the host). The duty is
+  * DUTY_R / 2^DUTY_RES of the channel's timer while SIG_OUT_EN is set, and the
+  * idle level (0 or 100 %) while it is not. The line is raised whenever that
+- * value changes: after a DUTY_START, CONF0, timer or clock write. DUTY_R is
+- * the duty the channel runs with: DUTY, taken when DUTY_START is written and
++ * value changes. As on the chip, a channel's TIMER_SEL, SIG_OUT_EN and a
++ * pending DUTY_START take effect at the channel's PARA_UP, a timer's
++ * DUTY_RES and CLK_DIV at the timer's PARA_UP; IDLE_LV, PAUSE and RST at
++ * once. A reset takes every output to 0 and tells the host (0 % events).
++ * DUTY_R is the duty the channel runs with: DUTY, taken at PARA_UP with
++ * DUTY_START set and
+  * moved at once to the end of the fade the gamma RAM programs (start plus or
+  * minus SCALE x DUTY_NUM for each of the GAMMA_ENTRY_NUM ranges), and
+  * DUTY_CHNG_END is raised then. IDF's fade ISR reads DUTY_R back, sees the
+@@ -57,6 +61,25 @@ static inline uint32_t ledc_reg(Esp32C6LEDCState *s, hwaddr addr)
+     return s->regs[addr / 4];
+ }
+ 
++#define C6LEDC_CONF0_LATCHED (R_C6LEDC_CH0_CONF0_TIMER_SEL_MASK | R_C6LEDC_CH0_CONF0_SIG_OUT_EN_MASK)
++#define C6LEDC_TIMER_LATCHED (R_C6LEDC_TIMER0_CONF_DUTY_RES_MASK | R_C6LEDC_TIMER0_CONF_CLK_DIV_MASK)
++
++/* A channel's CONF0 as the output uses it: TIMER_SEL and SIG_OUT_EN as the
++ * last PARA_UP latched them, IDLE_LV as written */
++static inline uint32_t ledc_ch_conf0(Esp32C6LEDCState *s, int ch)
++{
++    uint32_t reg = ledc_reg(s, ch * ESP32C6_LEDC_CH_STRIDE + A_C6LEDC_CH0_CONF0);
++    return (s->act_conf0[ch] & C6LEDC_CONF0_LATCHED) | (reg & ~C6LEDC_CONF0_LATCHED);
++}
++
++/* A timer's CONF as the counter uses it: DUTY_RES and CLK_DIV as the last
++ * PARA_UP latched them, PAUSE and RST as written */
++static inline uint32_t ledc_timer_conf(Esp32C6LEDCState *s, int t)
++{
++    uint32_t reg = ledc_reg(s, A_C6LEDC_TIMER0_CONF + 8 * t);
++    return (s->act_timer[t] & C6LEDC_TIMER_LATCHED) | (reg & ~C6LEDC_TIMER_LATCHED);
++}
++
+ /* The LEDC function clock: PCR_LEDC_SCLK_CONF (1 PLL_F80M, 2 RC_FAST,
+  * 3 XTAL, 0 none) */
+ static uint32_t esp32c6_ledc_sclk_hz(Esp32C6LEDCState *s)
+@@ -73,7 +96,7 @@ static void esp32c6_ledc_update_irq(Esp32C6LEDCState *s)
+ 
+ static void esp32c6_ledc_update_timer(Esp32C6LEDCState *s, int t)
+ {
+-    uint32_t conf = ledc_reg(s, A_C6LEDC_TIMER0_CONF + 8 * t);
++    uint32_t conf = ledc_timer_conf(s, t);
+     uint32_t res = FIELD_EX32(conf, C6LEDC_TIMER0_CONF, DUTY_RES);
+     uint32_t div = FIELD_EX32(conf, C6LEDC_TIMER0_CONF, CLK_DIV);
+     uint32_t hz = esp32c6_ledc_sclk_hz(s);
+@@ -88,15 +111,14 @@ static void esp32c6_ledc_update_timer(Esp32C6LEDCState *s, int t)
+ /* The duty the channel's output carries now, in percent */
+ static float esp32c6_ledc_effective_duty(Esp32C6LEDCState *s, int ch)
+ {
+-    hwaddr base = ch * ESP32C6_LEDC_CH_STRIDE;
+-    uint32_t conf0 = ledc_reg(s, base + A_C6LEDC_CH0_CONF0);
++    uint32_t conf0 = ledc_ch_conf0(s, ch);
+ 
+     if (!FIELD_EX32(conf0, C6LEDC_CH0_CONF0, SIG_OUT_EN)) {
+         return FIELD_EX32(conf0, C6LEDC_CH0_CONF0, IDLE_LV) ? 100.0f : 0.0f;
+     }
+ 
+     int t = FIELD_EX32(conf0, C6LEDC_CH0_CONF0, TIMER_SEL);
+-    uint32_t tconf = ledc_reg(s, A_C6LEDC_TIMER0_CONF + 8 * t);
++    uint32_t tconf = ledc_timer_conf(s, t);
+     uint32_t res = FIELD_EX32(tconf, C6LEDC_TIMER0_CONF, DUTY_RES);
+     if (res == 0 || res > 20) {
+         return 0.0f;
+@@ -116,8 +138,7 @@ enum { C6LEDC_WAVE_CONST, C6LEDC_WAVE_HOLD, C6LEDC_WAVE_PWM };
+ static int esp32c6_ledc_wave_shape(Esp32C6LEDCState *s, int ch, int *level,
+                                    int64_t *high_ns, int64_t *period_ns)
+ {
+-    hwaddr base = ch * ESP32C6_LEDC_CH_STRIDE;
+-    uint32_t conf0 = ledc_reg(s, base + A_C6LEDC_CH0_CONF0);
++    uint32_t conf0 = ledc_ch_conf0(s, ch);
+ 
+     *level = 0;
+     if (!FIELD_EX32(conf0, C6LEDC_CH0_CONF0, SIG_OUT_EN)) {
+@@ -125,7 +146,7 @@ static int esp32c6_ledc_wave_shape(Esp32C6LEDCState *s, int ch, int *level,
+         return C6LEDC_WAVE_CONST;
+     }
+     int t = FIELD_EX32(conf0, C6LEDC_CH0_CONF0, TIMER_SEL);
+-    uint32_t tconf = ledc_reg(s, A_C6LEDC_TIMER0_CONF + 8 * t);
++    uint32_t tconf = ledc_timer_conf(s, t);
+     if (FIELD_EX32(tconf, C6LEDC_TIMER0_CONF, RST)) {
+         return C6LEDC_WAVE_CONST;       /* counter held at 0: low */
+     }
+@@ -344,24 +365,30 @@ static void esp32c6_ledc_write(void *opaque, hwaddr addr,
+ 
+         switch (off) {
+         case A_C6LEDC_CH0_CONF0:
+-            /* PARA_UP is a write trigger, it reads 0 */
+-            v = FIELD_DP32(v, C6LEDC_CH0_CONF0, PARA_UP, 0);
+-            s->regs[addr / 4] = v;
+-            s->channel_conf0_reg[ch] = v;
++            /* PARA_UP (a write trigger, reads 0) makes TIMER_SEL, SIG_OUT_EN
++             * and a pending DUTY_START take effect */
++            s->regs[addr / 4] = FIELD_DP32(v, C6LEDC_CH0_CONF0, PARA_UP, 0);
++            s->channel_conf0_reg[ch] = s->regs[addr / 4];
++            if (FIELD_EX32(v, C6LEDC_CH0_CONF0, PARA_UP)) {
++                hwaddr conf1 = ch * ESP32C6_LEDC_CH_STRIDE + A_C6LEDC_CH0_CONF1;
++                s->act_conf0[ch] = v;
++                if (FIELD_EX32(ledc_reg(s, conf1), C6LEDC_CH0_CONF1, DUTY_START)) {
++                    /* The new duty and its fade are taken at once: DUTY_START
++                     * clears itself and the fade ends */
++                    s->cur_duty[ch] = esp32c6_ledc_fade_end(s, ch);
++                    s->regs[conf1 / 4] = FIELD_DP32(ledc_reg(s, conf1), C6LEDC_CH0_CONF1,
++                                                    DUTY_START, 0);
++                    s->regs[A_C6LEDC_INT_RAW / 4] |=
++                        1u << (ESP32C6_LEDC_INT_DUTY_CHNG_END_SHIFT + ch);
++                    esp32c6_ledc_update_irq(s);
++                }
++            }
+             break;
+         case A_C6LEDC_CH0_DUTY:
+             s->regs[addr / 4] = FIELD_EX32(v, C6LEDC_CH0_DUTY, DUTY);
+             break;
+         case A_C6LEDC_CH0_CONF1:
+-            if (FIELD_EX32(v, C6LEDC_CH0_CONF1, DUTY_START)) {
+-                /* The new duty and its fade are taken at once: DUTY_START
+-                 * clears itself and the fade ends */
+-                s->cur_duty[ch] = esp32c6_ledc_fade_end(s, ch);
+-                v = FIELD_DP32(v, C6LEDC_CH0_CONF1, DUTY_START, 0);
+-                s->regs[A_C6LEDC_INT_RAW / 4] |=
+-                    1u << (ESP32C6_LEDC_INT_DUTY_CHNG_END_SHIFT + ch);
+-                esp32c6_ledc_update_irq(s);
+-            }
++            /* DUTY_START waits (reads 1) for the channel's PARA_UP */
+             s->regs[addr / 4] = v;
+             break;
+         case A_C6LEDC_CH0_DUTY_R:
+@@ -381,6 +408,11 @@ static void esp32c6_ledc_write(void *opaque, hwaddr addr,
+     case A_C6LEDC_TIMER0_CONF + 24: {
+         int t = (addr - A_C6LEDC_TIMER0_CONF) / 8;
+         s->regs[addr / 4] = FIELD_DP32(v, C6LEDC_TIMER0_CONF, PARA_UP, 0);
++        /* PARA_UP makes DUTY_RES and CLK_DIV take effect; PAUSE and RST act
++         * at once */
++        if (FIELD_EX32(v, C6LEDC_TIMER0_CONF, PARA_UP)) {
++            s->act_timer[t] = v;
++        }
+         esp32c6_ledc_update_timer(s, t);
+         esp32c6_ledc_refresh(s);
+         break;
+@@ -446,8 +478,21 @@ static void esp32c6_ledc_reset_hold(Object *obj, ResetType type)
+ {
+     Esp32C6LEDCState *s = ESP32C6_LEDC(obj);
+ 
++    /* The outputs return to 0: the host hears it for every channel it was
++     * told a non-zero duty for, and a waveform pad goes low */
++    for (int ch = 0; ch < ESP32C6_LEDC_CHANNEL_CNT; ch++) {
++        if (s->wave[ch].level == 1 && s->wave_edge) {
++            s->wave_edge(s->wave_opaque, ch, 0);
++        }
++        if (s->duty[ch] != 0.0f) {
++            s->duty[ch] = 0.0f;
++            qemu_set_irq(s->ledc_sync[0], 0x5000 | (ch << 8));
++        }
++    }
+     memset(s->regs, 0, sizeof(s->regs));
+     memset(s->gamma_ram, 0, sizeof(s->gamma_ram));
++    memset(s->act_conf0, 0, sizeof(s->act_conf0));
++    memset(s->act_timer, 0, sizeof(s->act_timer));
+     memset(s->channel_conf0_reg, 0, sizeof(s->channel_conf0_reg));
+     memset(s->freq, 0, sizeof(s->freq));
+     memset(s->duty, 0, sizeof(s->duty));
+diff --git a/include/hw/misc/esp32c6_ledc.h b/include/hw/misc/esp32c6_ledc.h
+index 741cdb9..2912de1 100644
+--- a/include/hw/misc/esp32c6_ledc.h
++++ b/include/hw/misc/esp32c6_ledc.h
+@@ -60,6 +60,10 @@ typedef struct Esp32C6LEDCState {
+     /* The duty each channel runs with (DUTY_R, << 4): DUTY taken at
+      * DUTY_START, moved to the end of the programmed fade */
+     uint32_t cur_duty[ESP32C6_LEDC_CHANNEL_CNT];
++    /* What PARA_UP latched: a channel's TIMER_SEL and SIG_OUT_EN, a timer's
++     * DUTY_RES and CLK_DIV. The registers hold what was written since. */
++    uint32_t act_conf0[ESP32C6_LEDC_CHANNEL_CNT];
++    uint32_t act_timer[ESP32C6_LEDC_TIMER_CNT];
+ 
+     /* Host view (qemu_picsimlab_get_internals 4, 5, 6) */
+     uint32_t channel_conf0_reg[ESP32C6_LEDC_CHANNEL_CNT];
+-- 
+2.34.1
+

@@ -8,7 +8,7 @@
 #      for the full build-from-source guide) and they win — no network
 #      access required.
 #
-#   2. velxio.dev gated download endpoint, when VELXIO_LICENSE_KEY is set.
+#   2. velxio.dev gated download endpoint, with a VELXIO_LICENSE_KEY build secret.
 #      Free personal-tier keys at https://velxio.dev/license/signup.
 #
 #   3. Build fails with a clear error telling you which of the two paths
@@ -18,11 +18,10 @@
 # so forks pointing at a private mirror of the binaries keep working.
 FROM ubuntu:22.04 AS qemu-provider
 
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates binutils \
     && rm -rf /var/lib/apt/lists/*
 
 ARG TARGETARCH
-ARG VELXIO_LICENSE_KEY=
 ARG VELXIO_BINARY_BASE_URL=https://velxio.dev/api/pro/license/downloads
 # Legacy escape hatch — set this to keep using the old GitHub Release
 # mirror (or any other CDN you proxy from). When set, takes precedence
@@ -35,7 +34,8 @@ COPY prebuilt/qemu/ /qemu/
 
 # Resolve which fetch path the build will use and fail-fast with a
 # friendly message if neither prebuilt files nor a key were provided.
-RUN cd /qemu \
+RUN --mount=type=secret,id=VELXIO_LICENSE_KEY \
+    cd /qemu \
  && have_libs=1 && for base in libqemu-xtensa libqemu-riscv32; do \
       [ -f "${base}.so" ] || have_libs=0 ; \
     done \
@@ -43,7 +43,7 @@ RUN cd /qemu \
       echo "[qemu-provider] using local prebuilt/qemu/ files — no download" ; \
     elif [ -n "${QEMU_RELEASE_URL}" ]; then \
       echo "[qemu-provider] using legacy QEMU_RELEASE_URL: ${QEMU_RELEASE_URL}" ; \
-    elif [ -n "${VELXIO_LICENSE_KEY}" ]; then \
+    elif [ -s /run/secrets/VELXIO_LICENSE_KEY ]; then \
       echo "[qemu-provider] using velxio.dev gated download with provided license key" ; \
     else \
       echo "" ; \
@@ -51,9 +51,9 @@ RUN cd /qemu \
       echo "" ; \
       echo "Pick one:" ; \
       echo "  a) Free personal key from https://velxio.dev/license/signup ," ; \
-      echo "     then re-build with --build-arg VELXIO_LICENSE_KEY=vlx_personal_..." ; \
+      echo "     then export VELXIO_LICENSE_KEY and re-build with --secret id=VELXIO_LICENSE_KEY" ; \
       echo "  b) Build QEMU yourself (see docs/BUILD-QEMU.md) and drop the .so" ; \
-      echo "     files plus the three esp32*-rom.bin files into prebuilt/qemu/." ; \
+      echo "     files plus the esp32*-rom.bin files into prebuilt/qemu/." ; \
       echo "" ; \
       exit 1 ; \
     fi
@@ -68,11 +68,28 @@ RUN cd /qemu \
 # 2026-10-31: 1.2.10 gives the ESP32-S3 its own GPIO register map, so an I2C
 # device answers on the S3 and attachInterrupt() reaches its ISR, #405).
 ARG QEMU_ASSETS_REV=xtensa-1.2.10
+ARG QEMU_RISCV32_SHA256_AMD64
+ARG QEMU_RISCV32_SHA256_ARM64
+ARG QEMU_REQUIRE_C6=0
+# Optional, like the RISC-V pair: pin libqemu-xtensa (the single-tree build of
+# docs/qemu-patches, docs/BUILD-QEMU.md section 8), and with QEMU_REQUIRE_S3=1
+# fail unless it exports velxio_cap_s3 (the S3 Rust lane needs revision 5; the
+# worker reads the value and warns below it).
+ARG QEMU_XTENSA_SHA256_AMD64
+ARG QEMU_XTENSA_SHA256_ARM64
+ARG QEMU_REQUIRE_S3=0
 # Download arch-specific .so and arch-independent ROM files.
 # The gated endpoint serves the same byte-for-byte content as the legacy
 # GitHub Release path; asset paths just drop the .so extension since the
 # license module's manifest carries the real filename.
-RUN echo "[qemu-provider] assets rev ${QEMU_ASSETS_REV}" && cd /qemu \
+RUN --mount=type=secret,id=VELXIO_LICENSE_KEY \
+    license_key="$(cat /run/secrets/VELXIO_LICENSE_KEY 2>/dev/null || true)" \
+ && echo "[qemu-provider] assets rev ${QEMU_ASSETS_REV}" && cd /qemu \
+ && case "$TARGETARCH" in \
+      amd64) expected_machine="Advanced Micro Devices X86-64"; riscv_sha="${QEMU_RISCV32_SHA256_AMD64:-}"; xtensa_sha="${QEMU_XTENSA_SHA256_AMD64:-}" ;; \
+      arm64) expected_machine="AArch64"; riscv_sha="${QEMU_RISCV32_SHA256_ARM64:-}"; xtensa_sha="${QEMU_XTENSA_SHA256_ARM64:-}" ;; \
+      *) echo "ERROR: unsupported QEMU target architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
  && for base in libqemu-xtensa libqemu-riscv32; do \
       f="${base}.so" ; \
       if [ -f "$f" ]; then \
@@ -82,21 +99,53 @@ RUN echo "[qemu-provider] assets rev ${QEMU_ASSETS_REV}" && cd /qemu \
         curl -fSL -o "$f" "${QEMU_RELEASE_URL}/${base}-${TARGETARCH}.so" ; \
       else \
         echo "Downloading ${base}-${TARGETARCH} → $f (velxio.dev) ..." ; \
-        curl -fSL -o "$f" "${VELXIO_BINARY_BASE_URL}/${base}-${TARGETARCH}?key=${VELXIO_LICENSE_KEY}" ; \
+        curl -fSL -o "$f" "${VELXIO_BINARY_BASE_URL}/${base}-${TARGETARCH}?key=${license_key}" ; \
+      fi ; \
+      header=$(LC_ALL=C readelf -h "$f") || exit 1 ; \
+      machine=$(printf '%s\n' "$header" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p') ; \
+      if [ "$machine" != "$expected_machine" ]; then \
+        printf 'ERROR: %s is for %s, expected %s for linux/%s\n' \
+          "$f" "$machine" "$expected_machine" "$TARGETARCH" >&2 ; \
+        exit 1 ; \
       fi ; \
     done \
+ && if [ -n "$riscv_sha" ]; then \
+      printf '%s  libqemu-riscv32.so\n' "$riscv_sha" | sha256sum --check --strict ; \
+    fi \
+ && if [ -n "$xtensa_sha" ]; then \
+      printf '%s  libqemu-xtensa.so\n' "$xtensa_sha" | sha256sum --check --strict ; \
+    fi \
+ && if [ "$QEMU_REQUIRE_S3" = 1 ]; then \
+      nm -D --defined-only libqemu-xtensa.so | grep -qw velxio_cap_s3 \
+        || { echo "ERROR: libqemu-xtensa.so lacks velxio_cap_s3 (QEMU_REQUIRE_S3=1)" >&2 ; exit 1 ; } ; \
+    fi \
  && for f in esp32-v3-rom.bin esp32-v3-rom-app.bin esp32c3-rom.bin esp32s3_rev0_rom.bin; do \
       asset="${f%.bin}" ; \
       if [ -f "$f" ]; then \
         echo "Using local $f ($(stat -c%s "$f") bytes)" ; \
       elif [ -n "${QEMU_RELEASE_URL}" ]; then \
         echo "Downloading $f (legacy URL) ..." ; \
-        curl -fSL -o "$f" "${QEMU_RELEASE_URL}/$f" ; \
+        curl -fSL -o "$f" "${QEMU_RELEASE_URL}/$f" || exit 1 ; \
       else \
         echo "Downloading $asset → $f (velxio.dev) ..." ; \
-        curl -fSL -o "$f" "${VELXIO_BINARY_BASE_URL}/${asset}?key=${VELXIO_LICENSE_KEY}" ; \
+        curl -fSL -o "$f" "${VELXIO_BINARY_BASE_URL}/${asset}?key=${license_key}" || exit 1 ; \
       fi ; \
     done \
+ && for f in esp32c6-rom.bin; do \
+      asset="${f%.bin}" ; \
+      if [ -f "$f" ]; then \
+        echo "Using local $f ($(stat -c%s "$f") bytes)" ; \
+      elif [ -n "${QEMU_RELEASE_URL}" ]; then \
+        echo "Downloading $f (legacy URL, optional) ..." ; \
+        curl -fSL -o "$f" "${QEMU_RELEASE_URL}/$f" || { rm -f "$f" ; echo "WARNING: no $f, ESP32-C6 boards will not boot" ; } ; \
+      else \
+        echo "Downloading $asset → $f (velxio.dev, optional) ..." ; \
+        curl -fSL -o "$f" "${VELXIO_BINARY_BASE_URL}/${asset}?key=${license_key}" || { rm -f "$f" ; echo "WARNING: no $f, ESP32-C6 boards will not boot" ; } ; \
+      fi ; \
+    done \
+ && if [ "$QEMU_REQUIRE_C6" = 1 ]; then \
+      printf '%s  esp32c6-rom.bin\n' '91db14c2419391308b108bac0b15fe3442a9c411cdd7f3fb088767c9fbc4b713' | sha256sum --check --strict ; \
+    fi \
  && ls -lh /qemu/
 
 
@@ -134,6 +183,16 @@ RUN ./install.sh esp32,esp32s3,esp32c3,esp32c6
 RUN rm -rf .git docs examples \
     && find /root/.espressif -name '*.tar.*' -delete 2>/dev/null || true
 
+# The Xtensa GCC also links Rust for the ESP32-S3 (rust-builder below), which
+# runs as the unprivileged build user and cannot enter /root. Keep the one
+# copy at /opt/xtensa-esp-elf and leave a symlink where IDF looks for it, so
+# the image carries it once.
+RUN set -eu; \
+    d="$(ls -d /root/.espressif/tools/xtensa-esp-elf/*/xtensa-esp-elf)"; \
+    mv "$d" /opt/xtensa-esp-elf; \
+    ln -s /opt/xtensa-esp-elf "$d"; \
+    "$d/bin/xtensa-esp32s3-elf-gcc" --version | head -n1
+
 # Arduino-as-component (3.x core, IDF 5.5 based) for full Arduino API support
 RUN git clone --branch 3.3.10 --depth=1 --recursive --shallow-submodules \
     https://github.com/espressif/arduino-esp32.git /opt/arduino-esp32-3 \
@@ -144,14 +203,125 @@ RUN git clone --branch 3.3.10 --depth=1 --recursive --shallow-submodules \
 # silently returns None and ships a blank SPIFFS region, so SPIFFS.begin() fails and
 # auto-formats and user-uploaded files never appear (GH #162). Installed at the exact
 # path the runtime locates via IDF_TOOLS_PATH (tools/mkspiffs/*/mkspiffs/mkspiffs).
-RUN mkdir -p /root/.espressif/tools/mkspiffs/0.2.3/mkspiffs \
- && wget -qO /tmp/mkspiffs.tgz \
-      https://github.com/igrr/mkspiffs/releases/download/0.2.3/mkspiffs-0.2.3-arduino-esp32-linux64.tar.gz \
- && tar -xzf /tmp/mkspiffs.tgz -C /tmp \
- && cp /tmp/mkspiffs-0.2.3-arduino-esp32-linux64/mkspiffs \
-       /root/.espressif/tools/mkspiffs/0.2.3/mkspiffs/mkspiffs \
- && chmod +x /root/.espressif/tools/mkspiffs/0.2.3/mkspiffs/mkspiffs \
- && rm -rf /tmp/mkspiffs.tgz /tmp/mkspiffs-0.2.3-arduino-esp32-linux64
+ARG TARGETARCH
+RUN set -eu; \
+    dest=/root/.espressif/tools/mkspiffs/0.2.3/mkspiffs; \
+    mkdir -p "$dest"; \
+    if [ "$TARGETARCH" = arm64 ]; then \
+      apt-get update; \
+      apt-get install -y --no-install-recommends g++ make; \
+      rm -rf /var/lib/apt/lists/*; \
+      git clone --branch 0.2.3 --depth=1 --recurse-submodules \
+        https://github.com/igrr/mkspiffs.git /tmp/mkspiffs-src; \
+      make -C /tmp/mkspiffs-src -j"$(nproc)" BUILD_CONFIG_NAME=-arduino-esp32 \
+        CPPFLAGS=-DSPIFFS_OBJ_META_LEN=4; \
+      install -m 0755 /tmp/mkspiffs-src/mkspiffs "$dest/mkspiffs"; \
+      rm -rf /tmp/mkspiffs-src; \
+    else \
+      wget -qO /tmp/mkspiffs.tgz \
+        https://github.com/igrr/mkspiffs/releases/download/0.2.3/mkspiffs-0.2.3-arduino-esp32-linux64.tar.gz; \
+      tar -xOzf /tmp/mkspiffs.tgz mkspiffs-0.2.3-arduino-esp32-linux64/mkspiffs > "$dest/mkspiffs"; \
+      chmod +x "$dest/mkspiffs"; \
+      rm /tmp/mkspiffs.tgz; \
+    fi; \
+    "$dest/mkspiffs" --version
+
+
+# ---- Stage 0c: Rust toolchain for the esp-hal build lane ----
+# rustup with the pinned stable (minimal profile: rustc, cargo, rust-std) and
+# the two RISC-V ESP32 targets: riscv32imc (C3) and riscv32imac (C6). No
+# rust-src: esp-generate's `[unstable] build-std` is ignored on stable and the
+# prebuilt core from rust-std is used (rust-template/PHASE0.md, step 0 (a)).
+#
+# espflash is NOT installed with cargo-binstall: binstall has no way to pin a
+# checksum, so it is the same GitHub release asset binstall would fetch,
+# downloaded directly and checked against the sha256 GitHub publishes for it.
+# The musl build is used: it is static (no libudev), and the backend only
+# runs `espflash save-image`, which never opens a serial port.
+#
+# Debian 13, the same base as the runtime stage (python:3.12-slim).
+FROM debian:trixie-slim AS rust-builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl ca-certificates unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG RUSTUP_VERSION=1.29.3
+# rustup-init sha256 from static.rust-lang.org/rustup/archive/<ver>/<triple>/rustup-init.sha256
+ARG RUSTUP_INIT_SHA256_AMD64=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+ARG RUSTUP_INIT_SHA256_ARM64=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
+ARG RUST_TOOLCHAIN=1.99.1
+ARG ESPFLASH_VERSION=4.7.0
+# sha256 of espflash-<triple>.zip as listed on the v4.7.0 GitHub release.
+ARG ESPFLASH_SHA256_AMD64=a9bf20c76ab42d0d4330bbc33707c4424d5541f5129149d889dbfa8dab476910
+ARG ESPFLASH_SHA256_ARM64=a2081c002f6050a287007a93ba01cdd4c9d111181b69d5ddf7bdb71d33841c65
+
+ENV RUSTUP_HOME=/root/.rustup \
+    CARGO_HOME=/root/.cargo
+
+RUN set -eu; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+      amd64) host=x86_64-unknown-linux-gnu; rsha="$RUSTUP_INIT_SHA256_AMD64"; \
+             eftriple=x86_64-unknown-linux-musl; efsha="$ESPFLASH_SHA256_AMD64" ;; \
+      arm64) host=aarch64-unknown-linux-gnu; rsha="$RUSTUP_INIT_SHA256_ARM64"; \
+             eftriple=aarch64-unknown-linux-musl; efsha="$ESPFLASH_SHA256_ARM64" ;; \
+      *) echo "[rust] unsupported arch $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/rustup-init \
+      "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${host}/rustup-init"; \
+    echo "${rsha}  /tmp/rustup-init" | sha256sum -c -; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --no-modify-path --profile minimal \
+      --default-toolchain "${RUST_TOOLCHAIN}"; \
+    rm -f /tmp/rustup-init; \
+    /root/.cargo/bin/rustup target add --toolchain "${RUST_TOOLCHAIN}" \
+      riscv32imc-unknown-none-elf riscv32imac-unknown-none-elf; \
+    curl -fsSL -o /tmp/espflash.zip \
+      "https://github.com/esp-rs/espflash/releases/download/v${ESPFLASH_VERSION}/espflash-${eftriple}.zip"; \
+    echo "${efsha}  /tmp/espflash.zip" | sha256sum -c -; \
+    mkdir -p /tmp/espflash; \
+    unzip -q /tmp/espflash.zip -d /tmp/espflash; \
+    install -m 0755 "$(find /tmp/espflash -type f -name espflash | head -n1)" /root/.cargo/bin/espflash; \
+    rm -rf /tmp/espflash /tmp/espflash.zip; \
+    /root/.cargo/bin/cargo --version; \
+    /root/.cargo/bin/rustup target list --installed --toolchain "${RUST_TOOLCHAIN}"; \
+    /root/.cargo/bin/espflash --version | grep -F "${ESPFLASH_VERSION}"; \
+    rm -rf /root/.rustup/downloads /root/.rustup/tmp /root/.cargo/registry
+
+# ESP32-S3 (Xtensa): Espressif's Rust fork, the rustup toolchain `esp`,
+# installed the way espup does (rust + rust-src into toolchains/esp). Pinned
+# like the stable above; the sha256s are the GitHub release asset digests.
+# It has no prebuilt Xtensa core, so the backend builds core/alloc from
+# rust-src (build-std). RUST_XTENSA=0 leaves it out (about +750 MB); the S3
+# Rust lane then reports the toolchain missing.
+ARG RUST_XTENSA=1
+ARG ESP_RUST_VERSION=1.97.0.0
+ARG ESP_RUST_SHA256_AMD64=a99bfee69221e9ff6d86388f6811ee688cd405e6a0400a3cd1784e8d463e9d99
+ARG ESP_RUST_SHA256_ARM64=dc6efa8906849608497c2ffb3d6a9466588835a79b5e8886c229de133640945c
+ARG ESP_RUST_SRC_SHA256=568d688b9f8f332ec4d04657544fad23e99ce11e9e6cf5835979e68a28c68b73
+RUN set -eu; \
+    if [ "$RUST_XTENSA" != "1" ]; then echo "[rust] Xtensa toolchain skipped"; exit 0; fi; \
+    apt-get update && apt-get install -y --no-install-recommends xz-utils; \
+    rm -rf /var/lib/apt/lists/*; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) host=x86_64-unknown-linux-gnu; sha="$ESP_RUST_SHA256_AMD64" ;; \
+      arm64) host=aarch64-unknown-linux-gnu; sha="$ESP_RUST_SHA256_ARM64" ;; \
+    esac; \
+    base="https://github.com/esp-rs/rust-build/releases/download/v${ESP_RUST_VERSION}"; \
+    dest=/root/.rustup/toolchains/esp; \
+    mkdir -p /tmp/esp && cd /tmp/esp; \
+    curl -fsSL -o rust.tar.xz "$base/rust-${ESP_RUST_VERSION}-${host}.tar.xz"; \
+    echo "${sha}  rust.tar.xz" | sha256sum -c -; \
+    curl -fsSL -o src.tar.xz "$base/rust-src-${ESP_RUST_VERSION}.tar.xz"; \
+    echo "${ESP_RUST_SRC_SHA256}  src.tar.xz" | sha256sum -c -; \
+    mkdir r s; tar xJf rust.tar.xz -C r; tar xJf src.tar.xz -C s; \
+    ./r/rust-nightly-${host}/install.sh --destdir="$dest" --prefix='' \
+      --without=rust-docs-json-preview,rust-docs --disable-ldconfig; \
+    ./s/rust-src-nightly/install.sh --destdir="$dest" --prefix='' --disable-ldconfig; \
+    cd / && rm -rf /tmp/esp; \
+    /root/.cargo/bin/rustc +esp --version; \
+    /root/.cargo/bin/rustc +esp --print target-list | grep -qx xtensa-esp32s3-none-elf
 
 
 # ---- Stage 1: Build frontend and third-party ----
@@ -212,6 +382,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     ccache \
     sdcc \
+    # Host linker for Rust build scripts and proc-macros (the Rust lane):
+    # without it every esp-hal build dies at "linker `cc` not found".
+    gcc \
+    libc6-dev \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir packaging
@@ -270,8 +444,14 @@ RUN mkdir -p /app/data
 COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy backend application code
+# Copy backend application code. This includes app/services/rust-template/
+# (the Rust seed project, read by tests and the template regen script);
+# its PHASE0.md notes are left out by .dockerignore.
 COPY backend/app/ ./app/
+
+# MCP stdio entry point: `docker exec -i velxio-dev python /app/mcp_server.py`
+# (docs/MCP.md). It imports app.mcp.server from /app.
+COPY backend/mcp_server.py ./mcp_server.py
 
 # The custom-chip SDK header. chip_compile.py passes this directory to clang
 # as -I, and reports available:false without it, so a chip that includes
@@ -298,9 +478,11 @@ RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
 # ── ESP32 emulation: pre-built QEMU .so + ROM binaries ──────────────────────
 # Downloaded from GitHub Release (public — no access to qemu-lcgamboa needed)
 # libqemu-xtensa.so    → ESP32 / ESP32-S3 (Xtensa LX6/LX7)
-# libqemu-riscv32.so   → ESP32-C3 (RISC-V RV32IMC)
+# libqemu-riscv32.so   → ESP32-C3 / ESP32-C6 (RISC-V)
 # esp32-v3-rom*.bin    → boot/app ROM images required by esp32-picsimlab machine
 # esp32c3-rom.bin      → ROM image required by esp32c3-picsimlab machine
+# esp32c6-rom.bin      → ROM image required by esp32c6-picsimlab machine
+#                        (release builds require its known checksum)
 # esp32s3_rev0_rom.bin → ROM image required by esp32s3-picsimlab machine
 # NOTE: ROM files must live in the same directory as the .so (worker passes -L
 #       to QEMU pointing at os.path.dirname(lib_path))
@@ -317,6 +499,7 @@ ENV QEMU_RISCV32_LIB=/app/lib/libqemu-riscv32.so
 # Copied from espidf-builder stage: IDF framework + cross-compiler toolchains
 COPY --from=espidf-builder /opt/esp-idf-v5 /opt/esp-idf-v5
 COPY --from=espidf-builder /root/.espressif /root/.espressif
+COPY --from=espidf-builder /opt/xtensa-esp-elf /opt/xtensa-esp-elf
 COPY --from=espidf-builder /opt/arduino-esp32-3 /opt/arduino-esp32-3
 
 # Legacy-path symlinks: espidf_compiler hardcodes /opt/esp-idf (version
@@ -383,6 +566,38 @@ ENV CCACHE_COMPRESS=1
 ENV CCACHE_COMPRESSLEVEL=6
 RUN mkdir -p /var/cache/ccache /var/lib/velxio-build /root/Arduino
 
+# ── Rust (esp-hal) build lane ───────────────────────────────────────────────
+# rustup proxies + espflash in /opt/rust/cargo/bin, toolchains in
+# /opt/rust/rustup: outside /root (mode 0700), root-owned and read-only to
+# the build user, so a build script cannot rewrite the toolchain. rustup
+# finds its home through RUSTUP_HOME and rustc its sysroot relative to its
+# own path, so the move from the builder's /root layout is transparent.
+# entrypoint.sh appends the bin dir to PATH AFTER sourcing IDF's export.sh,
+# so IDF's tools keep priority and `cc` stays /usr/bin/cc. The lane itself
+# stays off unless VELXIO_RUST_ENABLE=1 (rust_compiler.py).
+# CARGO_HOME (crate registry + git checkouts) is a volume, separate from the
+# toolchain, so a crate cache survives image rebuilds.
+#
+# cargo and espflash run as `velxio-build` (VELXIO_RUST_BUILD_USER), not as
+# root: build.rs and proc-macros of every crate in a project run during the
+# build. That user owns the cargo cache and the rust-<chip>/{project,target,
+# out} dirs the backend creates under /var/lib/velxio-build, nothing else.
+# UNVERIFIED in a built image (written without a Docker build); see
+# docs/rust-compile-contract.md, "Build user".
+COPY --from=rust-builder /root/.cargo/bin /opt/rust/cargo/bin
+COPY --from=rust-builder /root/.rustup /opt/rust/rustup
+ENV RUSTUP_HOME=/opt/rust/rustup
+ENV CARGO_HOME=/var/cache/cargo
+ENV VELXIO_CARGO_BIN=/opt/rust/cargo/bin
+ENV VELXIO_RUST_BUILD_USER=velxio-build
+# The ESP32-S3 Rust lane links with the IDF Xtensa GCC (moved out of /root above).
+ENV VELXIO_XTENSA_GCC_BIN=/opt/xtensa-esp-elf/bin
+RUN chmod -R a+rX,go-w /opt/rust /opt/xtensa-esp-elf \
+    && useradd --system --user-group --create-home --home-dir /home/velxio-build \
+       --shell /usr/sbin/nologin velxio-build \
+    && mkdir -p /var/cache/cargo \
+    && chown velxio-build:velxio-build /var/cache/cargo
+
 # ── Persistent paths ────────────────────────────────────────────────────────
 # Declaring these as VOLUMEs means `docker run` (without explicit -v) creates
 # anonymous volumes for them — they survive `docker stop`/`docker start` and
@@ -399,7 +614,9 @@ RUN mkdir -p /var/cache/ccache /var/lib/velxio-build /root/Arduino
 # /root/Arduino        — Library Manager-installed Arduino libraries
 # /var/cache/ccache    — ccache cache (ESP-IDF compiles)
 # /var/lib/velxio-build — persistent ESP-IDF build dir (one subdir per target)
-VOLUME ["/app/data", "/root/.arduino15", "/root/Arduino", "/var/cache/ccache", "/var/lib/velxio-build"]
+#                         and the Rust workspaces (rust-<chip>/project, /target)
+# /var/cache/cargo     — cargo registry + git cache (Rust lane)
+VOLUME ["/app/data", "/root/.arduino15", "/root/Arduino", "/var/cache/ccache", "/var/lib/velxio-build", "/var/cache/cargo"]
 
 # Recreate the IDF v5.5 Python env with THIS stage's python. The
 # espidf-builder created it with its own python (3.10) and a venv's

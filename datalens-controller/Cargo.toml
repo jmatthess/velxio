@@ -1,0 +1,91 @@
+[package]
+edition      = "2024"
+name         = "velxio_rust"
+rust-version = "1.95"
+version      = "0.1.0"
+
+[[bin]]
+name = "velxio_rust"
+path = "./src/bin/main.rs"
+
+# --- Velxio overlay: one source, two chips (not from esp-generate) ---
+# Velxio simulates both chips: the C3 (default feature) and the C6, which a
+# C6 board builds with --features esp32c6. For a real XIAO ESP32-C6:
+#   cargo c6        (see .cargo/config.toml)
+[features]
+default = ["esp32c3"]
+esp32c3 = [
+  "esp-hal/esp32c3",
+  "esp-bootloader-esp-idf/esp32c3",
+  "esp-backtrace/esp32c3",
+  "esp-println/esp32c3",
+]
+esp32c6 = [
+  "esp-hal/esp32c6",
+  "esp-bootloader-esp-idf/esp32c6",
+  "esp-backtrace/esp32c6",
+  "esp-println/esp32c6",
+]
+# Real board: "off" is deep sleep woken by the power button (the simulator
+# build leaves it out and keeps the soft off).
+deep-sleep = []
+hardware = [
+  "esp32c6",
+  "deep-sleep",
+  "dep:embassy-executor",
+  "dep:embassy-futures",
+  "dep:embassy-sync",
+  "dep:embassy-time",
+  "dep:esp-alloc",
+  "dep:esp-radio",
+  "dep:esp-rtos",
+  "dep:esp-storage",
+  "dep:static_cell",
+  "dep:trouble-host",
+  "dep:bt-hci",
+  "dep:embedded-io",
+]
+# --- end Velxio overlay ---
+
+[dependencies]
+bt-hci = { version = "0.9", optional = true }
+embedded-io = { version = "0.7", optional = true }
+esp-hal = { version = "~1.2.2", features = ["unstable"] }
+
+
+esp-bootloader-esp-idf = { version = "0.6.0" }
+
+critical-section = "1.2.0"
+esp-backtrace = { version = "0.20.0", features = [
+  "panic-handler",
+  "println",
+] }
+esp-println = { version = "0.18.0" }
+embassy-executor = { version = "0.10", optional = true }
+embassy-futures = { version = "0.1", optional = true }
+embassy-sync = { version = "0.8", optional = true }
+embassy-time = { version = "0.5", optional = true }
+esp-alloc = { version = "0.11", features = ["esp32c6"], optional = true }
+esp-radio = { version = "=1.0.0-beta.1", features = ["esp32c6", "ble", "unstable"], optional = true }
+esp-rtos = { version = "0.4", features = ["esp32c6", "embassy", "esp-radio"], optional = true }
+# "central" is only there because trouble-host 0.7.0 defines
+# gap::GAP_SERVICE_ATTRIBUTE_COUNT (used by #[gatt_server]) for security
+# builds only when central is on; the firmware never scans or connects out.
+trouble-host = { version = "0.7", default-features = false, features = ["peripheral", "central", "gatt", "derive", "default-packet-pool", "security"], optional = true }
+# Bond record in flash (src/bond_store.rs).
+esp-storage = { version = "0.10", features = ["esp32c6"], optional = true }
+# #[gatt_service] puts characteristic values over 20 bytes in a StaticCell.
+static_cell = { version = "2", optional = true }
+
+
+# For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html
+[profile.dev]
+# The default debug profile is too slow and too big for resource-constrained devices.
+# Always build with some optimizations enabled.
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1     # LLVM can perform better optimizations using a single thread
+debug         = 2     # prefer slower builds but better debugging experience
+lto           = 'fat'
+opt-level     = 's'

@@ -1,0 +1,87 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+
+Schedule the measured delay between queued C6 UART frames.
+
+--- a/hw/char/esp32c6_uart.c
++++ b/hw/char/esp32c6_uart.c
+@@ -156,7 +156,7 @@
+     int64_t now = c6_now_ps();
+ 
+     timer_del(&c6->tx_pad_timer);
+-    if (c6->tx_busy && !c6->tx_brk_idle) {
++    if (c6->tx_busy && !c6->tx_brk_idle && !c6->tx_interframe) {
+         if (c6->tx_cur_break) {
+             level = 0;
+         } else if (c6->tx_pad_bit_ps > 0) {
+@@ -198,6 +198,7 @@
+         c6->tx_pad_bits |= ((ctpop32(data) & 1) ^ f->podd) << (stop - 1);
+     }
+     c6->tx_pad_nbits = stop + (f->stop_half + 1) / 2;
++    c6->tx_full_stop_bits = !(f->stop_half & 1);
+     c6->tx_pad_bit_ps = bit;
+     uint64_t sclk = c6->pcr ? esp32c6_pcr_get_clock_hz(c6->pcr, c6->pcr_clk) : 80000000;
+     c6->tx_pad_clock_hz = sclk;
+@@ -278,6 +279,12 @@
+     ESP32UARTState *s = ESP32_UART(c6);
+     int64_t end = c6->tx_end_ps;
+ 
++    if (c6->tx_interframe) {
++        c6->tx_interframe = false;
++        c6_tx_next(c6, end);
++        return;
++    }
++
+     timer_del(&c6->tx_pad_timer);
+     c6_tx_pad_drive(c6, 1);
+     if (c6->tx_cur_break) {
+@@ -296,6 +303,19 @@
+         s->reg[R_UART_INT_RAW] |= C6_INT_TX_BRK_IDLE_DONE;
+     } else {
+         c6_tx_emit(c6, false);
++        if (fifo8_num_used(&s->tx_fifo) && c6->tx_pad_clock_hz &&
++            (c6->tx_pad_div16 >> 4) && c6->tx_full_stop_bits) {
++            /* Queued frames begin two prescaled cycles after the stop bits.
++             * Keep the host byte callback at the original frame deadline. */
++            int64_t next = c6_tx_pad_edge_ps(c6, c6->tx_pad_nbits) +
++                           2000000000000ULL / c6->tx_pad_clock_hz;
++            if (next > end) {
++                c6->tx_interframe = true;
++                c6->tx_end_ps = next;
++                c6_tx_arm(c6);
++                return;
++            }
++        }
+     }
+     c6_tx_next(c6, end);
+ }
+@@ -575,6 +595,7 @@
+     c6->tx_busy = false;
+     c6->tx_cur_break = false;
+     c6->tx_brk_idle = false;
++    c6->tx_interframe = false;
+     c6->brk_armed = false;
+     c6->tx_pad_level = 1;
+     c6->tx_pad_nbits = 0;
+--- a/include/hw/char/esp32c6_uart.h
++++ b/include/hw/char/esp32c6_uart.h
+@@ -49,6 +49,8 @@
+     void (*pad_out)(void *opaque, int signal, int level);
+     void *pad_opaque;
+     bool tx_busy;
++    bool tx_interframe;
++    bool tx_full_stop_bits;
+     bool tx_cur_break;
+     bool tx_brk_idle;
+     bool brk_armed;         /* CONF0.TXD_BRK rose, the break is not sent yet */
+
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -110,7 +110,7 @@
+  * resolved in QEMU for peripheral pad waveforms; 6 adds the RMT TX waveform
+  * on the pads and the RMT RX channels. */
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_c6 = 13;
++const int velxio_cap_c6 = 14;
+ 
+ struct Esp32C6PicsimlabState {
+     MachineState parent;

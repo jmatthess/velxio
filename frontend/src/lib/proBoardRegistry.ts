@@ -25,6 +25,7 @@ import {
   BOARD_SUPPORTS_ESPIDF,
   BOARD_SUPPORTS_MICROPYTHON,
   registerPiFamilyKind,
+  isOssBoardKind,
   type BoardKind,
 } from '../types/board';
 
@@ -238,7 +239,7 @@ export interface ProBoardDef {
    */
   defaultFiles?: Partial<
     Record<
-      'arduino' | 'micropython' | 'espidf' | 'python',
+      'arduino' | 'micropython' | 'espidf' | 'rust' | 'python',
       Array<{ name: string; content: string }>
     >
   >;
@@ -286,6 +287,10 @@ export function getProBoardsVersion(): number {
 export function registerProBoards(defs: ProBoardDef[]): void {
   for (const def of defs) {
     registry.set(def.kind, def);
+    // A kind the OSS build owns (e.g. xiao-esp32c6, once supplied by the
+    // overlay) keeps its OSS label, FQBN and language sets: the overlay def
+    // only adds what OSS has no field for (esp32Family, builtInSd, ...).
+    if (isOssBoardKind(def.kind)) continue;
     const kind = def.kind as BoardKind;
     // Patch the exported maps so every existing read site sees the board —
     // labels also make the picker's ONLINE ad for this kind disappear.
@@ -430,7 +435,7 @@ export function getBoardLineSupport(kind: string): BoardLineSupport | undefined 
  */
 export function getBoardSeedFiles(
   kind: string,
-  mode: 'arduino' | 'micropython' | 'espidf' | 'python',
+  mode: 'arduino' | 'micropython' | 'espidf' | 'rust' | 'python',
 ): Array<{ name: string; content: string }> | undefined {
   const files = registry.get(kind)?.defaultFiles?.[mode];
   return files && files.length ? files : undefined;

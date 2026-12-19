@@ -7,6 +7,8 @@
  *  - SimulatorCanvas.tsx     (decides whether to show the panel on click)
  */
 
+import { LIPO_DEFAULT_CHARGE } from './lipoOcv';
+
 export interface SliderControl {
   type: 'slider';
   key: string;
@@ -607,6 +609,47 @@ export const SENSOR_CONTROLS: Record<string, SensorControlDef> = {
       },
     ],
     defaultValues: { xAxis: 0, yAxis: 0 },
+  },
+
+  // ── LiPo battery (1S): state of charge sets its open-circuit voltage ──────
+  // The part mirrors the slider into the `charge` property, so the SPICE
+  // source follows it while the circuit runs (BatteryParts.ts).
+  'lipo-battery': {
+    title: 'LiPo Battery (1S)',
+    controls: [
+      {
+        type: 'slider',
+        key: 'charge',
+        label: 'Charge',
+        min: 0,
+        max: 100,
+        step: 1,
+        unit: '%',
+        defaultValue: LIPO_DEFAULT_CHARGE,
+      },
+    ],
+    defaultValues: { charge: LIPO_DEFAULT_CHARGE },
+  },
+
+  // ── MAX17048 fuel gauge: the cell voltage when VBAT has no solved net ──────
+  // Wired to a battery, the gauge reads the solved VBAT voltage and this
+  // slider is not used.
+  max17048: {
+    title: 'MAX17048 Fuel Gauge',
+    controls: [
+      {
+        type: 'slider',
+        key: 'voltage',
+        label: 'Cell voltage (battery unwired)',
+        min: 0,
+        max: 4.5,
+        step: 0.01,
+        unit: 'V',
+        defaultValue: 3.85,
+        formatValue: twoDecimal,
+      },
+    ],
+    defaultValues: { voltage: 3.85 },
   },
 };
 

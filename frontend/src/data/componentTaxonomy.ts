@@ -292,7 +292,7 @@ export const SUBCATEGORIES: Partial<Record<ComponentCategory, SubcategoryDef[]>>
     {
       id: 'power',
       label: 'Power & regulators',
-      match: /regulator|battery|power supply|\b78\d\d\b|\b79\d\d\b|lm317|coin cell/,
+      match: /regulator|battery|power supply|boost|buck|dc-dc|\b78\d\d\b|\b79\d\d\b|lm317|coin cell/,
     },
     {
       id: 'instruments',

@@ -26,7 +26,10 @@ import {
   BOARD_KIND_FQBN,
   BOARD_SUPPORTS_ESPIDF,
   BOARD_SUPPORTS_MICROPYTHON,
+  BOARD_SUPPORTS_RUST,
   EMULATED_WIFI_SSIDS,
+  boardSupportsLanguageMode,
+  languageModeForLoad,
   isKnownBoardKind,
   isPiBoardKind,
   isStm32BoardKind,
@@ -80,6 +83,7 @@ import {
   unbindBoard as icUnbindBoard,
   updateWires as icUpdateWires,
   setInterconnectRuntime,
+  getSameBoardNets,
 } from '../simulation/Interconnect';
 import {
   SENSOR_CONTROLS,
@@ -90,6 +94,13 @@ import {
 import { SINGLE_WIRE_SENSOR_MODELS } from '../simulation/sensorModels';
 import type { LineSupport } from '../simulation/line/LineHost';
 import { traceBoardGpio } from '../simulation/PinTrace';
+import {
+  ESP32_FAMILY,
+  esp32FamilySpec,
+  esp32SpecForBoard,
+  isMonitorUart,
+  isOssEsp32Board,
+} from '../types/esp32Chips';
 import {
   attachSpiDevice,
   busRegistry,
@@ -121,9 +132,6 @@ import {
 // the host must not touch. Used here to pre-register them in the start_esp32
 // payload so the worker has them before the firmware runs.
 const SENSOR_COMPONENT_MAP = SINGLE_WIRE_SENSOR_MODELS;
-
-/** Classic ESP32 ADC2 channel → GPIO (soc/adc_channel.h): ch0..9. */
-const ESP32_ADC2_GPIO = [4, 0, 2, 15, 13, 12, 14, 27, 25, 26];
 
 // ── I2C sensor pre-registration ───────────────────────────────────────────────
 // An I2C sensor's worker record is keyed by a slot of its own component
@@ -165,6 +173,9 @@ const I2C_SENSOR_MAP: Record<string, I2cSensorDef> = {
   },
   ds1307: { sensorType: 'ds1307', defaultAddr: 0x68 },
   ds3231: { sensorType: 'ds3231', defaultAddr: 0x68, propertyKeys: ['temperature'] },
+  // Fixed at 0x36. `voltage` is the panel's fallback cell voltage; the part
+  // adds the solved BAT+ voltage (`vcell_mv`) to the same record.
+  max17048: { sensorType: 'max17048', defaultAddr: 0x36, propertyKeys: ['voltage'] },
   ssd1306: { sensorType: 'ssd1306', defaultAddr: 0x3c },
   pcf8574: { sensorType: 'pcf8574', defaultAddr: 0x27, addrProp: 'i2cAddress' },
 };
@@ -245,8 +256,13 @@ export class Esp32BridgeShim {
    *
    * Keyed by pin, and the shim is already per-board, so two boards each with a
    * pixel on GPIO 6 stay separate.
+   *
+   * Several sinks per pin: every part of a DIN -> DOUT chain listens on the
+   * pin at the head of the chain and keeps its own slice of the frame
+   * (attachWs2812Feed), and so do parts wired in parallel to one GPIO. One
+   * sink per pin let only the last part attached see any frame.
    */
-  private ws2812Sinks = new Map<number, (pixels: Ws2812Pixel[]) => void>();
+  private ws2812Sinks = new Map<number, Set<(pixels: Ws2812Pixel[]) => void>>();
 
   /**
    * The board's SPI lane when the firmware runs in a backend worker (project
@@ -333,6 +349,8 @@ export class Esp32BridgeShim {
       i2c: this.i2cLane.poll().i2c,
       uart: this.uartLane.poll(this.sensorOwners.values()).uart,
       pulls: this.pullLane.poll().pulls,
+      // The wires between pads of this board alone: the worker relays them.
+      board_nets: getSameBoardNets(bridge.boardId),
     });
   }
 
@@ -578,20 +596,30 @@ export class Esp32BridgeShim {
    * attached. Returns the unsubscribe, like every other part subscription.
    */
   subscribeWs2812(pin: number, sink: (pixels: Ws2812Pixel[]) => void): () => void {
-    this.ws2812Sinks.set(pin, sink);
+    let sinks = this.ws2812Sinks.get(pin);
+    if (!sinks) {
+      sinks = new Set();
+      this.ws2812Sinks.set(pin, sinks);
+    }
+    // The set, not the map entry: adoptPartsFrom hands this same set to a
+    // rebuilt shim, and this unsubscribe must still reach it there.
+    const own = sinks;
+    own.add(sink);
     return () => {
-      if (this.ws2812Sinks.get(pin) === sink) this.ws2812Sinks.delete(pin);
+      own.delete(sink);
     };
   }
 
   /** The store hands a frame the engine decoded to whoever claimed that pin. */
   publishWs2812(pin: number, pixels: Ws2812Pixel[]): void {
-    const sink = this.ws2812Sinks.get(pin);
-    if (!sink) return;
-    try {
-      sink(pixels);
-    } catch (e) {
-      console.warn(`[Esp32BridgeShim] ws2812 sink for pin ${pin} threw`, e);
+    const sinks = this.ws2812Sinks.get(pin);
+    if (!sinks) return;
+    for (const sink of [...sinks]) {
+      try {
+        sink(pixels);
+      } catch (e) {
+        console.warn(`[Esp32BridgeShim] ws2812 sink for pin ${pin} threw`, e);
+      }
     }
   }
 
@@ -692,29 +720,14 @@ export class Esp32BridgeShim {
   private adcChannelForPin(pin: number): number {
     const b = this.bridge as unknown as { adcChannelForGpio?: (gpio: number) => number };
     if (typeof b.adcChannelForGpio === 'function') return b.adcChannelForGpio(pin);
-    const kind = this.bridge.boardKind as string;
-    if (kind === 'esp32-s3' || kind === 'xiao-esp32-s3' || kind === 'arduino-nano-esp32') {
-      if (pin >= 1 && pin <= 10) return pin - 1;
-      if (pin >= 11 && pin <= 20) return 10 + (pin - 11);
-      return -1;
-    }
-    if (
-      kind === 'esp32-c3' ||
-      kind === 'xiao-esp32-c3' ||
-      kind === 'aitewinrobot-esp32c3-supermini'
-    ) {
-      return pin >= 0 && pin <= 5 ? pin : -1;
-    }
-    if (pin >= 36 && pin <= 39) return pin - 36; // GPIO 36→CH0 … 39→CH3
-    if (pin >= 32 && pin <= 35) return pin - 28; // GPIO 32→CH4 … 35→CH7
-    // Classic ESP32 ADC2: GPIO4/0/2/15/13/12/14/27/25/26 → ch0..9, answered as
-    // 10 + ch (channels ≥ 10 are the second unit, the same convention the S3
-    // map above uses for GPIO11-20). Until 2026-10-29 these pins answered -1,
-    // so setAdcVoltage dropped the value and analogRead() read 0 on every
-    // engine: a pH probe on GPIO27 and an NTC on GPIO26 printed pH 0.0 / -90 C.
-    const adc2 = ESP32_ADC2_GPIO.indexOf(pin);
-    if (adc2 >= 0) return 10 + adc2;
-    return -1;
+    // Per chip (types/esp32Chips.ts). The classic ESP32's ADC2 pads
+    // (GPIO4/0/2/15/13/12/14/27/25/26) answer 10 + ch, the same convention the
+    // S3 map uses for GPIO11-20. Until 2026-10-29 they answered -1, so
+    // setAdcVoltage dropped the value and analogRead() read 0 on every engine:
+    // a pH probe on GPIO27 and an NTC on GPIO26 printed pH 0.0 / -90 C.
+    // A kind with no table entry (overlay board) keeps the classic map.
+    const spec = esp32SpecForBoard(this.bridge.boardKind) ?? ESP32_FAMILY.esp32;
+    return spec.adcChannelForGpio(pin);
   }
 
   setAdcVoltage(pin: number, voltage: number): boolean {
@@ -899,7 +912,13 @@ export class Esp32BridgeShim {
     // A NeoPixel part subscribed to the OLD shim and will not re-attach for a
     // bridge rebuild, so without this the pixel goes black on the first
     // recompile and never comes back.
-    for (const [pin, sink] of prev.ws2812Sinks) this.ws2812Sinks.set(pin, sink);
+    // The same set where this shim has none yet, so the parts' unsubscribes
+    // (which hold that set) still work after the rebuild.
+    for (const [pin, sinks] of prev.ws2812Sinks) {
+      const mine = this.ws2812Sinks.get(pin);
+      if (!mine) this.ws2812Sinks.set(pin, sinks);
+      else for (const s of sinks) mine.add(s);
+    }
     // SPI and I2C need nothing here: a device is on the board's bus because
     // its pins are on a controller's nets, and the fabric holds that binding
     // across every rebuild of the shim (project board-buses-2026-09).
@@ -1491,6 +1510,16 @@ export function readCanvasSdCardImage(): Uint8Array | null {
 }
 
 export const getEsp32Bridge = (id: string) => esp32BridgeMap.get(id);
+
+/**
+ * Serial-monitor input to an ESP32 board: `sendMonitorBytes` (UART0, plus the
+ * USB-Serial-JTAG on a C6). A bridge from an overlay factory that predates it
+ * gets the old UART0-only send.
+ */
+export function sendEsp32MonitorBytes(bridge: Esp32Bridge, bytes: number[]): void {
+  if (typeof bridge.sendMonitorBytes === 'function') bridge.sendMonitorBytes(bytes);
+  else bridge.sendSerialBytes(bytes);
+}
 export const getStm32Bridge = (id: string) => stm32BridgeMap.get(id);
 
 /** Set a board's WiFi status (used by the pro PIO peripheral to surface the
@@ -1500,27 +1529,12 @@ export const setBoardWifiStatus = (id: string, ws: WifiStatus) =>
     boards: s.boards.map((b) => (b.id === id ? { ...b, wifiStatus: ws } : b)),
   }));
 
-// Xtensa-based ESP32 boards — use QEMU bridge (backend)
-const ESP32_KINDS = new Set<BoardKind>([
-  'esp32',
-  'esp32-devkit-c-v4',
-  'esp32-cam',
-  'wemos-lolin32-lite',
-  'esp32-s3',
-  'xiao-esp32-s3',
-  'arduino-nano-esp32',
-]);
-
-// RISC-V ESP32 boards — also use QEMU bridge (qemu-system-riscv32 -M esp32c3)
-// The browser-side Esp32C3Simulator cannot handle the 150+ ROM functions ESP-IDF needs.
-const ESP32_RISCV_KINDS = new Set<BoardKind>([
-  'esp32-c3',
-  'xiao-esp32-c3',
-  'aitewinrobot-esp32c3-supermini',
-]);
-
+// ESP32 boards (Xtensa and RISC-V) all use the QEMU bridge (backend); the
+// RISC-V ones run qemu-system-riscv32. The browser-side Esp32C3Simulator
+// cannot handle the 150+ ROM functions ESP-IDF needs. Which kinds, and which
+// chip each carries, is the table in types/esp32Chips.ts.
 function isEsp32Kind(kind: BoardKind): boolean {
-  if (ESP32_KINDS.has(kind) || ESP32_RISCV_KINDS.has(kind)) return true;
+  if (isOssEsp32Board(kind)) return true;
   // Overlay-registered ESP32-class boards route through the same bridge path.
   return getProBoard(kind)?.esp32Family !== undefined;
 }
@@ -1554,12 +1568,12 @@ export function sketchUsesWifi(files: Array<{ content: string }>): boolean {
 }
 
 function isRiscVEsp32Kind(kind: BoardKind): boolean {
-  const fam = getProBoard(kind)?.esp32Family;
-  return ESP32_RISCV_KINDS.has(kind) || fam === 'esp32-c3' || fam === 'esp32-c6';
+  if (esp32SpecForBoard(kind)?.riscv) return true;
+  return esp32FamilySpec(getProBoard(kind)?.esp32Family)?.riscv ?? false;
 }
 
 // ── Component type ────────────────────────────────────────────────────────
-interface Component {
+export interface Component {
   id: string;
   metadataId: string;
   x: number;
@@ -1591,6 +1605,8 @@ export interface CanvasCommand {
   undo(): void;
 }
 
+export type CanvasPositions = ReadonlyMap<string, { x: number; y: number }>;
+
 const HISTORY_MAX = 50;
 
 // ── Store interface ───────────────────────────────────────────────────────
@@ -1615,16 +1631,36 @@ export interface BoardClipboard {
 /** A copied component: its part, properties and where it was (the paste
  *  lands offset from there). Custom chips carry their sources in
  *  properties, so copying properties copies the chip. */
-export interface ComponentClipboard {
-  metadataId: string;
-  x: number;
-  y: number;
-  properties: Record<string, unknown>;
+type ClipboardEndpoint = { id: string; pin: string; x: number; y: number } &
+  ({ metadataId: string } | { boardKind: BoardKind });
+
+interface ClipboardWire {
+  start: ClipboardEndpoint;
+  end: ClipboardEndpoint;
+  color: string;
+}
+
+function clipboardPeerBoard(
+  boards: BoardInstance[],
+  peer: Extract<ClipboardEndpoint, { boardKind: BoardKind }>,
+): BoardInstance | undefined {
+  const sameKind = boards.filter((board) => board.boardKind === peer.boardKind);
+  const exact = sameKind.find((board) => board.id === peer.id);
+  if (exact) return exact;
+  if (sameKind.length > 0) return sameKind.length === 1 ? sameKind[0] : undefined;
+
+  // XIAO ESP32 variants share these edge pad labels and positions.
+  const xiaoEsp32 = /^xiao-esp32-?(?:c3|c6|s3)$/;
+  if (!xiaoEsp32.test(peer.boardKind) || !/^(?:D(?:[0-9]|10)|GND|3V3|5V)$/.test(peer.pin)) {
+    return undefined;
+  }
+  const compatible = boards.filter((board) => xiaoEsp32.test(board.boardKind));
+  return compatible.length === 1 ? compatible[0] : undefined;
 }
 
 export type CanvasClipboard =
   | { kind: 'board'; board: BoardClipboard }
-  | { kind: 'component'; component: ComponentClipboard };
+  | { kind: 'components'; components: Component[]; wires: ClipboardWire[] };
 
 interface SimulatorState {
   // ── Multi-board state ───────────────────────────────────────────────────
@@ -1658,22 +1694,29 @@ interface SimulatorState {
   updateBoard: (boardId: string, updates: Partial<BoardInstance>) => void;
   /** Turn a board 90 degrees clockwise and re-stamp its wire endpoints. */
   rotateBoard: (boardId: string) => void;
-  /** The canvas clipboard: the last board or component copied (one slot,
+  /** The canvas clipboard: the last board or set of components copied (one slot,
    *  last copy wins). Null = nothing copied yet. */
   canvasClipboard: CanvasClipboard | null;
   copyBoard: (boardId: string) => void;
-  copyComponent: (componentId: string) => void;
+  copyComponents: (componentIds: string[]) => void;
   /** Place what canvasClipboard holds: a board to the right of `nearBoardId`
-   *  (or of the copied board), a component next to where it was copied.
-   *  Recorded for undo when it is a component. Returns what was created. */
-  pasteClipboard: (nearBoardId?: string) => { kind: 'board' | 'component'; id: string } | null;
+   *  (or of the copied board), or a group offset from its original location.
+   *  Records the group and any restored connections in a single undo step. */
+  pasteClipboard: (
+    nearBoardId?: string,
+    preserveConnections?: boolean,
+  ) => { kind: 'board'; id: string } | { kind: 'components'; ids: string[] } | null;
   setBoardPosition: (pos: { x: number; y: number }, boardId?: string) => void;
   setActiveBoardId: (boardId: string) => void;
   /**
    * Record a board's build. `extras.uf2` is the RP2 hardware-flash artifact
    * (see BoardInstance.compiledUf2); omitted/null for every other family.
    */
-  compileBoardProgram: (boardId: string, program: string, extras?: { uf2?: string | null }) => void;
+  compileBoardProgram: (
+    boardId: string,
+    program: string,
+    extras?: { uf2?: string | null; firmwareKind?: string | null },
+  ) => void;
   loadMicroPythonProgram: (
     boardId: string,
     files: Array<{ name: string; content: string }>,
@@ -1842,7 +1885,11 @@ interface SimulatorState {
    */
   recordAddComponent: (component: Component) => void;
   recordRemoveComponent: (id: string) => void;
+  recordRemoveComponents: (ids: string[]) => void;
   recordMove: (id: string, from: { x: number; y: number }, to: { x: number; y: number }) => void;
+  groupMoveInProgress: boolean;
+  previewGroupMove: (positions: CanvasPositions) => void;
+  recordGroupMove: (from: CanvasPositions, to: CanvasPositions) => void;
   recordRotate: (id: string, prevRotation: number, nextRotation: number) => void;
   recordSetProperty: (id: string, key: string, prevValue: unknown, nextValue: unknown) => void;
   recordAddWire: (wire: Wire) => void;
@@ -2057,6 +2104,68 @@ function withoutLiveSensorValues(c: Component): Component['properties'] {
 }
 
 export const useSimulatorStore = create<SimulatorState>((set, get) => {
+  function positionGroup(positions: CanvasPositions, preview = false) {
+    set((s) => {
+      const deltas = new Map<string, { x: number; y: number }>();
+      const move = <T extends { id: string; x: number; y: number }>(item: T): T => {
+        const pos = positions.get(item.id);
+        if (!pos || (pos.x === item.x && pos.y === item.y)) return item;
+        deltas.set(item.id, { x: pos.x - item.x, y: pos.y - item.y });
+        return { ...item, ...pos };
+      };
+      const components = s.components.map(move);
+      const boards = s.boards.map(move);
+      if (!deltas.size) return s;
+      const wires = s.wires.map((wire) => {
+        const start = deltas.get(wire.start.componentId);
+        const end = deltas.get(wire.end.componentId);
+        if (!start && !end) return wire;
+        return {
+          ...wire,
+          start: start ? { ...wire.start, x: wire.start.x + start.x, y: wire.start.y + start.y } : wire.start,
+          end: end ? { ...wire.end, x: wire.end.x + end.x, y: wire.end.y + end.y } : wire.end,
+          waypoints: start && end
+            ? wire.waypoints.map((point) => ({ x: point.x + start.x, y: point.y + start.y }))
+            : wire.waypoints,
+        };
+      });
+      return {
+        components,
+        boards: boards.some((board, index) => board !== s.boards[index]) ? boards : s.boards,
+        boardPosition: positions.get(s.activeBoardId ?? '') ?? s.boardPosition,
+        wires,
+        groupMoveInProgress: preview,
+      };
+    });
+  }
+
+  function settleGroup(positions: CanvasPositions) {
+    const state = get();
+    for (const id of positions.keys()) state.reseatComponentOnBreadboard(id);
+    state.recalculateAllWirePositions();
+  }
+
+  function recordAddComponents(components: Component[], wires: Wire[]) {
+    const addedIds = new Set(components.map((component) => component.id));
+    get().pushCommand({
+      description: components.length === 1 ? `Add ${components[0].metadataId}` : 'Paste components',
+      execute: () => set((s) => ({
+        components: [...s.components, ...components],
+        wires: wires.length ? [...s.wires, ...wires] : s.wires,
+      })),
+      undo: () => set((s) => {
+        const remaining = s.wires.filter(
+          (wire) => !addedIds.has(wire.start.componentId) && !addedIds.has(wire.end.componentId),
+        );
+        return {
+          components: s.components.filter((component) => !addedIds.has(component.id)),
+          wires: remaining,
+          selectedWireId: remaining.some((wire) => wire.id === s.selectedWireId) ? s.selectedWireId : null,
+        };
+      }),
+    });
+  }
+
   // Initialise runtime objects for the default board
   const initialPm = new PinManager();
   pinManagerMap.set(INITIAL_BOARD_ID, initialPm);
@@ -2147,7 +2256,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
     // UART0 only, as in setBoardType: a bridge that names another UART is
     // talking to a peripheral on the header, not to the console.
     const serialCallback = (ch: string, uart?: number) => {
-      if (!uart) appendSerial(id, ch);
+      if (isMonitorUart(uart)) appendSerial(id, ch); // UART0, or a console uart (C6 USJ)
     };
 
     if (isPiBoardKind(boardKind)) {
@@ -2374,6 +2483,13 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       // Still unknown: wait (a settled registry makes Run say why it cannot).
       if (!isKnownBoardKind(kind)) continue;
       pendingBoardKinds.delete(id);
+      // The registry now knows the kind: re-validate the mode that was kept
+      // while it was unknown (see languageModeForLoad).
+      if (board.languageMode && !boardSupportsLanguageMode(kind, board.languageMode)) {
+        set((s) => ({
+          boards: s.boards.map((bb) => (bb.id === id ? { ...bb, languageMode: 'arduino' } : bb)),
+        }));
+      }
       attachBoardRuntime(id, kind, pm);
       // The part of addBoard that read the registry before it knew the kind.
       if (isPiBoardKind(kind)) {
@@ -2390,8 +2506,10 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
         esp32BridgeEpoch: s.esp32BridgeEpoch + 1,
       }));
       // A build that finished while the board waited goes into the new runtime.
-      const program = get().boards.find((b) => b.id === id)?.compiledProgram;
-      if (program) get().compileBoardProgram(id, program);
+      const waiting = get().boards.find((b) => b.id === id);
+      const program = waiting?.compiledProgram;
+      if (program)
+        get().compileBoardProgram(id, program, { firmwareKind: waiting?.firmwareKind ?? null });
     }
   }
 
@@ -2399,10 +2517,13 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
     // UART0 only, as in setBoardType: a bridge that names another UART is
     // talking to a peripheral on the header, not to the console.
     const serialCallback = (ch: string, uart?: number) => {
-      if (!uart) appendSerial(id, ch);
+      if (isMonitorUart(uart)) appendSerial(id, ch); // UART0, or a console uart (C6 USJ)
     };
     const bridge = createEsp32Bridge(id, boardKind);
     bridge.onSerialData = serialCallback;
+    // A capability notice (e.g. no C6 machine in this server's QEMU): the
+    // bridge printed it on the monitor; make sure the monitor is open.
+    bridge.onNotice = () => set({ serialMonitorOpen: true });
     bridge.onError = (message: string) => {
       // Surface backend/worker errors in the Serial Monitor so the user sees
       // a clear reason instead of a board that silently never boots. The
@@ -2793,50 +2914,103 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       });
     },
 
-    copyComponent: (componentId: string) => {
-      const c = get().components.find((x) => x.id === componentId);
-      if (!c) return;
+    copyComponents: (componentIds) => {
+      const { boards, components, wires } = get();
+      const selected = new Set(componentIds);
+      const parts = components.filter((component) => selected.has(component.id));
+      if (!parts.length) return;
+      const captureEndpoint = (endpoint: WireEndpoint): ClipboardEndpoint | undefined => {
+        const part = components.find((component) => component.id === endpoint.componentId)
+          ?? boards.find((board) => board.id === endpoint.componentId);
+        if (!part) return undefined;
+        return {
+          id: part.id,
+          pin: endpoint.pinName,
+          x: endpoint.x - part.x,
+          y: endpoint.y - part.y,
+          ...('metadataId' in part ? { metadataId: part.metadataId } : { boardKind: part.boardKind }),
+        };
+      };
+      const connections: ClipboardWire[] = [];
+      for (const wire of wires) {
+        if (wire.bb || (!selected.has(wire.start.componentId) && !selected.has(wire.end.componentId))) continue;
+        const start = captureEndpoint(wire.start);
+        const end = captureEndpoint(wire.end);
+        if (start && end) connections.push({ start, end, color: wire.color });
+      }
       set({
         canvasClipboard: {
-          kind: 'component',
-          component: {
-            metadataId: c.metadataId,
-            x: c.x,
-            y: c.y,
-            properties: JSON.parse(JSON.stringify(c.properties ?? {})),
-          },
+          kind: 'components',
+          components: parts.map((part) => ({
+            ...part,
+            properties: JSON.parse(JSON.stringify(part.properties ?? {})),
+          })),
+          wires: connections,
         },
       });
     },
 
-    pasteClipboard: (nearBoardId?: string) => {
-      const clipboard = get().canvasClipboard;
+    pasteClipboard: (nearBoardId, preserveConnections = false) => {
+      const state = get();
+      const clipboard = state.canvasClipboard;
       if (!clipboard) return null;
-      if (clipboard.kind === 'component') {
-        const src = clipboard.component;
-        // Down-right of the original, stepping again while another part
-        // already sits there, so repeated pastes fan out.
+      if (clipboard.kind === 'components') {
+        // Offset the entire group together so the layout survives each paste.
         const STEP = 30;
-        let x = src.x + STEP;
-        let y = src.y + STEP;
-        const taken = (px: number, py: number) =>
-          get().components.some((c) => Math.abs(c.x - px) < 4 && Math.abs(c.y - py) < 4);
-        for (let i = 0; i < 50 && taken(x, y); i++) {
-          x += STEP;
-          y += STEP;
+        let offset = STEP;
+        const overlaps = (amount: number) => clipboard.components.some((part) =>
+          state.components.some((existing) =>
+            Math.abs(existing.x - part.x - amount) < 4 && Math.abs(existing.y - part.y - amount) < 4,
+          ),
+        );
+        for (let attempt = 0; attempt < 50 && overlaps(offset); attempt++) offset += STEP;
+
+        const occupiedIds = new Set([...state.components, ...state.boards].map(({ id }) => id));
+        const pasted = new Map<string, Component>();
+        for (const part of clipboard.components) {
+          const prefix = part.metadataId.replace(/-/g, '_');
+          const id = occupiedIds.has(part.id) ? `${prefix}_${generateUUID().replace(/-/g, '_')}` : part.id;
+          pasted.set(part.id, {
+            ...part,
+            id,
+            x: part.x + offset,
+            y: part.y + offset,
+            properties: JSON.parse(JSON.stringify(part.properties)),
+          });
         }
-        // Same id scheme as createComponentFromMetadata (underscores keep the
-        // id safe inside SPICE names).
-        const prefix = src.metadataId.replace(/-/g, '_');
-        const id = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
-        get().recordAddComponent({
-          id,
-          metadataId: src.metadataId,
-          x,
-          y,
-          properties: JSON.parse(JSON.stringify(src.properties)),
-        } as Parameters<SimulatorState['recordAddComponent']>[0]);
-        return { kind: 'component', id };
+        const resolveEndpoint = (endpoint: ClipboardEndpoint): WireEndpoint | undefined => {
+          const target = 'boardKind' in endpoint
+            ? clipboardPeerBoard(state.boards, endpoint)
+            : pasted.get(endpoint.id) ?? state.components.find(
+              (part) => part.id === endpoint.id && part.metadataId === endpoint.metadataId,
+            );
+          if (!target) return undefined;
+          return {
+            componentId: target.id,
+            pinName: endpoint.pin,
+            x: target.x + endpoint.x,
+            y: target.y + endpoint.y,
+          };
+        };
+        const wires: Wire[] = [];
+        if (preserveConnections) {
+          for (const connection of clipboard.wires) {
+            const start = resolveEndpoint(connection.start);
+            const end = resolveEndpoint(connection.end);
+            if (!start || !end) continue;
+            wires.push({
+              id: `wire-${generateUUID()}`,
+              start,
+              end,
+              waypoints: [],
+              autoRouted: true,
+              color: connection.color,
+            });
+          }
+        }
+        const components = [...pasted.values()];
+        recordAddComponents(components, wires);
+        return { kind: 'components', ids: components.map(({ id }) => id) };
       }
       const clip = clipboard.board;
       const near = nearBoardId ? get().boards.find((b) => b.id === nearBoardId) : undefined;
@@ -2935,7 +3109,18 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
         addBoard(b.boardKind, b.x, b.y, b.id);
         // Apply the rest of the saved fields that addBoard doesn't set.
         const patch: Partial<BoardInstance> = {};
-        if (b.languageMode && b.languageMode !== 'arduino') patch.languageMode = b.languageMode;
+        // A saved mode the board cannot run (a hand-edited .vlx, or a project
+        // from a build that supported more) falls back to Arduino instead of
+        // putting the board into a mode with no compiler for it.
+        const loadedMode = languageModeForLoad(
+          b.boardKind as BoardKind,
+          b.languageMode as LanguageMode | undefined,
+        );
+        if (loadedMode !== 'arduino') patch.languageMode = loadedMode;
+        if (typeof b.activeFileGroupId === 'string' &&
+            Object.hasOwn(payload.fileGroups, b.activeFileGroupId)) {
+          patch.activeFileGroupId = b.activeFileGroupId;
+        }
         if (b.name && b.name.trim()) patch.name = b.name;
         if (b.rotation) patch.rotation = normalizeRotation(b.rotation);
         // P2.4 — restore per-board persisted fields that ride in boards_json.
@@ -3020,7 +3205,11 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       useEditorStore.getState().setActiveGroup(board.activeFileGroupId);
     },
 
-    compileBoardProgram: (boardId: string, program: string, extras?: { uf2?: string | null }) => {
+    compileBoardProgram: (
+      boardId: string,
+      program: string,
+      extras?: { uf2?: string | null; firmwareKind?: string | null },
+    ) => {
       const board = get().boards.find((b) => b.id === boardId);
       if (!board) {
         console.warn(`[compileBoardProgram] board not found: ${boardId}`);
@@ -3035,7 +3224,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
         // Note: isEsp32Kind() includes C3 boards, so they route through Esp32Bridge
         // for full WiFi/BLE emulation via qemu-system-riscv32.
         const esp32Bridge = getEsp32Bridge(boardId);
-        if (esp32Bridge) esp32Bridge.loadFirmware(program);
+        if (esp32Bridge) esp32Bridge.loadFirmware(program, extras?.firmwareKind ?? null);
       } else if (isStm32BoardKind(board.boardKind)) {
         // STM32: send the compiled .elf (base64) to QEMU via the bridge.
         getStm32Bridge(boardId)?.loadFirmware(program);
@@ -3088,10 +3277,11 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       // The .uf2 rides along for RP2 boards (hardware flash); everything
       // else leaves it null so a stale one never outlives its build.
       const compiledUf2 = extras?.uf2 ?? null;
+      const firmwareKind = extras?.firmwareKind ?? null;
       set((s) => {
         const boards = s.boards.map((b) =>
           b.id === boardId
-            ? { ...b, compiledProgram: program, compiledSourceHash, compiledUf2 }
+            ? { ...b, compiledProgram: program, compiledSourceHash, compiledUf2, firmwareKind }
             : b,
         );
         const isActive = s.activeBoardId === boardId;
@@ -3392,9 +3582,10 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       const board = get().boards.find((b) => b.id === boardId);
       if (!board) return;
 
-      // Only allow MicroPython / ESP-IDF for supported boards
+      // Only allow MicroPython / ESP-IDF / Rust for supported boards
       if (mode === 'micropython' && !BOARD_SUPPORTS_MICROPYTHON.has(board.boardKind)) return;
       if (mode === 'espidf' && !BOARD_SUPPORTS_ESPIDF.has(board.boardKind)) return;
+      if (mode === 'rust' && !BOARD_SUPPORTS_RUST.has(board.boardKind)) return;
 
       // Stop any running simulation
       if (board.running) get().stopBoard(boardId);
@@ -3415,6 +3606,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
                 compiledProgram: null,
                 compiledUf2: null,
                 hasWifi: undefined,
+                firmwareKind: null,
               }
             : b,
         ),
@@ -3428,9 +3620,9 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       editorStore.deleteFileGroup(board.activeFileGroupId);
       const modeSeed = getBoardSeedFiles(
         board.boardKind,
-        mode === 'micropython' || mode === 'espidf' ? mode : 'arduino',
+        mode === 'micropython' || mode === 'espidf' || mode === 'rust' ? mode : 'arduino',
       );
-      editorStore.createFileGroup(board.activeFileGroupId, modeSeed ?? mode);
+      editorStore.createFileGroup(board.activeFileGroupId, modeSeed ?? mode, board.boardKind);
       editorStore.setActiveGroup(board.activeFileGroupId);
     },
 
@@ -3654,7 +3846,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
           // Ensure firmware is loaded into the bridge (handles page-refresh case
           // where _pendingFirmware is lost but compiledProgram is still in store).
           if (!esp32Bridge.hasFirmware() && board.compiledProgram) {
-            esp32Bridge.loadFirmware(board.compiledProgram);
+            esp32Bridge.loadFirmware(board.compiledProgram, board.firmwareKind ?? null);
           }
 
           esp32Bridge.connect();
@@ -3927,13 +4119,14 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       // Interconnect still sees every byte with its UART number and routes
       // it to a wired board; parts listen on the UART TX bus.
       const serialCallback = (ch: string, uart?: number) => {
-        if (!uart) appendSerial(boardId, ch);
+        if (isMonitorUart(uart)) appendSerial(boardId, ch); // UART0, or a console uart (C6 USJ)
       };
 
       if (isEsp32Kind(type as BoardKind)) {
         // ESP32: use bridge, not AVR simulator
         const bridge = createEsp32Bridge(boardId, type as BoardKind);
         bridge.onSerialData = serialCallback;
+        bridge.onNotice = () => set({ serialMonitorOpen: true });
         bridge.onPinChange = (gpioPin, state) => {
           const boardPm = pinManagerMap.get(boardId);
           if (boardPm) boardPm.triggerPinChange(gpioPin, state, 'mcu');
@@ -4074,13 +4267,14 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       // Interconnect still sees every byte with its UART number and routes
       // it to a wired board; parts listen on the UART TX bus.
       const serialCallback = (ch: string, uart?: number) => {
-        if (!uart) appendSerial(boardId, ch);
+        if (isMonitorUart(uart)) appendSerial(boardId, ch); // UART0, or a console uart (C6 USJ)
       };
 
       if (isEsp32Kind(boardType as BoardKind)) {
         // ESP32: create bridge + shim (same as setBoardType)
         const bridge = createEsp32Bridge(boardId, boardType as BoardKind);
         bridge.onSerialData = serialCallback;
+        bridge.onNotice = () => set({ serialMonitorOpen: true });
         bridge.onPinChange = (gpioPin, state) => {
           const boardPm = pinManagerMap.get(boardId);
           if (boardPm) boardPm.triggerPinChange(gpioPin, state, 'mcu');
@@ -4982,53 +5176,77 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
     // (drag-end, click finalised, agent tool execute) — distinct from the
     // raw mutators above which can be called per-frame during a drag.
 
-    recordAddComponent: (component) => {
-      get().pushCommand({
-        description: `Add ${component.metadataId}`,
-        execute: () => set((s) => ({ components: [...s.components, component] })),
-        undo: () =>
-          set((s) => ({
-            components: s.components.filter((c) => c.id !== component.id),
-            // Mirror the cascade in removeComponent so a redo→undo round
-            // trip of an add-then-wired pair stays consistent.
-            wires: s.wires.filter(
-              (w) => w.start.componentId !== component.id && w.end.componentId !== component.id,
-            ),
-          })),
-      });
-    },
+    recordAddComponent: (component) => recordAddComponents([component], []),
 
-    recordRemoveComponent: (id) => {
+    recordRemoveComponent: (id) => get().recordRemoveComponents([id]),
+
+    recordRemoveComponents: (ids) => {
       const state = get();
-      const removed = state.components.find((c) => c.id === id);
-      if (!removed) return;
-      // Capture wires that will be cascaded too — undo must restore both
-      // the component AND its wires together.
-      const removedWires = state.wires.filter(
-        (w) => w.start.componentId === id || w.end.componentId === id,
-      );
+      const selection = new Set(ids);
+      const removed = state.components.filter((c) => selection.has(c.id));
+      if (!removed.length) return;
+      const removedIds = new Set(removed.map((c) => c.id));
+      const connected = (w: Wire) => removedIds.has(w.start.componentId) || removedIds.has(w.end.componentId);
+      const removedWires = state.wires.filter(connected);
+      const removedWireIds = new Set(removedWires.map((w) => w.id));
+      const restore = <T extends { id: string }>(current: T[], before: T[], ids: Set<string>): T[] => {
+        const items = [...current];
+        before.forEach((item, index) => {
+          if (ids.has(item.id)) items.splice(index, 0, item);
+        });
+        return items;
+      };
       get().pushCommand({
-        description: `Remove ${removed.metadataId}`,
+        description: removed.length === 1 ? `Remove ${removed[0].metadataId}` : 'Remove components',
         execute: () =>
           set((s) => ({
-            components: s.components.filter((c) => c.id !== id),
-            wires: s.wires.filter((w) => w.start.componentId !== id && w.end.componentId !== id),
+            components: s.components.filter((c) => !removedIds.has(c.id)),
+            wires: s.wires.filter((w) => !connected(w)),
+            selectedWireId: s.selectedWireId && removedWireIds.has(s.selectedWireId) ? null : s.selectedWireId,
           })),
         undo: () => {
           set((s) => ({
-            components: [...s.components, removed],
-            wires: [...s.wires, ...removedWires],
+            components: restore(s.components, state.components, removedIds),
+            wires: restore(s.wires, state.wires, removedWireIds),
           }));
           // Recalc this part's wire endpoints once it re-mounts. Without this
           // a rotated component restored via Ctrl+Z keeps the unrotated wire
           // coords captured at delete time, so its wires sit off the pins
           // until the user rotates again (issue #232). rAF waits for the DOM
           // node so calculatePinPosition can read the wrapper geometry.
-          const recalc = () => get().updateWirePositions(id);
+          const recalc = () => {
+            for (const id of removedIds) get().updateWirePositions(id);
+          };
           if (typeof requestAnimationFrame === 'function') requestAnimationFrame(recalc);
           else recalc();
         },
       });
+    },
+
+    groupMoveInProgress: false,
+
+    previewGroupMove: (positions) => positionGroup(positions, true),
+
+    recordGroupMove: (from, to) => {
+      const moved = [...from].some(([id, start]) => {
+        const end = to.get(id);
+        return end && (end.x !== start.x || end.y !== start.y);
+      });
+      if (moved) {
+        get().pushCommand({
+          description: 'Move components',
+          execute: () => {
+            positionGroup(to);
+            settleGroup(to);
+          },
+          undo: () => {
+            positionGroup(from);
+            settleGroup(from);
+          },
+        }, { applyNow: false });
+        settleGroup(to);
+      }
+      set({ groupMoveInProgress: false });
     },
 
     recordMove: (id, from, to) => {
@@ -5174,7 +5392,8 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       } else if (isEsp32Kind(board.boardKind)) {
         const esp32Bridge = getEsp32Bridge(boardId);
         if (esp32Bridge) {
-          esp32Bridge.sendSerialBytes(Array.from(bytes));
+          // The monitor's console input: UART0, plus the USJ on a C6.
+          sendEsp32MonitorBytes(esp32Bridge, Array.from(bytes));
         }
       } else {
         let latin1 = '';
@@ -5238,7 +5457,8 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       } else if (isEsp32Kind(board.boardKind)) {
         const esp32Bridge = getEsp32Bridge(boardId);
         if (esp32Bridge) {
-          esp32Bridge.sendSerialBytes(Array.from(new TextEncoder().encode(text)));
+          // The monitor's console input: UART0, plus the USJ on a C6.
+          sendEsp32MonitorBytes(esp32Bridge, Array.from(new TextEncoder().encode(text)));
         }
       } else {
         getBoardSimulator(boardId)?.serialWrite(text);

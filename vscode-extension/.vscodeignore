@@ -13,6 +13,7 @@ webview/package*.json
 webview/tsconfig.json
 webview/vite.config.ts
 webview/index.html
+webview/scripts/**
 
 # Build + dev artefacts
 **/*.ts
@@ -29,3 +30,10 @@ DEVELOPMENT.md
 
 # Previously-published artefacts
 *.vsix
+test/**
+scripts/build-examples-index.mjs
+scripts/install-local.mjs
+scripts/bundle-backend.mjs
+
+# The bundled backend ships whole, dotfiles of the Rust template included.
+!backend/**

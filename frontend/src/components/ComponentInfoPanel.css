@@ -161,6 +161,12 @@
   line-height: 1.5;
 }
 
+.cip-doc img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
 .cip-doc h1,
 .cip-doc h2,
 .cip-doc h3 {

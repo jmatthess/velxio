@@ -32,6 +32,7 @@ const BOARD_SHORT_LABEL: Partial<Record<string, string>> = {
   'arduino-nano-esp32': 'Nano ESP32',
   'esp32-c3': 'ESP32-C3',
   'xiao-esp32-c3': 'XIAO-C3',
+  'xiao-esp32c6': 'XIAO-C6',
   'aitewinrobot-esp32c3-supermini': 'C3 Mini',
   attiny85: 'ATtiny85',
 };
@@ -54,6 +55,7 @@ const BOARD_ICON: Partial<Record<string, string>> = {
   'arduino-nano-esp32': '⬡',
   'esp32-c3': '⬡',
   'xiao-esp32-c3': '⬡',
+  'xiao-esp32c6': '⬡',
   'aitewinrobot-esp32c3-supermini': '⬡',
   attiny85: '▪',
 };
@@ -76,6 +78,7 @@ const BOARD_COLOR: Partial<Record<string, string>> = {
   'arduino-nano-esp32': 'var(--color-feedback-success)',
   'esp32-c3': 'var(--color-feedback-success)',
   'xiao-esp32-c3': 'var(--color-feedback-success)',
+  'xiao-esp32c6': 'var(--color-feedback-success)',
   'aitewinrobot-esp32c3-supermini': 'var(--color-feedback-success)',
   attiny85: 'var(--color-feedback-warning)',
 };

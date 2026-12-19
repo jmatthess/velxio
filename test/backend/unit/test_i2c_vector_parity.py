@@ -37,6 +37,7 @@ from app.services.esp32_i2c_slaves import (
     DS1307Slave,
     DS3231_RULES,
     DS3231Slave,
+    MAX17048Slave,
     MPU6050_RULES,
     MPU6050Slave,
 )
@@ -92,6 +93,7 @@ TWINS = {
     'bmp280': (BMP280Slave, 'TestBMP280Slave', _bmp280_rules),
     'ds1307': (DS1307Slave, 'TestDS1307Slave', _ds1307_rules),
     'ds3231': (DS3231Slave, 'TestDS3231Slave', _ds3231_rules),
+    'max17048': (MAX17048Slave, 'TestMAX17048Slave', replayers.max17048_rules_as_json),
 }
 
 # Models in esp32_i2c_slaves.py with no register file to hold to vectors: the

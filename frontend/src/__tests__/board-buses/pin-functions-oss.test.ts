@@ -107,6 +107,8 @@ const DEFAULTS_OFF_HEADER: Partial<Record<BoardKind, number[]>> = {
   // Serial1 = 18/19 (USB D-/D+) are not XIAO or SuperMini pads.
   'xiao-esp32-c3': [18, 19],
   'aitewinrobot-esp32c3-supermini': [18, 19],
+  // Serial1 = 5/4 (arduino-esp32 TX1/RX1) are not XIAO C6 pads.
+  'xiao-esp32c6': [4, 5],
   // SS = PB12: velxio draws only part of the Discovery headers.
   'stm32-f4-discovery': [stm32PinNumber('PB12')],
 };

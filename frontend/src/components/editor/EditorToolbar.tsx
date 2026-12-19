@@ -2,6 +2,8 @@ import { useState, useCallback, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { registerEditorCommand } from '../../lib/editorCommands';
 import { publishCompileOutput } from '../../lib/intellisenseRegistry';
+import { publishCompileDiagnostics } from '../../lib/compileDiagnostics';
+import { applyCargoLock } from '../../lib/cargoLock';
 import { useEditorStore, chipFileGroupId } from '../../store/useEditorStore';
 import { useSimulatorStore, piRerunScript, keepWireShapes } from '../../store/useSimulatorStore';
 import { decideEngine } from '../../lib/instantEngine';
@@ -13,7 +15,8 @@ import { type VerificationResult } from '../../simulation/verify/circuitVerifier
 import { verifyCircuitFromStore } from '../../simulation/verify/verifyFromStore';
 import { CircuitVerificationModal } from '../simulator/CircuitVerificationModal';
 import type { BoardKind, LanguageMode } from '../../types/board';
-import { BOARD_KIND_FQBN, BOARD_SUPPORTS_ESPIDF, BOARD_SUPPORTS_MICROPYTHON, fqbnForLanguage, isKnownBoardKind, isPiBoardKind, boardDisplayName } from '../../types/board';
+import { isOssEsp32Board } from '../../types/esp32Chips';
+import { BOARD_KIND_FQBN, BOARD_SUPPORTS_ESPIDF, BOARD_SUPPORTS_MICROPYTHON, BOARD_SUPPORTS_RUST, fqbnForLanguage, isKnownBoardKind, isPiBoardKind, boardDisplayName } from '../../types/board';
 import { compileCode } from '../../services/compilation';
 import { compileOptionsForBoard } from '../../utils/boardCompile';
 import {
@@ -91,19 +94,7 @@ function clearAllChipDrives(): void {
  */
 function isQemuBoardKind(kind: BoardKind | undefined): boolean {
   if (!kind) return false;
-  return (
-    isPiBoardKind(kind) ||
-    kind === 'esp32' ||
-    kind === 'esp32-s3' ||
-    kind === 'esp32-cam' ||
-    kind === 'esp32-c3' ||
-    kind === 'esp32-devkit-c-v4' ||
-    kind === 'wemos-lolin32-lite' ||
-    kind === 'xiao-esp32-s3' ||
-    kind === 'arduino-nano-esp32' ||
-    kind === 'xiao-esp32-c3' ||
-    kind === 'aitewinrobot-esp32c3-supermini'
-  );
+  return isPiBoardKind(kind) || isOssEsp32Board(kind);
 }
 
 interface EditorToolbarProps {
@@ -663,7 +654,13 @@ export const EditorToolbar = ({
       // colour + the auto-switch-to-errors filter. streamedLive tells it not
       // to reprint the stdout the stream (final 'done' flush included)
       // already showed.
-      const resultLogs = parseCompileResult(result, boardLabel, boardTarget, lastStreamedLen > 0);
+      const resultLogs = parseCompileResult(
+        result,
+        boardLabel,
+        boardTarget,
+        lastStreamedLen > 0,
+        activeBoard?.languageMode,
+      );
       setCompileLogs((prev: CompilationLog[]) => [...prev, ...resultLogs]);
 
       // Intellisense seam: hand the raw compiler text to the overlay so it
@@ -672,11 +669,18 @@ export const EditorToolbar = ({
       publishCompileOutput(
         result.success ? '' : [result.stderr, result.error].filter(Boolean).join('\n'),
       );
+      // Structured diagnostics (Rust) -> editor markers; empty clears them.
+      if (activeBoard) publishCompileDiagnostics(activeBoard.activeFileGroupId, result.diagnostics);
+      // Rust: cargo re-resolved a stale Cargo.lock; store the new one.
+      if (activeBoard) applyCargoLock(activeBoard.activeFileGroupId, result.cargo_lock);
 
       if (result.success) {
         const program = result.hex_content ?? result.binary_content ?? null;
         if (program && activeBoardId) {
-          compileBoardProgram(activeBoardId, program, { uf2: result.uf2_content ?? null });
+          compileBoardProgram(activeBoardId, program, {
+            uf2: result.uf2_content ?? null,
+            firmwareKind: result.firmware_kind ?? null,
+          });
           if (result.has_wifi !== undefined) {
             updateBoard(activeBoardId, { hasWifi: result.has_wifi });
           }
@@ -710,7 +714,10 @@ export const EditorToolbar = ({
         }
         // Detect missing library errors — common patterns:
         // "No such file or directory" for #include, "fatal error: XXX.h"
+        // (C/C++ only: a Rust build has no #include, and its missing-crate
+        // errors are not fixed by the Arduino Library Manager.)
         const looksLikeMissingLib =
+          activeBoard?.languageMode !== 'rust' &&
           /No such file or directory|fatal error:.*\.h|library not found/i.test(errText);
         setMissingLibHint(looksLikeMissingLib);
       }
@@ -1238,16 +1245,28 @@ export const EditorToolbar = ({
               })),
             ]);
           },
-          { boardOptions: board.boardOptions, spiffsFiles: board.spiffsFiles, boardKind: board.boardKind, exampleId: useProjectStore.getState().currentExampleId, libraries: board.libraries, language: board.languageMode === 'espidf' ? 'espidf' : undefined },
+          compileOptionsForBoard(board),
         );
 
-        const resultLogs = parseCompileResult(result, label, boardTarget, lastStreamedLen > 0);
+        const resultLogs = parseCompileResult(
+          result,
+          label,
+          boardTarget,
+          lastStreamedLen > 0,
+          board.languageMode,
+        );
         setCompileLogs((prev: CompilationLog[]) => [...prev, ...resultLogs]);
+
+        publishCompileDiagnostics(board.activeFileGroupId, result.diagnostics);
+        applyCargoLock(board.activeFileGroupId, result.cargo_lock);
 
         if (result.success) {
           const program = result.hex_content ?? result.binary_content ?? null;
           if (program) {
-            compileBoardProgram(board.id, program, { uf2: result.uf2_content ?? null });
+            compileBoardProgram(board.id, program, {
+              uf2: result.uf2_content ?? null,
+              firmwareKind: result.firmware_kind ?? null,
+            });
             if (result.has_wifi !== undefined) {
               updateBoard(board.id, { hasWifi: result.has_wifi });
             }
@@ -1755,7 +1774,8 @@ export const EditorToolbar = ({
               the BoardSelector dropdown elsewhere in the toolbar. */}
           {activeBoard &&
             (BOARD_SUPPORTS_MICROPYTHON.has(activeBoard.boardKind) ||
-              BOARD_SUPPORTS_ESPIDF.has(activeBoard.boardKind)) && (
+              BOARD_SUPPORTS_ESPIDF.has(activeBoard.boardKind) ||
+              BOARD_SUPPORTS_RUST.has(activeBoard.boardKind)) && (
             <select
               className="tb-lang-select"
               value={activeBoard.languageMode ?? 'arduino'}
@@ -1790,6 +1810,11 @@ export const EditorToolbar = ({
               )}
               {BOARD_SUPPORTS_ESPIDF.has(activeBoard.boardKind) && (
                 <option value="espidf">ESP-IDF</option>
+              )}
+              {BOARD_SUPPORTS_RUST.has(activeBoard.boardKind) && (
+                <option value="rust">
+                  Rust
+                </option>
               )}
             </select>
           )}
@@ -2137,7 +2162,12 @@ export const EditorToolbar = ({
                 setLibManagerOpen(true);
               }}
               className="tb-btn-libraries"
-              title={t('editor.toolbar.libraries.title')}
+              disabled={activeBoard?.languageMode === 'rust'}
+              title={
+                activeBoard?.languageMode === 'rust'
+                  ? t('editor.toolbar.libraries.rustDisabled')
+                  : t('editor.toolbar.libraries.title')
+              }
             >
               <svg
                 width="16"

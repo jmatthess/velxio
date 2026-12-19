@@ -529,6 +529,24 @@ class ArduinoCLIService:
         """
         return "esp32c3" in fqbn or "xiao-esp32-c3" in fqbn or "aitewinrobot-esp32c3-supermini" in fqbn
 
+    def _is_riscv_esp32_board(self, fqbn: str) -> bool:
+        """True for the RISC-V ESP32s whose bootloader sits at flash 0x0000:
+        the C3 (as _is_esp32c3_board) and the C6 (any case: the XIAO's FQBN is
+        `esp32:esp32:XIAO_ESP32C6`, boards.txt bootloader_addr=0x0)."""
+        f = fqbn.lower()
+        return (self._is_esp32c3_board(fqbn) or "esp32c3" in f
+                or "esp32c6" in f or "esp32-c6" in f)
+
+    def _esp32_bootloader_offset(self, fqbn: str) -> int:
+        """Flash offset of the second-stage bootloader: 0x1000 on the classic
+        ESP32 and the S2, 0x0 on the S3 and the RISC-V chips (boards.txt
+        build.bootloader_addr)."""
+        if self._is_riscv_esp32_board(fqbn):
+            return 0x0
+        from app.services.espidf_compiler import espidf_compiler
+        target = espidf_compiler._idf_target(fqbn)
+        return 0x0 if target == "esp32s3" else 0x1000
+
     async def compile(
         self,
         files: list[dict],
@@ -760,15 +778,15 @@ class ArduinoCLIService:
 
                         # Merge individual .bin files into a single 4MB flash image in pure Python.
                         # Flash layout differs by chip:
-                        #   ESP32 / ESP32-S3 (Xtensa): 0x1000 bootloader | 0x8000 partitions | 0x10000 app
-                        #   ESP32-C3 (RISC-V):         0x0000 bootloader | 0x8000 partitions | 0x10000 app
+                        #   ESP32 / ESP32-S2:          0x1000 bootloader | 0x8000 partitions | 0x10000 app
+                        #   ESP32-S3, C3, C6:          0x0000 bootloader | 0x8000 partitions | 0x10000 app
                         # QEMU lcgamboa requires exactly 2/4/8/16 MB flash — raw app binary won't boot.
                         if not merged_file.exists() and bin_file.exists() and bootloader_file.exists() and partitions_file.exists():
                             print("[ESP32] Merging binaries into 4MB flash image (pure Python)...")
                             try:
                                 FLASH_SIZE = 4 * 1024 * 1024  # 4 MB
                                 flash = bytearray(b'\xff' * FLASH_SIZE)
-                                bootloader_offset = 0x0000 if self._is_esp32c3_board(board_fqbn) else 0x1000
+                                bootloader_offset = self._esp32_bootloader_offset(board_fqbn)
                                 for offset, path in [
                                     (bootloader_offset, bootloader_file),
                                     (0x8000,            partitions_file),

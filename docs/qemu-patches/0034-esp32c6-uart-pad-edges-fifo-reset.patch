@@ -1,0 +1,293 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive plus docs/qemu-patches/0001-0033.
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file> (see docs/BUILD-QEMU.md section 7)
+
+Subject: [PATCH 34/34] esp32c6: watched UART TX pad edges and hardware FIFO reset thresholds
+
+UART bytes already left the TX FIFO at the wire rate, but input peripherals
+never saw TX pad transitions. Drive start, data, parity, stop and break levels
+through the GPIO matrix and internal nets in virtual time. Only watched pads
+schedule edge timers. Fractional divider edges use whole PCR source-clock
+cycles; matrix/input routing, direction and net changes resync an active frame.
+Restore UART idle after the host direction callback, which can relay the old
+GPIO latch over the jumper and otherwise hide the first start bit.
+
+Reset the C6's CONF1 FIFO thresholds to 96, as the register specifies. IDF can
+enable TX-empty without first setting its threshold: the inherited zero made
+a 130-byte write block for ~11 ms rather than the board's ~2.7 ms.
+Bump velxio_cap_c6 to 7 so regression tests distinguish this build.
+
+Measured against the XIAO C6 (uart-c6.bin, three runs): 22/24 named comparisons
+match. TX bit capture now works at 9600, 115200 and 2M baud, availability timings
+match, and data/break/parity/baud-mismatch cases remain correct. The two 921600
+capture rows still differ in fractional-divider phase (86/88-tick pulses in a
+different order); that precision gap remains explicit, not tolerance-relaxed.
+
+diff --git a/hw/char/esp32c6_uart.c b/hw/char/esp32c6_uart.c
+index 7cbf44d..5876afa 100644
+--- a/hw/char/esp32c6_uart.c
++++ b/hw/char/esp32c6_uart.c
+@@ -118,6 +118,86 @@ static void c6_tx_arm(ESP32C6UARTState *c6)
+     }
+ }
+ 
++/* A fractional baud divider distributes whole source-clock cycles over
++ * successive bits. Pad edges cannot occur at fractions of that clock.
++ * Arduino selects XTAL (40 MHz): RMT at 80 MHz sees 86/88 ticks at 921600,
++ * not idealised 86/87-tick pulses. Keep the byte/frame deadline unchanged. */
++static int64_t c6_tx_pad_edge_ps(ESP32C6UARTState *c6, int bit)
++{
++    int64_t offset = bit * c6->tx_pad_bit_ps;
++    if (c6->tx_pad_clock_ps > 0) {
++        offset = offset / c6->tx_pad_clock_ps * c6->tx_pad_clock_ps;
++    }
++    return c6->tx_start_ps + offset;
++}
++
++/* UART data callbacks occur at frame end. Input peripherals such as RMT
++ * need the actual pad edges while the frame is on the wire instead. Do not
++ * schedule per-edge timers for an unwatched console. */
++static void c6_tx_pad_drive(ESP32C6UARTState *c6, int level)
++{
++    c6->tx_pad_level = level;
++    if (c6->pad_out && c6->pad_wanted &&
++        c6->pad_wanted(c6->pad_opaque, c6->tx_signal)) {
++        c6->pad_out(c6->pad_opaque, c6->tx_signal, level);
++    }
++}
++
++void esp32c6_uart_pad_resync(ESP32C6UARTState *c6)
++{
++    int level = 1;
++    int next = c6->tx_pad_nbits;
++    int64_t now = c6_now_ps();
++
++    timer_del(&c6->tx_pad_timer);
++    if (c6->tx_busy && !c6->tx_brk_idle) {
++        if (c6->tx_cur_break) {
++            level = 0;
++        } else if (c6->tx_pad_bit_ps > 0) {
++            int bit = 0;
++            while (bit + 1 < c6->tx_pad_nbits &&
++                   c6_tx_pad_edge_ps(c6, bit + 1) <= now) {
++                bit++;
++            }
++            if (bit < c6->tx_pad_nbits) {
++                level = (c6->tx_pad_bits >> bit) & 1;
++                for (next = bit + 1; next < c6->tx_pad_nbits; next++) {
++                    if (((c6->tx_pad_bits >> next) & 1) != level) {
++                        break;
++                    }
++                }
++            }
++        }
++    }
++    c6_tx_pad_drive(c6, level);
++    if (next < c6->tx_pad_nbits && c6->pad_wanted &&
++        c6->pad_wanted(c6->pad_opaque, c6->tx_signal)) {
++        int64_t edge = c6_tx_pad_edge_ps(c6, next);
++        timer_mod_ns(&c6->tx_pad_timer, (edge + 999) / 1000);
++    }
++}
++
++static void c6_tx_pad_timer_cb(void *opaque)
++{
++    esp32c6_uart_pad_resync(ESP32C6_UART(opaque));
++}
++
++static void c6_tx_pad_start(ESP32C6UARTState *c6, const C6UartFmt *f, int64_t bit)
++{
++    int stop = 1 + f->dbits + f->pen;
++    unsigned data = c6->tx_cur & ((1u << f->dbits) - 1);
++
++    c6->tx_pad_bits = (data << 1) | (3u << stop);
++    if (f->pen) {
++        c6->tx_pad_bits |= ((ctpop32(data) & 1) ^ f->podd) << (stop - 1);
++    }
++    c6->tx_pad_nbits = stop + (f->stop_half + 1) / 2;
++    c6->tx_pad_bit_ps = bit;
++    uint64_t sclk = c6->pcr ? esp32c6_pcr_get_clock_hz(c6->pcr, c6->pcr_clk) : 80000000;
++    c6->tx_pad_clock_ps = sclk ? 1000000000000LL / sclk : 0;
++    esp32c6_uart_pad_resync(c6);
++}
++
+ /* The line is free from start_ps: start the next frame, a pending break, or
+  * go idle (TX_DONE) */
+ static void c6_tx_next(ESP32C6UARTState *c6, int64_t start_ps)
+@@ -133,6 +213,7 @@ static void c6_tx_next(ESP32C6UARTState *c6, int64_t start_ps)
+         c6->tx_busy = true;
+         c6->tx_start_ps = start_ps;
+         c6->tx_end_ps = start_ps + (2 * (1 + f.dbits + f.pen) + f.stop_half) * bit / 2;
++        c6_tx_pad_start(c6, &f, bit);
+         c6_tx_arm(c6);
+     } else if (c6->brk_armed && (s->reg[ESP32C6_UART_CONF0_SYNC / 4] & C6_CONF0_TXD_BRK)) {
+         c6->brk_armed = false;
+@@ -140,6 +221,7 @@ static void c6_tx_next(ESP32C6UARTState *c6, int64_t start_ps)
+         c6->tx_busy = true;
+         c6->tx_start_ps = start_ps;
+         c6->tx_end_ps = start_ps + (s->reg[ESP32C6_UART_TXBRK_CONF / 4] & 0xFF) * bit;
++        esp32c6_uart_pad_resync(c6);
+         c6_tx_arm(c6);
+     } else {
+         c6->tx_busy = false;
+@@ -187,6 +269,8 @@ static void c6_tx_timer_cb(void *opaque)
+     ESP32UARTState *s = ESP32_UART(c6);
+     int64_t end = c6->tx_end_ps;
+ 
++    timer_del(&c6->tx_pad_timer);
++    c6_tx_pad_drive(c6, 1);
+     if (c6->tx_cur_break) {
+         c6->tx_cur_break = false;
+         c6_tx_emit(c6, true);
+@@ -477,15 +561,24 @@ static void esp32c6_uart_reset_hold(Object *obj, ResetType type)
+         k->parent_phases.hold(obj, type);
+     }
+     timer_del(&c6->tx_timer);
++    timer_del(&c6->tx_pad_timer);
+     timer_del(&c6->rx_timer);
+     c6->tx_busy = false;
+     c6->tx_cur_break = false;
+     c6->tx_brk_idle = false;
+     c6->brk_armed = false;
++    c6->tx_pad_level = 1;
++    c6->tx_pad_nbits = 0;
+     c6->nruns = 0;
+     c6->horizon_ps = 0;
+     c6->search_ps = 0;
+     s->tx_done = false;
++    /* C6 CONF1 resets both FIFO thresholds to 96. IDF may enable TX-empty
++     * without writing that threshold first; zero delayed a 130-byte write
++     * until the FIFO drained instead of waking with 96 bytes still queued. */
++    s->rx_full_threshold = 96;
++    s->tx_empty_threshold = 96;
++    ESP32C3_UART(c6)->conf1 = s->reg[ESP32C6_UART_CONF1 / 4] = 0x6060;
+ }
+ 
+ static void esp32c6_uart_init(Object *obj)
+@@ -494,6 +587,8 @@ static void esp32c6_uart_init(Object *obj)
+ 
+     ESP32_UART(obj)->tx_done_latch = true;
+     timer_init_ns(&c6->tx_timer, QEMU_CLOCK_VIRTUAL, c6_tx_timer_cb, c6);
++    timer_init_ns(&c6->tx_pad_timer, QEMU_CLOCK_VIRTUAL, c6_tx_pad_timer_cb, c6);
++    c6->tx_pad_level = 1;
+     timer_init_ns(&c6->rx_timer, QEMU_CLOCK_VIRTUAL, c6_rx_timer_cb, c6);
+ }
+ 
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 1eaa855..c98608b 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -109,7 +109,7 @@
+  * resolved in QEMU for peripheral pad waveforms; 6 adds the RMT TX waveform
+  * on the pads and the RMT RX channels. */
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_c6 = 6;
++const int velxio_cap_c6 = 7;
+ 
+ struct Esp32C6PicsimlabState {
+     MachineState parent;
+@@ -360,6 +360,9 @@ static void c6_nets_replace(const int8_t *net_of)
+     for (int g = 0; g < ESP32C6_GPIO_COUNT; g++) {
+         c6_net_drive_plain(g);
+     }
++    for (int u = 0; u < ESP32C6_UART_COUNT; u++) {
++        esp32c6_uart_pad_resync(&c6_s->uart[u]);
++    }
+ }
+ 
+ static void c6_nets_add(int8_t *net_of, int a, int b)
+@@ -763,10 +766,13 @@ static void c6_pdir_irq_handler(void *opaque, int n, int dir)
+ {
+     /* An output enable change: a level a waveform or the latch put on the
+      * pad while it was not an output reaches its net now */
++    int uart = -1;
+     for (int g = 0; g < ESP32C6_GPIO_COUNT; g++) {
+         if (c6_slot_of_gpio[g] == n) {
+             uint32_t sig = c6_out_sel(g) & 0xFF;
+-            if (sig == 71 || sig == 72) {
++            if (sig == 6 || sig == 9) {
++                uart = sig == 9;
++            } else if (sig == 71 || sig == 72) {
+                 esp32c6_rmt_pad_resync(&c6_s->rmt, sig - 71);
+             } else {
+                 c6_net_drive_plain(g);
+@@ -775,6 +781,11 @@ static void c6_pdir_irq_handler(void *opaque, int n, int dir)
+         }
+     }
+     picsimlab_dir_pin(n, dir);
++    /* The host may relay the GPIO latch from the direction callback. The
++     * peripheral owns this pad: restore its level after that relay. */
++    if (uart >= 0) {
++        esp32c6_uart_pad_resync(&c6_s->uart[uart]);
++    }
+ }
+ 
+ static void c6_psync_irq_handler(void *opaque, int n, int dir)
+@@ -788,10 +799,18 @@ static void c6_psync_irq_handler(void *opaque, int n, int dir)
+         }
+         c6_net_drive_plain(g);
+         uint32_t sig = c6_out_sel(g) & 0xFF;
+-        if (sig == 71 || sig == 72) {
++        if (sig == 6 || sig == 9) {
++            esp32c6_uart_pad_resync(&c6_s->uart[sig == 9]);
++        } else if (sig == 71 || sig == 72) {
+             esp32c6_rmt_pad_resync(&c6_s->rmt, sig - 71);
+         }
+     }
++    if (dir != -1 && (dir & 0xF000) == 0x1000) {
++        /* An input peripheral may have started watching a transmitting pad. */
++        for (int u = 0; u < ESP32C6_UART_COUNT; u++) {
++            esp32c6_uart_pad_resync(&c6_s->uart[u]);
++        }
++    }
+     picsimlab_dir_pin(-1, dir);
+ }
+ 
+@@ -1126,6 +1145,9 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+     for (int i = 0; i < ESP32C6_UART_COUNT; ++i) {
+         const hwaddr uart_base[] = { DR_REG_UART_BASE, DR_REG_UART1_BASE };
+         /* Baud rate from the clock PCR_UARTn_SCLK_CONF selects and divides */
++        ms->uart[i].tx_signal = i ? 9 : 6;
++        ms->uart[i].pad_wanted = c6_sig_wanted;
++        ms->uart[i].pad_out = c6_rmt_pad_out;
+         ms->uart[i].pcr = &ms->pcr;
+         ms->uart[i].pcr_clk = i ? ESP32C6_PCR_CLK_UART1 : ESP32C6_PCR_CLK_UART0;
+         sysbus_realize(SYS_BUS_DEVICE(&ms->uart[i]), &error_fatal);
+diff --git a/include/hw/char/esp32c6_uart.h b/include/hw/char/esp32c6_uart.h
+index ad80d01..227e43b 100644
+--- a/include/hw/char/esp32c6_uart.h
++++ b/include/hw/char/esp32c6_uart.h
+@@ -35,6 +35,18 @@ typedef struct ESP32C6UARTState {
+     /* TX at the wire rate: the frame (or break, or the idle after a break)
+      * on the line ends at tx_end_ps */
+     QEMUTimer tx_timer;
++    /* Watched TX pads carry edges in virtual time, in addition to the
++     * frame-end byte callback used by the host's serial monitor. */
++    QEMUTimer tx_pad_timer;
++    uint16_t tx_pad_bits;
++    int tx_pad_nbits;
++    int64_t tx_pad_bit_ps;
++    int64_t tx_pad_clock_ps;
++    int tx_pad_level;
++    int tx_signal;
++    bool (*pad_wanted)(void *opaque, int signal);
++    void (*pad_out)(void *opaque, int signal, int level);
++    void *pad_opaque;
+     bool tx_busy;
+     bool tx_cur_break;
+     bool tx_brk_idle;
+@@ -62,6 +74,10 @@ typedef struct ESP32C6UARTState {
+  * returned; otherwise false and the byte is received as-is. BQL held. */
+ bool esp32c6_uart_line_relay(ESP32C6UARTState *rx, uint8_t byte);
+ 
++/* Matrix routing/output enable changed: expose the current TX level and
++ * schedule remaining frame edges only while a pad is watched. BQL held. */
++void esp32c6_uart_pad_resync(ESP32C6UARTState *s);
++
+ /* Recompute the baud rate (CLKDIV or the PCR clock changed) */
+ void esp32c6_uart_clock_changed(ESP32C6UARTState *s);
+ 

@@ -30,11 +30,12 @@
  */
 
 import type { BoardInstance } from '../types/board';
-import type { Component } from '../types/component';
+import type { Component } from '../store/useSimulatorStore';
 import type { Wire } from '../types/wire';
 import { useEditorStore, chipFileGroupId } from '../store/useEditorStore';
 import { useSimulatorStore } from '../store/useSimulatorStore';
 import { useProjectStore } from '../store/useProjectStore';
+import { migrateLegacyPinNames } from './legacyPinNames';
 
 const VLX_FORMAT = 'velxio-project';
 const VLX_VERSION = 1;
@@ -221,6 +222,8 @@ function validatePayload(data: unknown): VlxPayload {
   if (!Array.isArray(data.wires)) {
     throw new VlxParseError('Missing or invalid "wires" array.');
   }
+  // Wires saved against a pin that has since been renamed (legacyPinNames.ts).
+  migrateLegacyPinNames(data.components, data.wires);
   return data as unknown as VlxPayload;
 }
 

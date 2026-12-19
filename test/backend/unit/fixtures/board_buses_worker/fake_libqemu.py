@@ -10,11 +10,14 @@ from `qemu_main_loop()`, on the thread the worker starts for QEMU, by calling
 the worker's registered callbacks the way the C side does:
 
   per-byte SPI   picsimlab_spi_event(id, mosi << 8) -> MISO   (hw/ssi/picsimlab_spi.c)
-  SPI CS edge    picsimlab_spi_event(id, (((cs & 3) << 1 | level) << 8) | 0x01)
+  SPI CS edge    picsimlab_spi_event(id, (((cs << 1) | level) << 8) | 0x01), cs 0-5
   bulk SPI       picsimlab_spi_event_batch(0, buf, len), write-only (hw/ssi/esp32_spi.c)
   GPIO output    picsimlab_write_pin(slot, level), slot = gpio + 1 on ESP32
   I2C            picsimlab_i2c_event(bus, addr, op | data << 8) -> ack / data
-  GPIO matrix    qemu_picsimlab_get_internals(2) -> the pads' OUT_SEL words
+  GPIO matrix    qemu_picsimlab_get_internals(2) -> the pads' OUT_SEL words,
+                 (1) -> the input signals' IN_SEL words
+  RMT TX item    picsimlab_rmt_event(channel, conf0, item)      (hw/misc/esp32_rmt.c)
+  LEDC duty      picsimlab_dir_pin(-1, 0x5000 | ch << 8 | pct)  (the `dir` op, slot -1)
 
 The test sends one JSON op per line on a control pipe (BB_CTL_IN) and reads
 one JSON reply per op (BB_CTL_OUT). Symbols the real library may lack
@@ -64,9 +67,39 @@ class FakeLibQemu:
         # pad. None until a test routes a signal (op 'matrix'): until then the
         # worker reads what an older libqemu gives it, a null pointer.
         self._out_sel = None
+        # The GPIO matrix's input selects (index 1), one word per input
+        # signal; None until a test routes one (op 'in_sel').
+        self._in_sel = None
+        # IO_MUX words per pad (index 3; FUN_WPU bit 8, FUN_WPD bit 7), op 'iomux'.
+        self._iomux = None
+        # The internal-net API (velxio_cap_c6 6), exported when the test sets
+        # BB_FAKE_INTERNAL_NETS; calls are recorded.
+        if os.environ.get('BB_FAKE_INTERNAL_NETS'):
+            self.qemu_picsimlab_set_internal_net = _Fn(
+                lambda a, b: self._record('internal_net', int(a), int(b)))
+            self.qemu_picsimlab_clear_internal_nets = _Fn(
+                lambda: self._record('clear_internal_nets'))
+        # The atomic form, set_internal_nets(pairs, n), with BB_FAKE_INTERNAL_NETS=atomic.
+        if os.environ.get('BB_FAKE_INTERNAL_NETS') == 'atomic':
+            self.qemu_picsimlab_set_internal_nets = _Fn(
+                lambda pairs, n: self._record('internal_nets', [int(pairs[i]) for i in range(2 * int(n))]))
+        # GPIO_PINn words per pad (index 9; PAD_DRIVER bit 2), op 'pinregs'.
+        self._pinregs = None
+        # velxio_cap_c6 of a C6 library, when the test sets BB_FAKE_C6_REV.
+        if os.environ.get('BB_FAKE_C6_REV'):
+            self.velxio_cap_c6 = type('Cap', (), {'value': int(os.environ['BB_FAKE_C6_REV'])})()
         self.qemu_picsimlab_get_internals = _Fn(self._internals)
+        # The C6 LEDC waveform pad mask (velxio_cap_c6 3): exported only when
+        # the test sets BB_FAKE_LEDC_WAVE, like a library that has it.
+        if os.environ.get('BB_FAKE_LEDC_WAVE'):
+            self.qemu_picsimlab_set_ledc_waveform_pads = _Fn(
+                lambda mask: self._record('ledc_wave_pads', int(mask)))
         self.qemu_picsimlab_set_pin = _Fn(lambda slot, v: self._record('set_pin', slot, v))
         self.qemu_picsimlab_set_apin = _Fn(lambda ch, v: self._record('set_apin', ch, v))
+        # A pad voltage in mV (0030), exported when the test sets BB_FAKE_APIN_MV.
+        if os.environ.get('BB_FAKE_APIN_MV'):
+            self.qemu_picsimlab_set_apin_mv = _Fn(
+                lambda ch, mv: self._record('set_apin_mv', int(ch), int(mv)))
         self.qemu_picsimlab_enable_spi_cs_events = _Fn(
             lambda on: self._record('spi_cs_events', on))
         self.qemu_picsimlab_uart_receive = _Fn(
@@ -107,6 +140,12 @@ class FakeLibQemu:
     def _internals(self, idx: int) -> int:
         if idx == 2 and self._out_sel is not None:
             return ctypes.addressof(self._out_sel)
+        if idx == 1 and self._in_sel is not None:
+            return ctypes.addressof(self._in_sel)
+        if idx == 3 and self._iomux is not None:
+            return ctypes.addressof(self._iomux)
+        if idx == 9 and self._pinregs is not None:
+            return ctypes.addressof(self._pinregs)
         return 0
 
     # ── the guest ───────────────────────────────────────────────────────────
@@ -152,7 +191,7 @@ class FakeLibQemu:
             return {'miso': [int(cbs.picsimlab_spi_event(bus, (b & 0xFF) << 8))
                              for b in op['bytes']]}
         if kind == 'cs':
-            ev = ((((int(op['cs']) & 3) << 1) | (int(op['level']) & 1)) << 8) | 0x01
+            ev = ((((int(op['cs']) & 0x7F) << 1) | (int(op['level']) & 1)) << 8) | 0x01
             cbs.picsimlab_spi_event(int(op.get('bus', 0)), ev)
             return {}
         if kind == 'batch':
@@ -174,8 +213,44 @@ class FakeLibQemu:
             # GPIO output (signal 256), as after reset.
             if self._out_sel is None:
                 self._out_sel = (ctypes.c_uint32 * 64)(*([256] * 64))
+            # `fill` resets every pad first, in place (the worker keeps a view
+            # of the array): the reset value differs per chip, 256 on the
+            # classic ESP32 and SIG_GPIO_OUT_IDX 128 on the C6.
+            if 'fill' in op:
+                for i in range(64):
+                    self._out_sel[i] = int(op['fill'])
             for gpio, sig in op['out_sel'].items():
                 self._out_sel[int(gpio)] = int(sig)
+            return {}
+        if kind == 'in_sel':
+            # GPIO_FUNCn_IN_SEL_CFG: {signal: word}; every other signal unrouted.
+            if self._in_sel is None:
+                self._in_sel = (ctypes.c_uint32 * 256)()
+            for sig, word in op['in_sel'].items():
+                self._in_sel[int(sig)] = int(word)
+            return {}
+        if kind == 'iomux':
+            if self._iomux is None:
+                self._iomux = (ctypes.c_uint32 * 64)()
+            for pad, word in op['iomux'].items():
+                self._iomux[int(pad)] = int(word)
+            return {}
+        if kind == 'pinregs':
+            if self._pinregs is None:
+                self._pinregs = (ctypes.c_uint32 * 64)()
+            for pad, word in op['pinregs'].items():
+                self._pinregs[int(pad)] = int(word)
+            return {}
+        if kind == 'sync':
+            # The guest sampled its inputs (GPIO_IN read): picsimlab_dir_pin(-1, -1).
+            cbs.picsimlab_dir_pin(-1, -1)
+            return {}
+        if kind == 'rmt':
+            # RMT items one TX channel shifted out, as picsimlab_rmt_event
+            # reports them (hw/misc/esp32_rmt.c): (channel, conf0, item).
+            for item in op['items']:
+                cbs.picsimlab_rmt_event(int(op.get('channel', 0)), int(op.get('conf0', 0)),
+                                        int(item) & 0xFFFFFFFF)
             return {}
         if kind == 'clock':
             # QEMU_CLOCK_VIRTUAL reaches `ns`, as -icount or the host's time

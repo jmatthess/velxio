@@ -1,4 +1,5 @@
 import { getProBoard } from '../lib/proBoardRegistry';
+import { ESP32_BOARD_KINDS, esp32BoardSpec } from '../types/esp32Chips';
 /**
  * Board Pin Mapping Utility
  *
@@ -140,7 +141,7 @@ export const PI3_BCM_TO_PHYSICAL: Record<number, number> = Object.fromEntries(
  * WirePin (and the ground check in SimulatorCanvas) to skip them silently.
  */
 const POWER_PAD_RE =
-  /^(gnd|vss|vee|3v3|3v|3\.3v|5v|vcc|vdd|vin|vbus|vbat|bat|en|rst|reset|chip_pu)([._]?\d+)?$/i;
+  /^(gnd|vss|vee|3v3|3v|3\.3v|5v|vcc|vdd|vin|vbus|vbat|bat[+-]?|en|rst|reset|chip_pu)([._]?\d+)?$/i;
 
 /**
  * ESP32 DevKit-C GPIO pin names → GPIO numbers, classic ESP32 only.
@@ -286,16 +287,7 @@ export const BOARD_COMPONENT_IDS = [
   'raspberry-pi-5',
   'raspberry-pi-pico',
   'pi-pico-w',
-  'esp32',
-  'esp32-devkit-c-v4',
-  'esp32-cam',
-  'wemos-lolin32-lite',
-  'esp32-s3',
-  'xiao-esp32-s3',
-  'arduino-nano-esp32',
-  'esp32-c3',
-  'xiao-esp32-c3',
-  'aitewinrobot-esp32c3-supermini',
+  ...ESP32_BOARD_KINDS,
   'stm32-bluepill',
   'stm32-blackpill',
   'stm32-bluepill-f103cb',
@@ -507,6 +499,11 @@ export function boardPinToNumber(boardId: string, pinName: string): number | nul
       D8: 7,
       D9: 8,
       D10: 9,
+      // Underside JTAG test pads (TP2-TP5 on the Seeed schematic).
+      MTCK: 39,
+      MTDO: 40,
+      MTDI: 41,
+      MTMS: 42,
     };
     const NANO_ESP32_MAP: Record<string, number> = {
       D0: 44,
@@ -545,22 +542,12 @@ export function boardPinToNumber(boardId: string, pinName: string): number | nul
     return null;
   }
 
-  if (boardId === 'xiao-esp32-c3') {
+  // ESP32 boards whose header is a plain silkscreen → GPIO table
+  // (XIAO ESP32-C3, XIAO ESP32-C6): types/esp32Chips.ts pinAliases.
+  const esp32Aliases = esp32BoardSpec(boardId)?.pinAliases;
+  if (esp32Aliases) {
     if (POWER_PAD_RE.test(pinName)) return -1;
-    const XIAO_C3_MAP: Record<string, number> = {
-      D0: 2,
-      D1: 3,
-      D2: 4,
-      D3: 5,
-      D4: 6,
-      D5: 7,
-      D6: 21,
-      D7: 20,
-      D8: 8,
-      D9: 9,
-      D10: 10,
-    };
-    if (pinName in XIAO_C3_MAP) return XIAO_C3_MAP[pinName];
+    if (pinName in esp32Aliases) return esp32Aliases[pinName];
     const num = parseInt(pinName, 10);
     if (!isNaN(num)) return num;
     return null;

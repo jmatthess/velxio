@@ -1,0 +1,202 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32 and libqemu-xtensa). QEMU and these
+changes are licensed under the GNU GPL version 2 or (at your option) any later
+version; see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive plus docs/qemu-patches/0001-0047.
+Origin: Velxio (this repository)
+Author: Velxio local patch
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 8)
+
+Subject: esp32s3: interrupt matrix ORs shared lines, INTR_STATUS_0..3, CLOCK_GATE
+
+ESP32-S3 interrupt matrix: a per-source level bitmap; each CPU line is the OR
+of every pending source mapped to it, re-driven on map writes and reset;
+read-only PRO/APP_INTR_STATUS_0..3 (0x18C), CLOCK_GATE (0x19C) and DATE
+(0x7FC); the map bound check uses >=. esp-hal's dispatcher reads INTR_STATUS.
+velxio_cap_s3 = 3.
+
+diff --git a/hw/xtensa/esp32_picsimlab.c b/hw/xtensa/esp32_picsimlab.c
+index 8fea235..ea184b1 100644
+--- a/hw/xtensa/esp32_picsimlab.c
++++ b/hw/xtensa/esp32_picsimlab.c
+@@ -1475,10 +1475,11 @@ type_init(esp32_machine_type_init);
+  * (qemu-source-98580369 + docs/qemu-patches). Its value is the marker's
+  * revision; 1 = the classic ESP32 behaves as in xtensa 1.2.10.
+  * velxio_cap_s3: revision of the ESP32-S3 model. 1 = marker only, no change
+- * from 1.2.10; 2 adds the I2C analog master (esp-hal PLL bring-up). See
++ * from 1.2.10; 2 adds the I2C analog master (esp-hal PLL bring-up); 3 ORs
++ * shared interrupt lines and adds INTR_STATUS_0..3 (esp-hal dispatch). See
+  * docs/BUILD-QEMU.md section 8. */
+ __attribute__((used, visibility("default")))
+ const int velxio_cap_xtensa = 1;
+ 
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_s3 = 2;
++const int velxio_cap_s3 = 3;
+diff --git a/hw/xtensa/esp32s3_intc.c b/hw/xtensa/esp32s3_intc.c
+index 0437230..8a97efa 100644
+--- a/hw/xtensa/esp32s3_intc.c
++++ b/hw/xtensa/esp32s3_intc.c
+@@ -26,27 +26,72 @@
+ 
+ #define IRQ_MAP(cpu, input) s->irq_map[cpu][input]
+ 
++/*
++ * Velxio: the matrix keeps each source's level and drives every CPU
++ * interrupt line as the OR of the pending sources mapped to it, so two
++ * sources on one line no longer cancel each other, and a map write takes
++ * effect on a source that is already pending. INTR_STATUS_0..3 report the
++ * source levels (esp-hal reads them to dispatch) and CLOCK_GATE is kept.
++ * Offsets: IDF esp32s3 interrupt_core0_reg.h / interrupt_core1_reg.h.
++ */
++#define INTMATRIX_MAP_COUNT       ETS_MAX_INTR_SOURCE     /* 0x000..0x188 */
++#define INTMATRIX_STATUS_0        0x18C                   /* ..0x198 */
++#define INTMATRIX_STATUS_END      (INTMATRIX_STATUS_0 + 4 * 4)
++#define INTMATRIX_CLOCK_GATE      0x19C
++#define INTMATRIX_DATE            0x7FC
++#define INTMATRIX_DATE_VALUE      0x2012300
++#define INTMATRIX_CPU_STRIDE      0x800
++
++QEMU_BUILD_BUG_ON(INTMATRIX_MAP_COUNT * 4 != INTMATRIX_STATUS_0);
++QEMU_BUILD_BUG_ON(INTMATRIX_MAP_COUNT > 128);
++
++static inline bool source_level(Esp32s3IntMatrixState *s, int n)
++{
++    return (s->src_level[n / 32] >> (n % 32)) & 1;
++}
++
++/* Re-drive every external interrupt line of one CPU from the source levels. */
++static void esp32s3_intmatrix_update(Esp32s3IntMatrixState *s, int cpu)
++{
++    if (s->outputs[cpu] == NULL) {
++        return;
++    }
++    uint32_t lines = 0;
++    for (int n = 0; n < INTMATRIX_MAP_COUNT; n++) {
++        if (source_level(s, n)) {
++            lines |= 1u << (IRQ_MAP(cpu, n) & 0x1f);
++        }
++    }
++    const XtensaConfig *config = s->cpu[cpu]->env.config;
++    for (int int_index = 0; int_index < config->nextint; ++int_index) {
++        unsigned line = config->extint[int_index];
++        bool level = (lines >> line) & 1;
++        if (level != ((s->line_level[cpu] >> line) & 1)) {
++            qemu_set_irq(s->outputs[cpu][int_index], level);
++        }
++    }
++    s->line_level[cpu] = lines;
++}
++
+ static void esp32s3_intmatrix_irq_handler(void *opaque, int n, int level)
+ {
+     Esp32s3IntMatrixState *s = ESP32S3_INTMATRIX(opaque);
++    uint32_t bit = 1u << (n % 32);
++    uint32_t old = s->src_level[n / 32];
++
++    s->src_level[n / 32] = level ? (old | bit) : (old & ~bit);
++    if (s->src_level[n / 32] == old || n >= INTMATRIX_MAP_COUNT) {
++        return;
++    }
+     for (int i = 0; i < ESP32S3_CPU_COUNT; ++i) {
+-        if (s->outputs[i] == NULL) {
+-            continue;
+-        }
+-        int out_index = IRQ_MAP(i, n);
+-        for (int int_index = 0; int_index < s->cpu[i]->env.config->nextint; ++int_index) {
+-            if (s->cpu[i]->env.config->extint[int_index] == out_index) {
+-                qemu_set_irq(s->outputs[i][int_index], level);
+-                break;
+-            }
+-        }
++        esp32s3_intmatrix_update(s, i);
+     }
+ }
+ 
+ static inline uint8_t* get_map_entry(Esp32s3IntMatrixState* s, hwaddr addr)
+ {
+     int source_index = addr / sizeof(uint32_t);
+-    if (source_index > ESP32S3_INT_MATRIX_INPUTS * ESP32S3_CPU_COUNT) {
++    if (source_index >= ESP32S3_INT_MATRIX_INPUTS * ESP32S3_CPU_COUNT) {
+ #if INTC_DEBUG
+         info_report("%s: source_index %d out of range", __func__, source_index);
+ #endif // INTC_DEBUG
+@@ -60,6 +105,20 @@ static inline uint8_t* get_map_entry(Esp32s3IntMatrixState* s, hwaddr addr)
+ static uint64_t esp32s3_intmatrix_read(void* opaque, hwaddr addr, unsigned int size)
+ {
+     Esp32s3IntMatrixState *s = ESP32S3_INTMATRIX(opaque);
++    hwaddr reg = addr % INTMATRIX_CPU_STRIDE;
++    int cpu = addr / INTMATRIX_CPU_STRIDE;
++
++    if (cpu < ESP32S3_CPU_COUNT) {
++        if (reg >= INTMATRIX_STATUS_0 && reg < INTMATRIX_STATUS_END) {
++            return s->src_level[(reg - INTMATRIX_STATUS_0) / 4];
++        }
++        if (reg == INTMATRIX_CLOCK_GATE) {
++            return s->clock_gate[cpu];
++        }
++        if (reg == INTMATRIX_DATE) {
++            return INTMATRIX_DATE_VALUE;
++        }
++    }
+     uint8_t* map_entry = get_map_entry(s, addr);
+     return (map_entry != NULL) ? *map_entry : 0;
+ }
+@@ -70,9 +129,24 @@ static void esp32s3_intmatrix_write(void* opaque, hwaddr addr, uint64_t value, u
+     info_report("\x1b[31m[INTC] esp32s3_intmatrix_write  addr = %ld, value=%ld\x1b[0m", addr, value);
+ #endif // INTC_DEBUG
+     Esp32s3IntMatrixState *s = ESP32S3_INTMATRIX(opaque);
++    hwaddr reg = addr % INTMATRIX_CPU_STRIDE;
++    int cpu = addr / INTMATRIX_CPU_STRIDE;
++
++    if (cpu >= ESP32S3_CPU_COUNT ||
++        (reg >= INTMATRIX_STATUS_0 && reg < INTMATRIX_STATUS_END) ||
++        reg == INTMATRIX_DATE) {
++        return;                         /* read-only */
++    }
++    if (reg == INTMATRIX_CLOCK_GATE) {
++        s->clock_gate[cpu] = value & 1;
++        return;
++    }
+     uint8_t* map_entry = get_map_entry(s, addr);
+-    if (map_entry != NULL) {
++    if (map_entry != NULL && *map_entry != (value & 0x1f)) {
+         *map_entry = value & 0x1f;
++        if (reg / 4 < INTMATRIX_MAP_COUNT) {
++            esp32s3_intmatrix_update(s, cpu);
++        }
+     }
+ }
+ 
+@@ -94,6 +168,15 @@ static void esp32s3_intmatrix_reset_hold(Object *obj, ResetType type)
+             qemu_irq_lower(s->outputs[i][int_index]);
+         }
+     }
++    /* Forget the source levels, as the old matrix did: several peripherals
++     * (TIMG, GPIO, AES) reset without lowering their line, so a kept level
++     * would replay a stale interrupt once the guest maps the source. */
++    memset(s->src_level, 0, sizeof(s->src_level));
++    for (int i = 0; i < ESP32S3_CPU_COUNT; ++i) {
++        s->line_level[i] = 0;
++        s->clock_gate[i] = 1;
++        esp32s3_intmatrix_update(s, i);
++    }
+ }
+ 
+ static void esp32s3_intmatrix_realize(DeviceState *dev, Error **errp)
+diff --git a/include/hw/xtensa/esp32s3_intc.h b/include/hw/xtensa/esp32s3_intc.h
+index 5960b9d..5a16a18 100644
+--- a/include/hw/xtensa/esp32s3_intc.h
++++ b/include/hw/xtensa/esp32s3_intc.h
+@@ -142,6 +142,11 @@ typedef struct Esp32s3IntMatrixState {
+     MemoryRegion iomem;
+     qemu_irq *outputs[ESP32S3_CPU_COUNT];
+     uint8_t irq_map[ESP32S3_CPU_COUNT][ESP32S3_INT_MATRIX_INPUTS];
++    /* Velxio: source levels (bit n = source n), the lines each CPU last
++     * saw, and CLOCK_GATE. */
++    uint32_t src_level[ESP32S3_INT_MATRIX_INPUTS / 32];
++    uint32_t line_level[ESP32S3_CPU_COUNT];
++    uint32_t clock_gate[ESP32S3_CPU_COUNT];
+ 
+     /* properties */
+     XtensaCPU *cpu[ESP32S3_CPU_COUNT];

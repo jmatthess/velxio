@@ -19,6 +19,13 @@ import { LM358_SUBCKT } from './models/lm358Subckt';
 import { getChipDrivenPins } from '../customChips/chipPinDrives';
 import { HC14_VT_NEG_FRACTION, HC14_VT_POS_FRACTION } from '../LogicFamilies';
 import { ldrParams, ldrResistance } from './ldrModel';
+import { LIPO_ESR_OHMS, lipoVoltsOf } from '../lipoOcv';
+import { BOOST_VIN_ON, BOOST_VIN_RAMP, boostEfficiency, boostVout } from '../boostConverter';
+import {
+  STRIP_QUIESCENT_A_PER_PIXEL,
+  STRIP_TRACE_OHMS_PER_PIXEL,
+  stripPixelCount,
+} from '../neopixelStrip';
 
 export interface SpiceEmission {
   /** One or more netlist lines (without trailing newline). */
@@ -56,6 +63,11 @@ export type Mapper = (
 ) => SpiceEmission | null;
 
 // ── Helpers ────────────────────────────────────────────────────────────────
+
+/** A value for a card: six significant digits, no float noise (0.16 not 0.16000000000000003). */
+function fmtNumber(v: number): string {
+  return String(Number(v.toPrecision(6)));
+}
 
 /** An op-amp's supply nets: its V+ and V- pins, null for a pin left unwired. */
 function opampSupply(netLookup: NetLookup): { vp: string | null; vm: string | null } {
@@ -187,6 +199,59 @@ const LED_MODELS: Record<string, { name: string; Is: string; n: string }> = {
 /** Colours already reported as missing from LED_MODELS (one warning each). */
 const unknownLedColours = new Set<string>();
 
+/**
+ * An LED between `anode` and `cathode`, with the zero-volt sense source in
+ * series that BasicParts reads as `i(v_<id>_sense)` to set the glow. Shared by
+ * `led` and every part with a built-in LED, so a colour gets one diode curve.
+ */
+function emitLed(
+  comp: ComponentForSpice,
+  anode: string,
+  cathode: string,
+  defaultColour: string,
+): SpiceEmission {
+  const color = String(comp.properties.color ?? defaultColour).toLowerCase();
+  let model = LED_MODELS[color];
+  if (!model) {
+    // An imported project can name any colour. Say which curve it gets
+    // instead of handing it the red one in silence.
+    if (!unknownLedColours.has(color)) {
+      unknownLedColours.add(color);
+      // eslint-disable-next-line no-console
+      console.warn(`[spice] LED colour "${color}" has no diode model; simulated as red (1.8 V).`);
+    }
+    model = LED_MODELS.red;
+  }
+  const midNet = `${comp.id}_sense_mid`;
+  return {
+    cards: [
+      `V_${comp.id}_sense ${anode} ${midNet} DC 0`,
+      `D_${comp.id} ${midNet} ${cathode} ${model.name}`,
+    ],
+    modelsUsed: new Set([`.model ${model.name} D(Is=${model.Is} N=${model.n})`]),
+  };
+}
+
+/** Switch (SW1–SW2, open/closed by `pressed`) + separate LED (LED+ → LED-). */
+function illuminatedPushbutton(comp: ComponentForSpice, netLookup: NetLookup): SpiceEmission | null {
+  const cards: string[] = [];
+  const modelsUsed = new Set<string>();
+  const sw1 = netLookup('SW1');
+  const sw2 = netLookup('SW2');
+  if (sw1 && sw2) {
+    const R = comp.properties.pressed ? 0.01 : 1e9;
+    cards.push(`R_${comp.id}_sw ${sw1} ${sw2} ${R}`);
+  }
+  const anode = netLookup('LED+');
+  const cathode = netLookup('LED-');
+  if (anode && cathode) {
+    const led = emitLed(comp, anode, cathode, 'blue');
+    cards.push(...led.cards);
+    for (const m of led.modelsUsed) modelsUsed.add(m);
+  }
+  return cards.length ? { cards, modelsUsed } : null;
+}
+
 // ── NTC β-model ────────────────────────────────────────────────────────────
 function ntcResistance(Tc: number, R0 = 10_000, T0 = 298.15, beta = 3950): number {
   const T = Tc + 273.15;
@@ -301,27 +366,18 @@ const MAPPERS: Record<string, Mapper> = {
   led: (comp, netLookup) => {
     const pins = twoPin(comp, netLookup, 'A', 'C');
     if (!pins) return null;
-    const color = String(comp.properties.color ?? 'red').toLowerCase();
-    let model = LED_MODELS[color];
-    if (!model) {
-      // An imported project can name any colour. Say which curve it gets
-      // instead of handing it the red one in silence.
-      if (!unknownLedColours.has(color)) {
-        unknownLedColours.add(color);
-        // eslint-disable-next-line no-console
-        console.warn(`[spice] LED colour "${color}" has no diode model; simulated as red (1.8 V).`);
-      }
-      model = LED_MODELS.red;
-    }
-    const midNet = `${comp.id}_sense_mid`;
-    return {
-      cards: [
-        `V_${comp.id}_sense ${pins[0]} ${midNet} DC 0`,
-        `D_${comp.id} ${midNet} ${pins[1]} ${model.name}`,
-      ],
-      modelsUsed: new Set([`.model ${model.name} D(Is=${model.Is} N=${model.n})`]),
-    };
+    return emitLed(comp, pins[0], pins[1], 'red');
   },
+
+  // Illuminated momentary pushbuttons (Adafruit #1477 16 mm, #3105 mini
+  // power-symbol). Both real parts are a normally-open SPST switch plus an LED
+  // that is electrically SEPARATE from the switch and has NO built-in series
+  // resistor (Adafruit: "add your own ~1K resistor" / "220 to 1000 ohm"), so
+  // the netlist is the same switch card as `pushbutton` (SW1–SW2) and the same
+  // sense-source + diode as `led` (LED+ → LED-), with no internal resistor.
+  // Either half is emitted on its own when only that half is wired.
+  'illuminated-pushbutton-16mm': (comp, netLookup) => illuminatedPushbutton(comp, netLookup),
+  'illuminated-pushbutton-mini-power': (comp, netLookup) => illuminatedPushbutton(comp, netLookup),
 
   // Generic diode
   diode: (comp, netLookup) => {
@@ -616,6 +672,105 @@ const MAPPERS: Record<string, Mapper> = {
     };
   },
 
+  // ── DC-DC boost converter module (MT3608-style, adjustable) ─────────────
+  // Pins VIN+ / VIN- / VOUT+ / VOUT-; VIN- and VOUT- are the same copper
+  // (an internal net, BoostConverterParts), so whichever is wired names the
+  // common ground, and circuit ground when neither is.
+  //
+  //   B_<id>       <id>_reg  gnd   V = en · max(Vset, Vin − 0.4)
+  //   R_<id>_out   <id>_reg  <id>_a  20m
+  //   V_<id>_iout  <id>_a    VOUT+   DC 0     senses the output current
+  //   B_<id>_iin   VIN+      gnd   I = Vout · max(i, 0) / (eff · max(Vin, 1))
+  //   R_<id>_q     VIN+      gnd   100k      quiescent draw + a DC path
+  //
+  // en ramps 0 -> 1 as Vin goes 1.8 -> 2 V (the controller's UVLO, kept
+  // piecewise linear for the solver). Vin above the setpoint passes through
+  // the rectifier, about 0.4 V down, as on the real board. The input current
+  // is the output power over efficiency · Vin, so a battery behind the
+  // module sees the load its output carries scaled up by Vout / Vin; Vin is
+  // floored at 1 V in the divisor so 0 V in is never a division by zero
+  // (the output is 0 there anyway). The output only sources (the rectifier
+  // blocks reverse current), so the input mirror ignores a negative i. The
+  // 20 mΩ keeps the source off the terminals: the circuit check folds the
+  // 0 V sense into a wire, and VOUT+ on a board's 5 V pin is then a load
+  // sharing, not a "source conflict".
+  'boost-converter': (comp, netLookup) => {
+    const vin = netLookup('VIN+');
+    const vo = netLookup('VOUT+');
+    const gnd = netLookup('VIN-') ?? netLookup('VOUT-') ?? '0';
+    const id = comp.id;
+    if (!vin) return null;
+    const cards = vin !== gnd ? [`R_${id}_q ${vin} ${gnd} 100k`] : [];
+    if (!vo || vo === gnd) return cards.length ? { cards, modelsUsed: new Set() } : null;
+    const vset = fmtNumber(boostVout(comp.properties.vout));
+    const eff = fmtNumber(boostEfficiency(comp.properties.efficiency));
+    const vIn = `(V(${vin})-V(${gnd}))`;
+    const vOut = `(V(${vo})-V(${gnd}))`;
+    const onAt = BOOST_VIN_ON - BOOST_VIN_RAMP;
+    const en = `min(1, max(0, (${vIn}-${fmtNumber(onAt)})/${fmtNumber(BOOST_VIN_RAMP)}))`;
+    const i = `i(V_${id}_iout)`;
+    cards.push(
+      `B_${id} ${id}_reg ${gnd} V = ${en}*max(${vset}, ${vIn}-0.4)`,
+      `R_${id}_out ${id}_reg ${id}_a 20m`,
+      `V_${id}_iout ${id}_a ${vo} DC 0`,
+      `B_${id}_iin ${vin} ${gnd} I = max(${vOut}, 0)*max(${i}, 0)/(${eff}*max(${vIn}, 1))`,
+    );
+    return { cards, modelsUsed: new Set(), supplies: [vo] };
+  },
+
+  // ── Adafruit MOSFET Driver, STEMMA JST PH (#5648) ────────────────────────
+  // A low-side switch: the AO3406 N-MOSFET from OUT (the - terminal) to GND,
+  // its gate on IN with a pull-down, a 1N4007 flyback from OUT up to V+ (the
+  // + terminal), a green ON LED on V+ and a red Sig LED on IN. Each pad has
+  // a twin on the other connector (MosfetDriverParts), so any of them names
+  // the net.
+  //
+  //   M_<id>        OUT  IN  GND  MAO3406   ~70 mOhm at 4.5 V, ~0.1 Ohm at 3.3 V
+  //   R_<id>_pd     IN   GND  10k           gate pull-down (assumed value)
+  //   D_<id>_fly    OUT  V+   D1N4007
+  //   R_<id>_onr + ON LED  V+ -> GND   2.2k (assumed value)
+  //   R_<id>_sigr + Sig LED IN -> GND  2.2k (assumed value)
+  //
+  // Adafruit gives the FET (AO3406: 30 V, 70 mOhm) and the diode, not the
+  // resistor values; the ones here are typical and only set the LED and
+  // pull-down currents. The LEDs' sense sources are v_<id>_on_sense and
+  // v_<id>_sig_sense, which MosfetDriverParts reads to light them.
+  'mosfet-driver': (comp, netLookup) => {
+    const net = (...pins: string[]) => pins.map((p) => netLookup(p)).find((n) => !!n) ?? null;
+    const vin = net('IN', 'JST-IN');
+    const vp = net('V+', 'JST-V+', 'LOAD+');
+    const out = net('OUT', 'LOAD-');
+    const gnd = net('GND', 'JST-GND') ?? '0';
+    const id = comp.id;
+    const cards: string[] = [];
+    const modelsUsed = new Set<string>();
+    const led = (name: string, from: string, colour: string) => {
+      const a = `${id}_${name}_a`;
+      cards.push(`R_${id}_${name}r ${from} ${a} 2.2k`);
+      const e = emitLed({ ...comp, id: `${id}_${name}`, properties: { color: colour } }, a, gnd, colour);
+      cards.push(...e.cards);
+      for (const m of e.modelsUsed) modelsUsed.add(m);
+    };
+    if (vin && vin !== gnd) {
+      cards.push(`R_${id}_pd ${vin} ${gnd} 10k`);
+      led('sig', vin, 'red');
+      if (out && out !== gnd) {
+        cards.push(`M_${id} ${out} ${vin} ${gnd} MAO3406`);
+        modelsUsed.add(
+          '.model MAO3406 VDMOS(Rg=3 Vto=1.5 Rd=10m Rs=10m Rb=20m Kp=6.7 Cgdmax=150p Cgdmin=20p Cgs=250p Cjo=60p Is=1p Vds=30 Qg=5n)',
+        );
+      }
+    }
+    if (vp && vp !== gnd) {
+      led('on', vp, 'green');
+      if (out && out !== vp) {
+        cards.push(`D_${id}_fly ${out} ${vp} D1N4007`);
+        modelsUsed.add('.model D1N4007 D(Is=76.9n N=1.45 Rs=0.0342 Ikf=2.34 Bv=1000 Ibv=5u)');
+      }
+    }
+    return cards.length ? { cards, modelsUsed } : null;
+  },
+
   // ── Battery / DC cell sources ────────────────────────────────────────────
   // Modelled as a V-source + tiny series resistance (approx. ESR). The
   // positive terminal is 'VCC' / '+' and the negative is 'GND' / '−'.
@@ -657,6 +812,75 @@ const MAPPERS: Record<string, Mapper> = {
       modelsUsed: new Set(),
       supplies: [pos],
     };
+  },
+  // Single-cell LiPo (1S, 3.7 V nominal). The source is the open-circuit
+  // voltage of the `charge` property (% state of charge) on the curve the
+  // MAX17048 gauge reads it back through (lipoOcv.ts): 4.2 V full, 3.4 V
+  // empty, 4.009 V at the default 80 %. ESR about 0.15 ohm, the order of a
+  // 1000-2000 mAh pouch cell. The sensor panel's Charge slider writes the
+  // property while the circuit runs, so the source follows it.
+  'lipo-battery': (comp, netLookup) => {
+    const pos = netLookup('+') ?? netLookup('VCC');
+    const neg = netLookup('−') ?? netLookup('-') ?? netLookup('GND');
+    if (!pos || !neg) return null;
+    return {
+      cards: [
+        `V_${comp.id} ${pos} ${comp.id}_int DC ${lipoVoltsOf(comp.properties.charge)}`,
+        `R_${comp.id}_esr ${comp.id}_int ${neg} ${LIPO_ESR_OHMS}`,
+      ],
+      modelsUsed: new Set(),
+      supplies: [pos],
+    };
+  },
+
+  // MAX17048 fuel gauge (Adafruit #5580). The chip runs off VBAT and draws
+  // about 23 uA from it while active (datasheet: 23 uA typical, active mode);
+  // 170 k from VBAT to GND is that load at 3.9 V and gives the net a path to
+  // ground. SCL / SDA / INT stay on the digital bus fabric, like every I2C
+  // part; the register model reads the solved VBAT voltage (BatteryParts).
+  // The two JST-PH connectors and the JP2 pads are the same nodes as BAT /
+  // GND (joined by the part's internal nets), so whichever of them is wired
+  // names the node.
+  max17048: (comp, netLookup) => {
+    const bat = netLookup('BAT') ?? netLookup('JST1+') ?? netLookup('JST2+');
+    if (!bat) return null;
+    const gnd =
+      netLookup('GND') ??
+      netLookup('BAT_GND') ??
+      netLookup('JST1-') ??
+      netLookup('JST2-') ??
+      netLookup('QT1-GND') ??
+      netLookup('QT2-GND') ??
+      '0';
+    return { cards: [`R_${comp.id}_q ${bat} ${gnd} 170k`], modelsUsed: new Set() };
+  },
+
+  // WS2812B strip (or a piece cut from one). The +5V and GND pads at the two
+  // ends are the same copper on a real strip: each pair is joined through the
+  // trace resistance of the strip's length, so power daisy-chains from piece
+  // to piece the way it does on the bench. Every pixel draws its quiescent
+  // current (about 1 mA with the LEDs off) from the supply: N pixels are one
+  // resistor of 5 V / (N mA), so a long strip on a weak source sags. The lit
+  // current (up to 60 mA a pixel at full white) is not modelled. DIN / DOUT
+  // are data, carried by the digital layer (attachWs2812Feed).
+  'neopixel-strip': (comp, netLookup) => {
+    const vin = netLookup('5V');
+    const vout = netLookup('5V_OUT');
+    const gin = netLookup('GND');
+    const gout = netLookup('GND_OUT');
+    const vcc = vin ?? vout;
+    if (!vcc) return null;
+    const n = stripPixelCount(comp.properties.pixels);
+    const trace = fmtNumber(STRIP_TRACE_OHMS_PER_PIXEL * n);
+    const cards: string[] = [];
+    if (vin && vout && vin !== vout) cards.push(`R_${comp.id}_vbus ${vin} ${vout} ${trace}`);
+    if (gin && gout && gin !== gout) cards.push(`R_${comp.id}_gbus ${gin} ${gout} ${trace}`);
+    const gnd = gin ?? gout ?? '0';
+    if (vcc !== gnd) {
+      const rLoad = fmtNumber(5 / (STRIP_QUIESCENT_A_PER_PIXEL * n));
+      cards.push(`R_${comp.id}_q ${vcc} ${gnd} ${rLoad}`);
+    }
+    return { cards, modelsUsed: new Set() };
   },
 
   // ── Regulated power supply: constant voltage, then constant current ─────

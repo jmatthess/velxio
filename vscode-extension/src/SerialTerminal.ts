@@ -19,7 +19,7 @@ export class SerialTerminal {
   /** Create and show the serial terminal */
   open(boardName: string): void {
     if (this.terminal) {
-      this.terminal.show();
+      this.terminal.show(true);
       return;
     }
 
@@ -51,7 +51,7 @@ export class SerialTerminal {
   write(text: string): void {
     if (!this.terminal) return;
     // Convert \n to \r\n for terminal display
-    this.writeEmitter.fire(text.replace(/\n/g, '\r\n'));
+    this.writeEmitter.fire(text.replace(/\r?\n/g, '\r\n'));
   }
 
   /** Clear the terminal */

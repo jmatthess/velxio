@@ -318,10 +318,11 @@ Every component id, grouped by category. `[x]` = already has a datasheet,
 > To regenerate this list, list the ids in `components-metadata.json` and check
 > which have a matching file under `component-docs/`.
 
-#### analog (31)
+#### analog (32)
 - [ ] `battery-9v` — 9V Battery
 - [ ] `battery-aa` — AA Battery (1.5V)
 - [ ] `battery-coin-cell` — Coin Cell (CR2032, 3V)
+- [x] `lipo-battery` — LiPo Battery (1S, 3.7V)
 - [ ] `bjt-2n2222` — 2N2222 (NPN BJT)
 - [ ] `bjt-2n3055` — 2N3055 (NPN Power BJT)
 - [ ] `bjt-2n3906` — 2N3906 (PNP BJT)
@@ -379,8 +380,10 @@ Every component id, grouped by category. `[x]` = already has a datasheet,
 - [ ] `motor-driver-l293d` — L293D (Dual H-Bridge Motor Driver)
 - [x] `relay` — Relay (SPDT)
 
-#### input (6)
+#### input (8)
 - [ ] `dip-switch-8` — DIP Switch 8
+- [x] `illuminated-pushbutton-16mm` — Illuminated Pushbutton 16mm
+- [x] `illuminated-pushbutton-mini-power` — Mini Illuminated Pushbutton (Power Symbol)
 - [ ] `ky-040` — KY-040 Rotary Encoder
 - [ ] `membrane-keypad` — Membrane Keypad
 - [x] `potentiometer` — Potentiometer
@@ -440,11 +443,12 @@ Every component id, grouped by category. `[x]` = already has a datasheet,
 - [ ] `small-sound-sensor` — Small Sound Sensor
 - [ ] `tilt-switch` — Tilt Switch
 
-#### output (5)
+#### output (6)
 - [ ] `buzzer` — Buzzer
 - [x] `led` — LED
 - [ ] `led-bar-graph` — Led Bar Graph
 - [ ] `neopixel` — Neopixel
+- [x] `neopixel-strip` — NeoPixel Strip (WS2812B)
 - [ ] `rgb-led` — RGB Led
 
 #### passive (34)
@@ -483,10 +487,11 @@ Every component id, grouped by category. `[x]` = already has a datasheet,
 - [ ] `resistor-47k` — Resistor 47 kΩ
 - [ ] `resistor-4k7` — Resistor 4.7 kΩ
 
-#### sensors (8)
+#### sensors (9)
 - [ ] `bmp280` — BMP280 (Pressure + Temp)
 - [x] `dht22` — DHT22
 - [x] `hc-sr04` — HC-SR04
+- [x] `max17048` — MAX17048 LiPo Fuel Gauge (Adafruit 5580)
 - [ ] `mpu6050` — MPU6050
 - [ ] `ntc-temperature-sensor` — NTC Temperature Sensor
 - [ ] `photodiode` — Photodiode

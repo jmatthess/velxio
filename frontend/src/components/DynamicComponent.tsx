@@ -261,6 +261,9 @@ export const DynamicComponent: React.FC<DynamicComponentProps> = ({
       } catch {
         // headless / tests
       }
+      // A pin that MOVED (a NeoPixel strip's output pads when its pixel count
+      // changes, an LED ring's pads when it grows) takes its wires with it.
+      queueWireRecalc();
     };
     el.addEventListener('pininfo-change', onPinInfoChange);
     return () => el.removeEventListener('pininfo-change', onPinInfoChange);

@@ -1,0 +1,52 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 1cfd2d1a7b0e773419989b7cd61c103022dd50d8 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <velxio@localhost>
+Date: Fri, 13 Nov 2026 13:51:38 +0000
+Subject: [PATCH 32/33] esp32c6: RMT loop-count stop raises TX_LOOP only, not TX_END
+
+A TX loop that stops at its loop count (TX_LIM.LOOP_STOP_EN) raised TX_LOOP
+and TX_END. ESP-IDF ends such a transaction on TX_LOOP and does not clear
+TX_END, so a raw TX_END stayed pending with its enable off; the next TX
+channel enables TX_END before it clears it, the interrupt fired at once
+with no channel registered for it, and the RMT ISR dereferenced NULL
+(characterise/rmt run 2: load access fault, MTVAL 0x18, every run). The loop
+stop now raises TX_LOOP only.
+
+Traced (INT_RAW / INT_ENA writes): loop3 left raw 0x1 (TX_END ch0); the
+next run's channel wrote INT_ENA 0x505 then INT_CLR 0x1. After the change
+characterise/rmt runs every run to the end without a panic.
+---
+ hw/misc/esp32c6_rmt.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/hw/misc/esp32c6_rmt.c b/hw/misc/esp32c6_rmt.c
+index 47d0edc..9becd95 100644
+--- a/hw/misc/esp32c6_rmt.c
++++ b/hw/misc/esp32c6_rmt.c
+@@ -368,8 +368,13 @@ static void esp32c6_rmt_end(Esp32C6RmtState *s, int ch)
+         c->loops = 0;
+         esp32c6_rmt_raise(s, C6RMT_INT_TX_LOOP(ch));
+         if (FIELD_EX32(lim, C6RMT_CH0_TX_LIM, LOOP_STOP_EN)) {
++            /* The loop count's stop ends the transmission with TX_LOOP
++             * only: no TX_END. ESP-IDF finishes a loop transaction on
++             * TX_LOOP and never clears TX_END there; a raw TX_END left over
++             * fired the moment a later channel enabled TX_END (before it
++             * cleared it), with no channel registered yet: a NULL
++             * dereference in the RMT ISR (rmt run 2's panic). */
+             c->running = false;
+-            esp32c6_rmt_raise(s, C6RMT_INT_TX_END(ch));
+             if (!timer_pending(&c->pad_timer)) {
+                 esp32c6_rmt_pad_step(s, ch);    /* idle level */
+             }
+-- 
+2.34.1
+

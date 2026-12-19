@@ -8,6 +8,7 @@
 
 import type { BoardKind } from './board';
 import { getProBoard } from '../lib/proBoardRegistry';
+import { esp32SpecForBoard, isOssEsp32Board } from './esp32Chips';
 
 export type ESP32PartitionScheme =
   | 'default'           // 1.2MB APP / 1.5MB SPIFFS (OTA)
@@ -67,25 +68,6 @@ export const DEFAULT_ESP32_OPTIONS: ESP32BoardOptions = {
   arduinoRunsOnCore: 1,
 };
 
-const ESP32_S3_KINDS: ReadonlySet<BoardKind> = new Set([
-  'esp32-s3',
-  'xiao-esp32-s3',
-  'arduino-nano-esp32',
-]);
-
-const ESP32_C3_KINDS: ReadonlySet<BoardKind> = new Set([
-  'esp32-c3',
-  'xiao-esp32-c3',
-  'aitewinrobot-esp32c3-supermini',
-]);
-
-const ESP32_XTENSA_KINDS: ReadonlySet<BoardKind> = new Set([
-  'esp32',
-  'esp32-devkit-c-v4',
-  'esp32-cam',
-  'wemos-lolin32-lite',
-]);
-
 // Overlay boards are not in the OSS kind sets, but they declare the chip they
 // carry (`esp32Family`). Without consulting the registry an overlay ESP32
 // board silently lost the whole Tools menu — no partition scheme, no PSRAM,
@@ -97,34 +79,29 @@ function proEsp32Family(kind: BoardKind): ProEsp32Family | null {
 type ProEsp32Family = 'esp32' | 'esp32-s3' | 'esp32-c3' | 'esp32-c6' | 'esp32-p4' | 'esp32-c5';
 
 export function isEsp32Family(kind: BoardKind): boolean {
-  return (
-    ESP32_XTENSA_KINDS.has(kind) ||
-    ESP32_S3_KINDS.has(kind) ||
-    ESP32_C3_KINDS.has(kind) ||
-    proEsp32Family(kind) !== null
-  );
+  return isOssEsp32Board(kind) || proEsp32Family(kind) !== null;
 }
 
-// PSRAM availability by family:
+// PSRAM availability by family (ESP32_FAMILY[...].psram):
 //   - Classic ESP32: optional, "enabled" only
 //   - ESP32-S3: optional, "enabled" or "opi" (octal)
-//   - ESP32-C3: no PSRAM support at all — section hidden in UI
+//   - ESP32-C3 / C6: no PSRAM support at all — section hidden in UI
 export function boardSupportsPsram(kind: BoardKind): boolean {
   const pro = proEsp32Family(kind);
   if (pro) return pro !== 'esp32-c3' && pro !== 'esp32-c6';
-  return ESP32_XTENSA_KINDS.has(kind) || ESP32_S3_KINDS.has(kind);
+  return (esp32SpecForBoard(kind)?.psram ?? 'none') !== 'none';
 }
 
 export function boardSupportsOpiPsram(kind: BoardKind): boolean {
-  return ESP32_S3_KINDS.has(kind) || proEsp32Family(kind) === 'esp32-s3';
+  return esp32SpecForBoard(kind)?.psram === 'quad+opi' || proEsp32Family(kind) === 'esp32-s3';
 }
 
 export function getDefaultOptionsForKind(kind: BoardKind): ESP32BoardOptions {
   if (!isEsp32Family(kind)) return { ...DEFAULT_ESP32_OPTIONS };
   const defaults = { ...DEFAULT_ESP32_OPTIONS, ...boardBornOptions(kind) };
-  // C3 has no PSRAM controller — clear the field so a stale 'enabled'
+  // C3/C6 have no PSRAM controller — clear the field so a stale 'enabled'
   // value from an upgraded project doesn't reach the backend.
-  if (ESP32_C3_KINDS.has(kind) || !boardSupportsPsram(kind)) defaults.psram = 'disabled';
+  if (!boardSupportsPsram(kind)) defaults.psram = 'disabled';
   if (defaults.psram === 'opi' && !boardSupportsOpiPsram(kind)) defaults.psram = 'enabled';
   return defaults;
 }

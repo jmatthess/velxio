@@ -35,11 +35,15 @@ import type { ExampleProject } from '../data/examples';
  * Normalise the netlist before snapshotting:
  *   - strip the leading `* Velxio circuit @ <ISO timestamp>` comment
  *     (timestamp would flake every run)
+ *   - round long decimals to 12 significant digits (`Math.pow` differs in
+ *     the last digit between platforms)
  *
  * Everything else is verbatim — model lines, source ordering, etc.
  */
 function snapshotNetlist(netlist: string): string {
-  return netlist.replace(/^\* Velxio circuit @[^\n]*\n/, '* Velxio circuit\n');
+  return netlist
+    .replace(/^\* Velxio circuit @[^\n]*\n/, '* Velxio circuit\n')
+    .replace(/\d+\.\d{12,}/g, (n) => String(Number(Number(n).toPrecision(12))));
 }
 
 function snapshotExample(example: ExampleProject): string {

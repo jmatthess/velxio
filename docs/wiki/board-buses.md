@@ -975,6 +975,59 @@ reopened.
 
 ---
 
+### Same-board nets: wires between pads of one ESP32
+
+A jumper between two pads of the same QEMU-backed ESP32, with nothing else on
+the net, is relayed by the worker, not by the tab. Examples are D0 to D1, or
+TX to RX for a UART loopback. Only junctions and breadboard strips may sit
+between the two pads.
+
+- **Why the tab no longer relays it.** The tab used to relay it through
+  `set_pin` over the websocket. In guest time that round trip is longer than a
+  sketch's settle delay: `digitalWrite(D0); delayMicroseconds(50);
+  digitalRead(D1)` read the old level about half the time on the XIAO
+  ESP32-C6 hardware loopback test.
+- **How the tab hands it over.**
+  - `simulation/sameBoardNets.ts` finds the nets.
+  - The Interconnect builds no route for those wires.
+  - `Esp32Bridge.sendBoardNets` sends them. They arrive as the `board_nets`
+    half of the bus map, or as `board_nets` in the start config, or as
+    `{"cmd": "set_board_nets"}`.
+- **What the worker does** (`backend/app/services/board_nets.py`):
+  - **Levels.** It relays a level from the guest's pin-out callback to the
+    other pads of the net that are inputs, before the guest's next
+    instruction.
+  - **UART bytes.** A byte a UART transmits on a netted pad goes into the UART
+    whose RX the GPIO matrix takes from the other pad (FUNC_IN_SEL, per-chip
+    layout).
+  - **LEDC waveform.** On a library that exports
+    `qemu_picsimlab_set_ledc_waveform_pads` (C6 revision 3), the worker asks
+    for an LEDC waveform on the netted pads. Those edges are relayed but not
+    sent to the tab, which keeps drawing PWM from `ledc_duty`.
+  - **Internal nets.** On a library that exports the internal-net API (C6
+    revision 6: `qemu_picsimlab_set_internal_nets(pairs, n)`, or the per-pair
+    `set_internal_net` and `clear_internal_nets`), the worker hands QEMU the
+    whole set of nets in one call (`_replace_internal_nets`) at start and on
+    each `set_board_nets`. QEMU then carries peripheral edges (LEDC into PCNT,
+    RMT TX into RMT RX) pad to pad in guest time, and the worker drops the
+    LEDC waveform relay above. The level relay and the rest of this list stay.
+  - **Pulls.** A net no output (and no peripheral signal) drives settles from
+    the pads' IO_MUX pulls when the guest samples its inputs: any pull-down
+    wins, then a pull-up, else the floating net reads 0, as on the XIAO C6.
+  - **ADC.** An ADC1 pad on the net reads the driven level (full scale or 0).
+  - **SPI.** MOSI jumpered to MISO: the controller reads back what it sends
+    (ANDed with any responder), since the bus model bypasses the pads.
+  - **Host levels.** A `set_pin` from the tab on a netted pad is ignored: the
+    net is the worker's.
+- **Nets that stay with the tab.** A net with any other part on it stays with
+  the circuit and the Interconnect, as before.
+
+Tests:
+- `test/backend/unit/test_board_nets.py` and `test_board_nets_worker.py`
+- `frontend/src/__tests__/same-board-nets.test.ts`
+- `test/backend/integration/test_esp32c6_hw_loopback.py`: the hardware
+  reference image, headless
+
 ## Decisions by number
 
 | Decision | Rule in this page |

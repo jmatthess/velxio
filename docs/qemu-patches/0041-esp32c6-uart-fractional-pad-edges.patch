@@ -1,0 +1,73 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+
+Apply the measured C6 fractional UART divider pattern to TX pad edges.
+
+--- a/hw/char/esp32c6_uart.c
++++ b/hw/char/esp32c6_uart.c
+@@ -118,17 +118,23 @@
+     }
+ }
+ 
+-/* A fractional baud divider distributes whole source-clock cycles over
+- * successive bits. Pad edges cannot occur at fractions of that clock.
+- * Arduino selects XTAL (40 MHz): RMT at 80 MHz sees 86/88 ticks at 921600,
+- * not idealised 86/87-tick pulses. Keep the byte/frame deadline unchanged. */
++/* The four fraction bits extend disjoint positions in the frame.
++ * The start bit (position zero) always uses the integer divider. */
+ static int64_t c6_tx_pad_edge_ps(ESP32C6UARTState *c6, int bit)
+ {
+-    int64_t offset = bit * c6->tx_pad_bit_ps;
+-    if (c6->tx_pad_clock_ps > 0) {
+-        offset = offset / c6->tx_pad_clock_ps * c6->tx_pad_clock_ps;
++    if (!c6->tx_pad_clock_hz || !(c6->tx_pad_div16 >> 4)) {
++        return c6->tx_start_ps + bit * c6->tx_pad_bit_ps;
+     }
+-    return c6->tx_start_ps + offset;
++
++    uint64_t cycles = bit * (c6->tx_pad_div16 >> 4);
++    unsigned fraction = c6->tx_pad_div16 & 15;
++
++    for (unsigned stride = 1, mask = 8; mask; stride <<= 1, mask >>= 1) {
++        if (fraction & mask) {
++            cycles += (bit + stride - 1) / (2 * stride);
++        }
++    }
++    return c6->tx_start_ps + cycles * 1000000000000ULL / c6->tx_pad_clock_hz;
+ }
+ 
+ /* UART data callbacks occur at frame end. Input peripherals such as RMT
+@@ -194,7 +200,10 @@
+     c6->tx_pad_nbits = stop + (f->stop_half + 1) / 2;
+     c6->tx_pad_bit_ps = bit;
+     uint64_t sclk = c6->pcr ? esp32c6_pcr_get_clock_hz(c6->pcr, c6->pcr_clk) : 80000000;
+-    c6->tx_pad_clock_ps = sclk ? 1000000000000LL / sclk : 0;
++    c6->tx_pad_clock_hz = sclk;
++    uint32_t clkdiv = ESP32_UART(c6)->reg[A_ESP32C3_UART_CLKDIV / 4];
++    c6->tx_pad_div16 = (FIELD_EX32(clkdiv, ESP32C3_UART_CLKDIV, CLKDIV) << 4) |
++                       FIELD_EX32(clkdiv, ESP32C3_UART_CLKDIV, CLKDIV_FRAG);
+     esp32c6_uart_pad_resync(c6);
+ }
+ 
+--- a/include/hw/char/esp32c6_uart.h
++++ b/include/hw/char/esp32c6_uart.h
+@@ -41,7 +41,8 @@
+     uint16_t tx_pad_bits;
+     int tx_pad_nbits;
+     int64_t tx_pad_bit_ps;
+-    int64_t tx_pad_clock_ps;
++    uint64_t tx_pad_clock_hz;
++    unsigned tx_pad_div16;
+     int tx_pad_level;
+     int tx_signal;
+     bool (*pad_wanted)(void *opaque, int signal);
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -110,7 +110,7 @@
+  * resolved in QEMU for peripheral pad waveforms; 6 adds the RMT TX waveform
+  * on the pads and the RMT RX channels. */
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_c6 = 12;
++const int velxio_cap_c6 = 13;
+ 
+ struct Esp32C6PicsimlabState {
+     MachineState parent;

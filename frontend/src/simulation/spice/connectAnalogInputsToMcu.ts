@@ -42,6 +42,7 @@ import type { BoardKind } from '../../types/board';
 import { interpolateAt } from './waveformStats';
 import { boardPinToNumber } from '../../utils/boardPinMapping';
 import { getProBoard } from '../../lib/proBoardRegistry';
+import { isOssEsp32Board } from '../../types/esp32Chips';
 
 // Which Arduino-style pin name maps to which ADC channel, per board.
 function adcRange(
@@ -130,6 +131,7 @@ export const ADC_PIN_MAP: Partial<Record<BoardKind, Array<{ pinName: string; cha
   'arduino-nano-esp32': adcRange('A', 0, 8),
   'esp32-c3': adcRange('', 0, 6),
   'xiao-esp32-c3': adcRange('D', 0, 4),
+  'xiao-esp32c6': adcRange('D', 0, 3), // D0-D2 = GPIO0-2 = ADC1 CH0-2
   'aitewinrobot-esp32c3-supermini': adcRange('', 0, 6),
 };
 
@@ -159,6 +161,7 @@ const ADC_PIN_TO_GPIO: Partial<Record<BoardKind, (pinName: string, channel: numb
   'arduino-nano-esp32': avrPinFromName,
   'esp32-c3': gpioPinFromName,
   'xiao-esp32-c3': gpioPinFromName,
+  'xiao-esp32c6': gpioPinFromName,
   'aitewinrobot-esp32c3-supermini': gpioPinFromName,
 };
 
@@ -180,9 +183,7 @@ function adcPinsFor(kind: BoardKind): Array<{ pinName: string; channel: number }
  * legacy per-kind converters (their sims expect Arduino pin numbers, not
  * GPIOs — e.g. uno 'A0' -> 14). */
 function gpioForBoardPin(kind: BoardKind, pinName: string, channel: number): number {
-  if (kind === 'esp32' || kind.startsWith('esp32') || kind.startsWith('xiao-esp32')
-      || kind === 'arduino-nano-esp32' || kind === 'wemos-lolin32-lite'
-      || kind === 'aitewinrobot-esp32c3-supermini') {
+  if (isOssEsp32Board(kind) || kind.startsWith('esp32') || kind.startsWith('xiao-esp32')) {
     const n = boardPinToNumber(kind, pinName);
     if (n != null && n >= 0) return n;
   }

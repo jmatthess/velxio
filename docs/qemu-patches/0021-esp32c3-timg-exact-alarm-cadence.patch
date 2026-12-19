@@ -1,0 +1,164 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 4ac5506db0ebe2ae63ad2b9712697bf2c4b4d154 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Fri, 13 Nov 2026 02:29:33 +0000
+Subject: [PATCH 21/33] hw/timer/esp32c3_timg: exact alarm cadence (sub-tick carry,
+ alarm-instant reload, icount budget)
+
+The C3 timer-group model, which the C6 subclasses, lost time on every alarm
+period, so a 1 kHz GPTimer / Arduino timerAlarm() on the C6 counted 1946
+alarms in 2 s instead of 1999 (100 us: 16107 instead of 19994):
+
+ - Every counter update dropped the part of a tick that had elapsed (base
+   moved to "now", the fraction was lost). A driver reads the counter in
+   each alarm ISR, so each period lost up to one tick per read. The
+   fraction is now carried (ESP32C3VirtualCounter.rem), and an alarm armed
+   from a counter with a fraction falls on the tick boundary.
+ - The alarm restarted the counter at the alarm callback, not at the alarm
+   instant: on the chip the counter reloads at the alarm and runs on while
+   the interrupt is pending, so the next alarm comes one period after this
+   one whatever the interrupt latency. The callback now reloads with the
+   time base at the alarm instant (alarm_at).
+ - Under -icount, a deadline set from a guest register write was only seen
+   when the vCPU next recomputed its instruction budget, so the alarm fired
+   tens of microseconds late; arming now leaves the execution loop
+   (cpu_exit) so the budget is recomputed.
+
+Change for the ESP32-C3 too (same file): its timer-group alarms and the
+MWDT now keep their period exactly instead of running slow; recorded as a
+C3 bug fix. Measured on the C6 (characterise/timers-c6.bin, 2 s windows):
+GPTimer PLL / XTAL and Arduino timer, 1000 us / 100 us: 1999 / 19994 alarms,
+mean period 1000.000 / 100.000 us, min = max (real XIAO C6: 1999 /
+19992-19994, 1000.000 / 100.000).
+---
+ hw/timer/esp32c3_timg.c         | 38 +++++++++++++++++++++++++++++----
+ include/hw/timer/esp32c3_timg.h |  4 ++++
+ 2 files changed, 38 insertions(+), 4 deletions(-)
+
+diff --git a/hw/timer/esp32c3_timg.c b/hw/timer/esp32c3_timg.c
+index f90c456..e01972c 100644
+--- a/hw/timer/esp32c3_timg.c
++++ b/hw/timer/esp32c3_timg.c
+@@ -19,6 +19,8 @@
+ #include "hw/registerfields.h"
+ #include "hw/boards.h"
+ #include "hw/timer/esp32c3_timg.h"
++#include "sysemu/cpu-timers.h"
++#include "hw/core/cpu.h"
+ 
+ #define TIMG_DEBUG      0
+ #define TIMG_WARNING    0
+@@ -45,10 +47,14 @@ static inline uint64_t load_high(uint64_t reg, uint32_t high)
+  */
+ static int64_t esp32c3_virtual_counter_update(ESP32C3VirtualCounter *counter)
+ {
++    /* The part of a tick that has elapsed is carried to the next update:
++     * dropping it at every read (a driver reads the counter in each alarm
++     * ISR) made the counter, and every alarm after a re-arm, run late. */
+     const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     const int64_t elapsed_ns = now - counter->base;
+-    const int64_t ticks = (elapsed_ns * (counter->frequency / 1000)) / 1000000;
+-    counter->value += ticks;
++    const __uint128_t num = (__uint128_t) elapsed_ns * counter->frequency + counter->rem;
++    counter->value += (int64_t) (num / 1000000000u);
++    counter->rem = (uint64_t) (num % 1000000000u);
+     counter->base = now;
+     return counter->value;
+ }
+@@ -60,12 +66,25 @@ static inline QEMUTimer* esp32c3_virtual_counter_get_timer(ESP32C3VirtualCounter
+ 
+ static void esp32c3_virtual_counter_alarm_in_ticks(ESP32C3VirtualCounter *counter, int64_t ticks)
+ {
+-    int64_t delay_ns = (ticks * (1000000000UL / counter->frequency));
++    /* `ticks` from the counter as it is now, including the part of a tick
++     * already elapsed (rem): the alarm falls on the tick boundary */
++    const __uint128_t need = (__uint128_t) ticks * 1000000000u;
++    const int64_t delay_ns = need > counter->rem ?
++        (int64_t) ((need - counter->rem + counter->frequency - 1) / counter->frequency) : 0;
+     const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     /* This function will reschedule the clock if it was already scheduled */
+     counter->base = now;
+     counter->value = 0;
++    counter->alarm_at = now + delay_ns;
+     timer_mod_ns(&counter->timer, now + delay_ns);
++    /* Under -icount, a deadline set from a guest register write is only seen
++     * when the vCPU next recomputes its instruction budget: until then the
++     * budget planned for the next (later) deadline runs on, and the alarm
++     * fired up to ~100 us late. Leave the execution loop after this
++     * instruction so the budget is recomputed with this deadline. */
++    if (current_cpu && icount_enabled()) {
++        cpu_exit(current_cpu);
++    }
+ }
+ 
+ /**
+@@ -76,6 +95,7 @@ static void esp32c3_virtual_counter_alarm_in_ticks(ESP32C3VirtualCounter *counte
+ static void esp32c3_virtual_counter_reenabled(ESP32C3VirtualCounter *counter)
+ {
+     counter->base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    counter->rem = 0;
+ }
+ 
+ static void esp32c3_virtual_counter_reset(ESP32C3VirtualCounter* counter)
+@@ -83,6 +103,7 @@ static void esp32c3_virtual_counter_reset(ESP32C3VirtualCounter* counter)
+     timer_del(&counter->timer);
+     counter->base = 0;
+     counter->value = 0;
++    counter->rem = 0;
+ }
+ 
+ 
+@@ -323,9 +344,17 @@ static void esp32c3_t0_cb(void* opaque)
+ {
+     ESP32C3T0State* t = (ESP32C3T0State*) opaque;
+ 
+-    /* Update the value of the counter and disable the alarm timer */
++    /* Update the value of the counter and disable the alarm timer. The
++     * counter restarts at the alarm instant, not at this (possibly later)
++     * callback: on the chip the reload happens at the alarm and the counter
++     * runs on while the ISR is pending, so the next alarm is a whole period
++     * after this one whatever the interrupt latency. */
++    const int64_t alarm_at = t->counter.alarm_at;
+     esp32c3_virtual_counter_reset(&t->counter);
+     esp32c3_virtual_counter_reenabled(&t->counter);
++    if (alarm_at > 0 && alarm_at <= t->counter.base) {
++        t->counter.base = alarm_at;
++    }
+ 
+     /* In practice, the counter is bigger than the requested value, this is due to the fact
+      * that there is a cost of emulation and the (Linux) kernel timer may also be busy
+@@ -386,6 +415,7 @@ static void esp32c3_t0_alarm_update(ESP32C3T0State* t)
+ 
+         if ((increase && (scenario1 || scenario3)) || (decrease && (scenario5 || scenario7))) {
+             /* The alarm was programmed too late, trigger an interrupt manually */
++            t->counter.alarm_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+             esp32c3_t0_cb(t);
+         } else if ((increase && scenario2) || (decrease && scenario6)) {
+             /* The alarm is in range and in the future, program its trigger */
+diff --git a/include/hw/timer/esp32c3_timg.h b/include/hw/timer/esp32c3_timg.h
+index e4c6e1c..086616e 100644
+--- a/include/hw/timer/esp32c3_timg.h
++++ b/include/hw/timer/esp32c3_timg.h
+@@ -76,6 +76,10 @@ typedef struct ESP32C3VirtualCounter {
+     uint64_t base;
+     /* Frequency, in Hz, of the timer */
+     uint64_t frequency;
++    /* Time since `base` not yet counted as a tick, in ns x Hz (below 1e9) */
++    uint64_t rem;
++    /* Virtual time the armed alarm is due at (the alarm instant) */
++    int64_t alarm_at;
+ } ESP32C3VirtualCounter;
+ 
+ 
+-- 
+2.34.1
+

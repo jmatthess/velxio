@@ -6,6 +6,7 @@ from app.services.esp_qemu_manager import esp_qemu_manager
 from app.services.board_access import PRO_BOARD_MESSAGE
 from app.services.esp32_lib_manager import esp_lib_manager
 from app.core.hooks import dispatch_ws_sim_message, dispatch_ws_sim_disconnect
+from app.core.request_guard import check_request
 
 
 
@@ -43,8 +44,30 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
+@router.get('/capabilities')
+async def simulation_capabilities() -> dict:
+    """Which QEMU machines this server can run, with the C6 revision, so the
+    tab can badge or gate a board before the user presses Run (review M5).
+    Read from the libraries in a child process (qemu_capabilities.py)."""
+    import asyncio
+
+    from app.services import esp32_lib_manager as _lm
+    from app.services.qemu_capabilities import capabilities
+
+    paths = {'xtensa': _lm.lib_xtensa_path(), 'riscv32': _lm.lib_riscv_path()}
+    return await asyncio.to_thread(capabilities, paths, dict(_lm._MACHINE))
+
+
 @router.websocket('/ws/{client_id}')
 async def simulation_websocket(websocket: WebSocket, client_id: str):
+    # WebSockets have no CORS at all: any page may open one. Refuse a
+    # cross-site Origin or a rebound Host before the socket is accepted
+    # (closing before accept answers the handshake with HTTP 403).
+    refused = check_request(websocket.headers)
+    if refused:
+        logger.warning('[%s] simulation websocket refused: %s', client_id, refused)
+        await websocket.close(code=1008)
+        return
     await manager.connect(websocket, client_id)
 
     async def qemu_callback(event_type: str, data: dict) -> None:
@@ -112,6 +135,9 @@ async def simulation_websocket(websocket: WebSocket, client_id: str):
                 firmware_b64 = msg_data.get('firmware_b64')
                 sensors      = msg_data.get('sensors', [])
                 wifi_enabled = bool(msg_data.get('wifi_enabled', False))
+                # 'rust' when the Rust lane built the firmware (the worker
+                # times those images differently); absent = let it scan.
+                firmware_kind = msg_data.get('firmware_kind') or None
                 # Who is on the board's SPI bus and how each one is selected
                 # (project board-buses-2026-09, F4). It rides with the start so
                 # the worker knows the bus before the guest clocks a byte.
@@ -129,7 +155,7 @@ async def simulation_websocket(websocket: WebSocket, client_id: str):
                     await esp_lib_manager.start_instance(
                         client_id, board, qemu_callback, firmware_b64, sensors,
                         wifi_enabled=wifi_enabled, wifi_hostfwd_port=wifi_hostfwd_port,
-                        bus_map=bus_map)
+                        bus_map=bus_map, firmware_kind=firmware_kind)
                 else:
                     logger.warning('[%s] libqemu-xtensa not available — using subprocess fallback', client_id)
                     esp_qemu_manager.start_instance(
@@ -144,7 +170,9 @@ async def simulation_websocket(websocket: WebSocket, client_id: str):
                 firmware_b64 = msg_data.get('firmware_b64', '')
                 if firmware_b64:
                     if _use_lib():
-                        esp_lib_manager.load_firmware(client_id, firmware_b64)
+                        esp_lib_manager.load_firmware(
+                            client_id, firmware_b64,
+                            firmware_kind=msg_data.get('firmware_kind') or None)
                     else:
                         esp_qemu_manager.load_firmware(client_id, firmware_b64)
 
@@ -229,14 +257,17 @@ async def simulation_websocket(websocket: WebSocket, client_id: str):
                 # byte the guest had already clocked.
                 # F5 adds `i2c`: which controller each I2C target is on; F6
                 # `uart`, the UART each endpoint's legs reach; and `pulls`,
-                # the module resistors on the board pins (pad_model.py).
+                # the module resistors on the board pins (pad_model.py); and
+                # `board_nets`, wires between two pads of this board, which
+                # the worker relays itself in guest time (board_nets.py).
                 # A half that is absent is left as the worker has it.
                 if _use_lib():
                     def _half(key: str) -> list | None:
                         v = msg_data.get(key)
                         return v if isinstance(v, list) else None
                     esp_lib_manager.set_bus_map(client_id, _half('spi'), _half('i2c'),
-                                                uart=_half('uart'), pulls=_half('pulls'))
+                                                uart=_half('uart'), pulls=_half('pulls'),
+                                                board_nets=_half('board_nets'))
 
             elif msg_type == 'esp32_bus_attrs':
                 # {owner, attrs}: one hosted responder's live inputs between

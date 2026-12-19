@@ -358,6 +358,44 @@ const IcoHtml = () => (
   </svg>
 );
 
+/** A Rust source file: the file outline with a gear. */
+const IcoRust = () => (
+  <svg
+    width="22"
+    height="22"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+    <polyline points="14 2 14 8 20 8" />
+    <circle cx="12" cy="15" r="2.5" />
+    <path d="M12 11.5v1M12 17.5v1M8.5 15h1M14.5 15h1" />
+  </svg>
+);
+
+/** A TOML config file (Cargo.toml, .cargo/config.toml): outline with settings rows. */
+const IcoToml = () => (
+  <svg
+    width="22"
+    height="22"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+    <polyline points="14 2 14 8 20 8" />
+    <line x1="8" y1="13" x2="16" y2="13" />
+    <line x1="8" y1="17" x2="13" y2="17" />
+  </svg>
+);
+
 function FileIcon({ name }: { name: string }) {
   // Re-render when an extension registers its icons (lib/fileIcons).
   useSyncExternalStore(subscribeFileIcons, getFileIconsVersion, getFileIconsVersion);
@@ -383,6 +421,8 @@ function FileIcon({ name }: { name: string }) {
   const ext = name.split('.').pop()?.toLowerCase() ?? '';
   if (['h', 'hpp'].includes(ext)) return <IcoHeader />;
   if (['html', 'htm'].includes(ext)) return <IcoHtml />;
+  if (ext === 'rs') return <IcoRust />;
+  if (ext === 'toml') return <IcoToml />;
   return <IcoFile />;
 }
 
@@ -1265,7 +1305,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onSaveClick, onNewCl
                       Clicking switches to the board and opens the Library
                       Manager on its list. QEMU-Linux boards run Python in a
                       guest OS — no arduino-cli manifest, so no row. */}
-                  {!isPiBoardKind(board.boardKind) && (
+                  {!isPiBoardKind(board.boardKind) && board.languageMode !== 'rust' && (
                   <div
                     className={`file-explorer-item fe-file-item${
                       manifestViewBoardId === board.id ? ' file-explorer-item-active' : ''

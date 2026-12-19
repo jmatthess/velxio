@@ -1,0 +1,61 @@
+[package]
+edition      = "2024"
+name         = "velxio_rust"
+rust-version = "1.95"
+version      = "0.1.0"
+
+[[bin]]
+name = "velxio_rust"
+path = "./src/bin/main.rs"
+
+# --- Velxio overlay: one source, three chips (not from esp-generate) ---
+# Velxio simulates the C3 (default feature), the C6 (--features esp32c6) and
+# the S3 (--features esp32s3, Xtensa: needs the `esp` toolchain from espup).
+# For a real XIAO: `cargo c6`, or `cargo +esp s3` (see .cargo/config.toml).
+[features]
+default = ["esp32c3"]
+esp32c3 = [
+  "esp-hal/esp32c3",
+  "esp-bootloader-esp-idf/esp32c3",
+  "esp-backtrace/esp32c3",
+  "esp-println/esp32c3",
+]
+esp32c6 = [
+  "esp-hal/esp32c6",
+  "esp-bootloader-esp-idf/esp32c6",
+  "esp-backtrace/esp32c6",
+  "esp-println/esp32c6",
+]
+esp32s3 = [
+  "esp-hal/esp32s3",
+  "esp-bootloader-esp-idf/esp32s3",
+  "esp-backtrace/esp32s3",
+  "esp-println/esp32s3",
+]
+# --- end Velxio overlay ---
+
+[dependencies]
+esp-hal = { version = "~1.2.2", features = ["unstable"] }
+
+
+esp-bootloader-esp-idf = { version = "0.6.0" }
+
+critical-section = "1.2.0"
+esp-backtrace = { version = "0.20.0", features = [
+  "panic-handler",
+  "println",
+] }
+esp-println = { version = "0.18.0" }
+
+
+# For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html
+[profile.dev]
+# The default debug profile is too slow and too big for resource-constrained devices.
+# Always build with some optimizations enabled.
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1     # LLVM can perform better optimizations using a single thread
+debug         = 2     # prefer slower builds but better debugging experience
+lto           = 'fat'
+opt-level     = 's'

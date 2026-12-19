@@ -1,0 +1,440 @@
+{
+  "format": "velxio-project",
+  "version": 1,
+  "exportedAt": "2026-12-08T19:09:07.515Z",
+  "name": "DataLens Controller v2",
+  "boards": [
+    {
+      "id": "xiao-esp32-s3",
+      "boardKind": "xiao-esp32-s3",
+      "x": 166.36806175106315,
+      "y": 286.3653542312913,
+      "activeFileGroupId": "group-xiao-esp32-s3",
+      "languageMode": "arduino",
+      "serialBaudRate": 0
+    }
+  ],
+  "fileGroups": {
+    "group-xiao-esp32-s3": [
+      {
+        "name": "sketch.ino",
+        "content": "// LED strip test - XIAO ESP32-S3 + 5-pixel BTF-Lighting strip.\n// Strip wires (BTF WS2812B, 3-pin lead at the DIN end of the strip):\n//   green -> 330R -> D1 (GPIO2, data)   red -> boost VOUT+ (5.0 V)   white -> GND\n// Power: LiPo -> MAX17048 JST2; gauge Bat/GND holes (BAT, BAT_GND) -> boost VIN+/VIN-.\n//   Boost = the 2 A adjustable DC-DC module (Velxio part \"boost-converter\", vout 5.0);\n//   trim the real module to 5.0 V with a meter BEFORE connecting the strip.\n//   1000 uF across the strip +/- at the strip end. All grounds common.\n//   The XIAO 5V pin is no longer used: it is USB-only and would fight the boost.\n// Turns every pixel on: red, green, blue sweep once, then stays solid white.\n// Battery test: unplug USB; the strip now runs from the boost on LiPo power.\n#include <Adafruit_NeoPixel.h>\n\n#define STRIP_PIN   D1   // GPIO2\n#define NUM_PIXELS  5\n\n// Pick the line that matches the chip printed on the strip / listing:\n//   WS2812B / WS2813 / WS2815 (RGB)  -> NEO_GRB  + NEO_KHZ800\n//   SK6812 RGBW                      -> NEO_GRBW + NEO_KHZ800\n// WS2815 runs on 12 V: do NOT feed it from the XIAO 5V pin.\n#define STRIP_TYPE  (NEO_GRB + NEO_KHZ800)\n\nAdafruit_NeoPixel strip(NUM_PIXELS, STRIP_PIN, STRIP_TYPE);\n\nvoid fillAll(uint32_t color) {\n  for (int i = 0; i < NUM_PIXELS; i++) {\n    strip.setPixelColor(i, color);\n  }\n  strip.show();\n}\n\nvoid setup() {\n  Serial.begin(115200);\n  pinMode(LED_BUILTIN, OUTPUT);   // onboard orange LED, active-low on the XIAO S3\n  strip.begin();\n  strip.setBrightness(64);   // ~25% so 5 pixels stay well under USB current limits\n  strip.clear();\n  strip.show();\n\n  Serial.println(\"LED strip test: red\");\n  fillAll(strip.Color(255, 0, 0));\n  delay(700);\n\n  Serial.println(\"LED strip test: green\");\n  fillAll(strip.Color(0, 255, 0));\n  delay(700);\n\n  Serial.println(\"LED strip test: blue\");\n  fillAll(strip.Color(0, 0, 255));\n  delay(700);\n\n  Serial.println(\"LED strip test: all on (white)\");\n  fillAll(strip.Color(255, 255, 255));\n}\n\nvoid loop() {\n  // Heartbeat: the onboard LED blinks once a second while the sketch runs.\n  // On battery only: LED blinking + strip dark  -> board runs, strip has no power.\n  //                  LED blinking + strip white -> strip works on battery.\n  //                  LED dark                   -> the board itself isn't running.\n  digitalWrite(LED_BUILTIN, LOW);    // on\n  fillAll(strip.Color(255, 255, 255));  // re-send the frame each second\n  delay(100);\n  digitalWrite(LED_BUILTIN, HIGH);   // off\n  delay(900);\n}\n"
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "lipo",
+      "metadataId": "lipo-battery",
+      "x": 936.6760396807307,
+      "y": 191.45709486887088,
+      "properties": {
+        "capacity": 1100,
+        "charge": 80,
+        "rotation": 90
+      }
+    },
+    {
+      "id": "gauge",
+      "metadataId": "max17048",
+      "x": 567.3604734210795,
+      "y": 483.0563155536674,
+      "properties": {}
+    },
+    {
+      "id": "led-strip",
+      "metadataId": "neopixel-strip",
+      "x": 455.19695474865125,
+      "y": -69.10225068182996,
+      "properties": {
+        "pixels": 5,
+        "pcb": "black",
+        "rotation": 270
+      }
+    },
+    {
+      "id": "boost",
+      "metadataId": "boost-converter",
+      "x": 720,
+      "y": 300,
+      "properties": {
+        "vout": 5,
+        "efficiency": 0.9
+      }
+    },
+    {
+      "id": "c-strip",
+      "metadataId": "capacitor-electrolytic",
+      "x": 620,
+      "y": 100,
+      "properties": {
+        "value": "1000u"
+      }
+    },
+    {
+      "id": "r-din",
+      "metadataId": "resistor",
+      "x": 330,
+      "y": 140,
+      "properties": {
+        "value": "330"
+      }
+    }
+  ],
+  "wires": [
+    {
+      "waypoints": [
+        {
+          "x": 1030.1760396807308,
+          "y": 330
+        },
+        {
+          "x": 850,
+          "y": 330
+        },
+        {
+          "x": 850,
+          "y": 46
+        },
+        {
+          "x": 776,
+          "y": 46
+        }
+      ],
+      "id": "w23-lipo-+-gauge-JST2+",
+      "start": {
+        "componentId": "lipo",
+        "pinName": "+",
+        "x": 1030.1760396807308,
+        "y": 305.95709486887097
+      },
+      "end": {
+        "componentId": "gauge",
+        "pinName": "JST2+",
+        "x": 683.3604734210795,
+        "y": 489.0563155536674
+      },
+      "color": "#c0392b",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 1018.1760396807307,
+          "y": 320
+        },
+        {
+          "x": 860,
+          "y": 320
+        },
+        {
+          "x": 860,
+          "y": 56
+        },
+        {
+          "x": 788,
+          "y": 56
+        }
+      ],
+      "id": "w24-lipo-−-gauge-JST2-",
+      "start": {
+        "componentId": "lipo",
+        "pinName": "−",
+        "x": 1018.1760396807307,
+        "y": 305.95709486887097
+      },
+      "end": {
+        "componentId": "gauge",
+        "pinName": "JST2-",
+        "x": 671.3604734210795,
+        "y": 489.0563155536674
+      },
+      "color": "#2c3e50",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 552.1969547486513,
+          "y": 323.3653542312913
+        }
+      ],
+      "id": "wire-1796754023696",
+      "start": {
+        "componentId": "led-strip",
+        "pinName": "GND",
+        "x": 552.1969547486513,
+        "y": 69.89774931817004
+      },
+      "end": {
+        "componentId": "xiao-esp32-s3",
+        "pinName": "GND",
+        "x": 249.36806175106315,
+        "y": 323.3653542312913
+      },
+      "color": "#ffffff",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 249.36806175106315,
+          "y": 559.0563155536674
+        }
+      ],
+      "id": "wire-1796754046324",
+      "start": {
+        "componentId": "gauge",
+        "pinName": "SDA",
+        "x": 650.3604734210795,
+        "y": 559.0563155536674
+      },
+      "end": {
+        "componentId": "xiao-esp32-s3",
+        "pinName": "D9",
+        "x": 249.36806175106315,
+        "y": 361.3653542312913
+      },
+      "color": "#22c55e",
+      "autoRouted": true
+    },
+    {
+      "waypoints": [
+        {
+          "x": 632.3604734210795,
+          "y": 349.3653542312913
+        }
+      ],
+      "id": "wire-1796754048957",
+      "start": {
+        "componentId": "gauge",
+        "pinName": "SCL",
+        "x": 632.3604734210795,
+        "y": 559.0563155536674
+      },
+      "end": {
+        "componentId": "xiao-esp32-s3",
+        "pinName": "D10",
+        "x": 249.36806175106315,
+        "y": 349.3653542312913
+      },
+      "color": "#8B00FF",
+      "autoRouted": true
+    },
+    {
+      "id": "wire-1796756920139",
+      "start": {
+        "componentId": "xiao-esp32-s3",
+        "pinName": "BAT+",
+        "x": 204.36806175106315,
+        "y": 395.3653542312913
+      },
+      "end": {
+        "componentId": "gauge",
+        "pinName": "JST1+",
+        "x": 611.3604734210795,
+        "y": 489.0563155536674
+      },
+      "waypoints": [
+        {
+          "x": 204.36806175106315,
+          "y": 445.3488290880168
+        },
+        {
+          "x": 611.3604734210795,
+          "y": 445.3488290880168
+        }
+      ],
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "id": "wire-1796756923247",
+      "start": {
+        "componentId": "xiao-esp32-s3",
+        "pinName": "BAT-",
+        "x": 219.36806175106315,
+        "y": 395.3653542312913
+      },
+      "end": {
+        "componentId": "gauge",
+        "pinName": "JST1-",
+        "x": 599.3604734210795,
+        "y": 489.0563155536674
+      },
+      "waypoints": [
+        {
+          "x": 219.36806175106315,
+          "y": 489.0563155536674
+        }
+      ],
+      "color": "#000000",
+      "autoRouted": true
+    },
+    {
+      "id": "w-gauge-bat-boost-vin",
+      "start": {
+        "componentId": "gauge",
+        "pinName": "BAT",
+        "x": 633.3604734210795,
+        "y": 502.0563155536674
+      },
+      "end": {
+        "componentId": "boost",
+        "pinName": "VIN+",
+        "x": 726,
+        "y": 324
+      },
+      "waypoints": [],
+      "color": "#cc0000",
+      "autoRouted": true
+    },
+    {
+      "id": "w-gauge-gnd-boost-gnd",
+      "start": {
+        "componentId": "gauge",
+        "pinName": "BAT_GND",
+        "x": 649.3604734210795,
+        "y": 502.0563155536674
+      },
+      "end": {
+        "componentId": "boost",
+        "pinName": "VIN-",
+        "x": 726,
+        "y": 348
+      },
+      "waypoints": [],
+      "color": "#000000",
+      "autoRouted": true
+    },
+    {
+      "id": "w-boost-vout-strip-5v",
+      "start": {
+        "componentId": "boost",
+        "pinName": "VOUT+",
+        "x": 858,
+        "y": 324
+      },
+      "end": {
+        "componentId": "led-strip",
+        "pinName": "5V",
+        "x": 531.6969547486513,
+        "y": 70.39774931817004
+      },
+      "waypoints": [],
+      "color": "#cc0000",
+      "autoRouted": true
+    },
+    {
+      "id": "w-boost-gnd-strip-gnd",
+      "start": {
+        "componentId": "boost",
+        "pinName": "VOUT-",
+        "x": 858,
+        "y": 348
+      },
+      "end": {
+        "componentId": "led-strip",
+        "pinName": "GND",
+        "x": 551.6969547486513,
+        "y": 70.39774931817004
+      },
+      "waypoints": [],
+      "color": "#ffffff",
+      "autoRouted": true
+    },
+    {
+      "id": "w-cap-plus-strip-5v",
+      "start": {
+        "componentId": "c-strip",
+        "pinName": "+",
+        "x": 634.6,
+        "y": 159
+      },
+      "end": {
+        "componentId": "led-strip",
+        "pinName": "5V",
+        "x": 531.6969547486513,
+        "y": 70.39774931817004
+      },
+      "waypoints": [
+        {
+          "x": 634.6,
+          "y": 70.39774931817004
+        }
+      ],
+      "color": "#cc0000",
+      "autoRouted": true
+    },
+    {
+      "id": "w-cap-minus-strip-gnd",
+      "start": {
+        "componentId": "c-strip",
+        "pinName": "−",
+        "x": 651.5,
+        "y": 159
+      },
+      "end": {
+        "componentId": "led-strip",
+        "pinName": "GND",
+        "x": 551.6969547486513,
+        "y": 70.39774931817004
+      },
+      "waypoints": [
+        {
+          "x": 551.6969547486513,
+          "y": 159
+        }
+      ],
+      "color": "#ffffff",
+      "autoRouted": true
+    },
+    {
+      "id": "w-strip-din-r",
+      "start": {
+        "componentId": "led-strip",
+        "pinName": "DIN",
+        "x": 541.6969547486513,
+        "y": 70.39774931817004
+      },
+      "end": {
+        "componentId": "r-din",
+        "pinName": "2",
+        "x": 394.8,
+        "y": 151.65
+      },
+      "waypoints": [
+        {
+          "x": 541.6969547486513,
+          "y": 151.65
+        }
+      ],
+      "color": "#22c55e",
+      "autoRouted": true
+    },
+    {
+      "id": "w-r-xiao-d1",
+      "start": {
+        "componentId": "r-din",
+        "pinName": "1",
+        "x": 336,
+        "y": 151.65
+      },
+      "end": {
+        "componentId": "xiao-esp32-s3",
+        "pinName": "D1",
+        "x": 173.36806175106315,
+        "y": 323.3653542312913
+      },
+      "waypoints": [
+        {
+          "x": 173.36806175106315,
+          "y": 151.65
+        }
+      ],
+      "color": "#22c55e",
+      "autoRouted": true
+    }
+  ],
+  "activeBoardId": "xiao-esp32-s3"
+}

@@ -90,7 +90,7 @@ afterEach(() => {
   while (attached.length) attached.pop()!();
 });
 
-function setupBuzzer() {
+function setupBuzzer(signal = '1') {
   const sim: any = {
     cpu: { data: new Uint8Array(512).fill(0), cycles: 0 },
     pinManager: {
@@ -105,7 +105,7 @@ function setupBuzzer() {
   const cleanup = PartSimulationRegistry.get('buzzer')!.attachEvents!(
     { addEventListener: vi.fn(), removeEventListener: vi.fn(), playing: false } as any,
     sim,
-    (name: string) => (name === '1' ? 11 : null),
+    (name: string) => (name === signal ? 11 : name === '2' || name === '1' ? -1 : null),
   );
   attached.push(cleanup);
   return { sim, cleanup, hit: (ocr: number, simMs: number, clickMs = 25) => {
@@ -131,7 +131,14 @@ function notes() {
   return out;
 }
 
-describe('Buzzer — metronome quality', () => {
+describe('Buzzer wiring', () => {
+  it.each(['2', '1'])('subscribes to the GPIO driving terminal %s', (signal) => {
+    const { sim } = setupBuzzer(signal);
+    expect(sim.pinManager.onPwmChange).toHaveBeenCalledWith(11, expect.any(Function));
+  });
+});
+
+describe('Buzzer - metronome quality', () => {
   it('plays an even metronome with an accent on the down-beat', () => {
     const { hit } = setupBuzzer();
     const beat = 500; // ms — quarter notes @ 120 BPM

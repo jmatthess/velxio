@@ -420,7 +420,19 @@ describe('useSimulatorStore — ESP32 boards', () => {
     const bridge = getEsp32Bridge(id)!;
     const loadFirmwareSpy = vi.spyOn(bridge, 'loadFirmware');
     compileBoardProgram(id, 'base64binarydata==');
-    expect(loadFirmwareSpy).toHaveBeenCalledWith('base64binarydata==');
+    // No firmware kind known (not a Rust build): the worker scans the image.
+    expect(loadFirmwareSpy).toHaveBeenCalledWith('base64binarydata==', null);
+  });
+
+  it('compileBoardProgram passes and keeps the Rust firmware kind', () => {
+    const { addBoard, compileBoardProgram } = useSimulatorStore.getState();
+    const id = addBoard('xiao-esp32-c3', 300, 100);
+    const bridge = getEsp32Bridge(id)!;
+    const loadFirmwareSpy = vi.spyOn(bridge, 'loadFirmware');
+    compileBoardProgram(id, 'cnVzdA==', { firmwareKind: 'rust' });
+    expect(loadFirmwareSpy).toHaveBeenCalledWith('cnVzdA==', 'rust');
+    const board = useSimulatorStore.getState().boards.find((b) => b.id === id);
+    expect(board?.firmwareKind).toBe('rust');
   });
 
   it('compileBoardProgram stores program in board state', () => {

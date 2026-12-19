@@ -135,7 +135,13 @@ export const BOARD_PIN_GROUPS: Record<AllBoardKinds, BoardPinGroup> = {
     vcc_pins: ['3V3', '3V3.1', '3V3.2'],
     aux: { volts: 5, pins: ['VIN', '5V'] },
   },
-  'xiao-esp32-s3': { vcc: 3.3, gnd: ['GND'], vcc_pins: ['3V3'], aux: { volts: 5, pins: ['5V'] } },
+  // BAT- (underside LiPo pad) is ground; BAT+ is on no rail, as on the C6.
+  'xiao-esp32-s3': {
+    vcc: 3.3,
+    gnd: ['GND', 'GND.2', 'BAT-'],
+    vcc_pins: ['3V3'],
+    aux: { volts: 5, pins: ['5V'] },
+  },
   'arduino-nano-esp32': {
     vcc: 3.3,
     gnd: ['GND'],
@@ -155,6 +161,14 @@ export const BOARD_PIN_GROUPS: Record<AllBoardKinds, BoardPinGroup> = {
     aux: { volts: 5, pins: ['VIN', '5V', '5V.1', '5V.2'] },
   },
   'xiao-esp32-c3': { vcc: 3.3, gnd: ['GND'], vcc_pins: ['3V3'], aux: { volts: 5, pins: ['5V'] } },
+  // BAT- is the LiPo return (ground). BAT+ is deliberately on no rail: the
+  // charger is not modelled, so the battery the user wires there sets it.
+  'xiao-esp32c6': {
+    vcc: 3.3,
+    gnd: ['GND', 'BAT-'],
+    vcc_pins: ['3V3'],
+    aux: { volts: 5, pins: ['5V'] },
+  },
   'aitewinrobot-esp32c3-supermini': {
     vcc: 3.3,
     gnd: ['GND'],

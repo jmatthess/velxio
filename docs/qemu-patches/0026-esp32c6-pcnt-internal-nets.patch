@@ -1,0 +1,1007 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 70b3d23a823d463c55d8b1e602e6c17ce37d6faf Mon Sep 17 00:00:00 2001
+From: Velxio local patch <velxio@localhost>
+Date: Fri, 13 Nov 2026 11:06:25 +0000
+Subject: [PATCH 26/33] esp32c6: PCNT, internal same-board nets for peripheral pad
+ waveforms
+
+From the real XIAO ESP32-C6 measurements (characterise/pcnt). Espressif's
+esp-develop (7411393) has no PCNT model, so this is a new one.
+
+ - PCNT (0x60012000, interrupt source 62): four 16-bit units, two channels
+   each, the ESP-IDF v5.5 register layout. A channel counts its signal
+   input's edges (POS_MODE / NEG_MODE: increase, decrease, no change) as its
+   control input's level modifies them (HCTRL_MODE / LCTRL_MODE: keep,
+   inverse, hold). Inputs are the matrix signals PCNT_SIG/CTRL_CHn_INu
+   (IN_SEL pad with IN_INV_SEL, or the constants 0x38 / 0x3C), taken when a
+   pad's input level changes, in virtual time. Glitch filter: FILTER_THRES
+   APB cycles (25 ns at the C6's 40 MHz APB). Events latched in Un_STATUS
+   and raised as CNT_THR_EVENT_Un: THRES0/1, H_LIM / L_LIM (the counter
+   restarts from 0, a zero event), ZERO with ZERO_MODE (0 arrived from
+   positive, 1 from negative, 2/3 left 0 to negative/positive);
+   PULSE_CNT_RST holds the counter at 0, CNT_PAUSE freezes it.
+   PCR_PCNT_CONF.PCNT_RST_EN resets the PCNT (IDF pulses it when a PCNT
+   group is acquired again, so a new unit does not inherit a deleted one's
+   level actions).
+ - Event latches hold the last interrupt's events until the next one
+   replaces them (ESP-IDF's ISR clears INT_CLR before it reads Un_STATUS).
+ - Pad inputs: a level arriving at a pad from outside the chip (host
+   set_pin, after the flex glitch filter) goes through one path into the
+   GPIO model. The shared C3 GPIO model gains an input hook (NULL by
+   default: the C3 is unchanged), called whenever a pad's input level is
+   computed (host, pull, loopback), from which the C6 tells its input
+   peripherals; and esp32c3_gpio_loopback(), by which a peripheral output
+   drives its own pad's input without taking the pad as a host level.
+ - A filter (PCNT, flex glitch) drops a pulse exactly as long as its
+   threshold, as the chip does.
+ - Internal nets: qemu_picsimlab_set_internal_nets(pairs, n) replaces the
+   whole set of pads wired together on the board at once (n pairs, n = 0
+   clears; one waveform re-evaluation, so a waveform whose net is unchanged
+   keeps its phase); qemu_picsimlab_set_internal_net(pad_a, pad_b) adds one
+   pair and qemu_picsimlab_clear_internal_nets() clears. All take the BQL
+   when the caller does not hold it. A peripheral waveform a pad of a net drives (an
+   LEDC channel the matrix routes there) reaches the inputs of the other
+   pads of the net that are not outputs, and the pad's own input, inside
+   QEMU, edge by edge in virtual time, whether or not the host asked for the
+   waveform on its pins, as long as a peer or an input peripheral sampling
+   the pad looks; the driving pad must be an output. A pad that goes back
+   to its GPIO latch (FUNC_OUT_SEL 128), or whose nets change, gives its
+   peers the latch level. Plain GPIO output levels still go through the
+   host. Without this a
+   1 MHz PWM counted by a PCNT across a jumper took two host callbacks per
+   period and did not finish.
+ - velxio_cap_c6 = 5.
+
+Measured (pcnt-c6.bin, D0-D1 / D2-D3 jumpers declared as internal nets),
+all as on the chip: LEDC 1 k / 10 k / 100 k / 1 MHz counted rising and
+both edges in 1 s windows: 1000 / 2000 ... 1000003 / 2000006; filter table
+(97 ns ... 50 us pulses against 100 ns ... 12 us filters) identical;
+overflow at H_LIM 1000 with watch points 250 / 1000 / 0: the same event
+sequence and final count 50; underflow at L_LIM -500 with -100: the same
+sequence, final -230; inc/dec net 0; level control inverse 1000 / -1000,
+hold 1000 / 0; the same in runs 2 and 3.
+---
+ hw/gpio/esp32c3_gpio.c         |  11 +
+ hw/misc/esp32c6_pcnt.c         | 388 +++++++++++++++++++++++++++++++++
+ hw/misc/meson.build            |   1 +
+ hw/riscv/esp32c6_picsimlab.c   | 280 +++++++++++++++++++++---
+ include/hw/gpio/esp32c3_gpio.h |   9 +
+ include/hw/misc/esp32c6_pcnt.h |  58 +++++
+ 6 files changed, 713 insertions(+), 34 deletions(-)
+ create mode 100644 hw/misc/esp32c6_pcnt.c
+ create mode 100644 include/hw/misc/esp32c6_pcnt.h
+
+diff --git a/hw/gpio/esp32c3_gpio.c b/hw/gpio/esp32c3_gpio.c
+index 4592e2f..9a4367d 100644
+--- a/hw/gpio/esp32c3_gpio.c
++++ b/hw/gpio/esp32c3_gpio.c
+@@ -126,6 +126,17 @@ static void esp32c3_gpio_input_changed(Esp32GpioState *s, int n, int val)
+         s->gpio_status |= (1u << n);
+     }
+     esp32c3_gpio_update_irq(s);
++    ESP32C3GPIOState *c = ESP32C3_GPIO(s);
++    if (c->input_hook) {
++        c->input_hook(c->input_hook_opaque, n, val);
++    }
++}
++
++void esp32c3_gpio_loopback(Esp32GpioState *s, int n, int val)
++{
++    if (n >= 0 && n < ESP32C3_GPIO_GET_CLASS(s)->npins) {
++        esp32c3_gpio_input_changed(s, n, val);
++    }
+ }
+ 
+ /* An input pad that nothing drives (no guest output, no host level) follows its pull. */
+diff --git a/hw/misc/esp32c6_pcnt.c b/hw/misc/esp32c6_pcnt.c
+new file mode 100644
+index 0000000..2a105c7
+--- /dev/null
++++ b/hw/misc/esp32c6_pcnt.c
+@@ -0,0 +1,388 @@
++/*
++ * ESP32-C6 Pulse Counter (PCNT)
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ * Copyright (c) 2026 Velxio local patch
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ *
++ * Four 16-bit counting units, two channels each, register layout of ESP-IDF
++ * v5.5 soc/esp32c6/register/soc/pcnt_reg.h. Each channel counts the edges of
++ * its signal input (POS_MODE / NEG_MODE: 1 increase, 2 decrease, 0 and 3 no
++ * change), modified by the level of its control input (HCTRL_MODE when high,
++ * LCTRL_MODE when low: 0 keep, 1 inverse, 2 and 3 hold). The inputs are the
++ * GPIO matrix signals PCNT_SIG_CHn_INu / PCNT_CTRL_CHn_INu: a pad (IN_SEL,
++ * with IN_INV_SEL) or a constant (0x38 high, 0x3C low), read when a pad's
++ * input level changes, in virtual time.
++ *
++ * Glitch filter (FILTER_EN, FILTER_THRES in APB cycles, 25 ns at the C6 APB clock of 40 MHz): a new
++ * level on any input of the unit takes effect only once it has lasted
++ * FILTER_THRES cycles; a shorter pulse is dropped.
++ *
++ * Events, latched in Un_STATUS and raised as CNT_THR_EVENT_Un_INT: THRES0 /
++ * THRES1 (count equals CNT_THRES0/1, if enabled), H_LIM / L_LIM (count
++ * reaches CNT_H_LIM / CNT_L_LIM, if enabled; the counter then restarts from
++ * 0, which also is a zero event), ZERO (the count arrives at 0, if enabled).
++ * ZERO_MODE: 0 arrived at 0 from positive, 1 from negative, 2 left 0 to
++ * negative, 3 left 0 to positive. PULSE_CNT_RST_Un holds the counter at 0,
++ * CNT_PAUSE_Un freezes it. The event latches hold the last interrupt's
++ * events until the next one replaces them: ESP-IDF's ISR clears INT first
++ * and reads Un_STATUS after, so INT_CLR leaves them. A pulse exactly as
++ * long as the filter threshold is dropped, as on the chip.
++ *
++ * The PCNT function clock is taken as the C6 APB clock, 40 MHz, fixed.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "hw/irq.h"
++#include "hw/core/cpu.h"
++#include "sysemu/cpu-timers.h"
++#include "hw/misc/esp32c6_pcnt.h"
++
++#define PCNT_CONF0_DEFAULT  0x3C10u     /* FILTER_THRES 16, FILTER_EN, ZERO/H/L events */
++#define PCNT_CTRL_DEFAULT   0x55u       /* every unit held in reset */
++
++#define ST_THRES1   (1u << 2)
++#define ST_THRES0   (1u << 3)
++#define ST_L_LIM    (1u << 4)
++#define ST_H_LIM    (1u << 5)
++#define ST_ZERO     (1u << 6)
++
++static void pcnt_update_irq(Esp32C6PcntState *s)
++{
++    qemu_set_irq(s->irq, (s->int_raw & s->int_ena) != 0);
++}
++
++static int pcnt_signal_level(Esp32C6PcntState *s, int sig)
++{
++    if (!s->in_sel || !s->pad_in) {
++        return 0;
++    }
++    uint32_t v = s->in_sel[sig];
++    int pad = v & 0x3F;
++    int inv = (v >> 6) & 1;
++    int l;
++
++    if (!(v & 0x80)) {
++        l = 0;                      /* not through the matrix: not modelled */
++    } else if (pad == 0x38) {
++        l = 1;
++    } else if (pad >= 32) {
++        l = 0;
++    } else {
++        l = (*s->pad_in >> pad) & 1;
++    }
++    return l ^ inv;
++}
++
++static int pcnt_sig_of(int unit, int k)
++{
++    /* SIG_CH0 +0, SIG_CH1 +1, CTRL_CH0 +2, CTRL_CH1 +3 */
++    return ESP32C6_PCNT_SIG_BASE + 4 * unit + k;
++}
++
++static void pcnt_event(Esp32C6PcntState *s, int u, uint32_t bits)
++{
++    s->status[u] = (s->status[u] & 3) | bits;
++    s->int_raw |= 1u << u;
++    pcnt_update_irq(s);
++}
++
++static void pcnt_step(Esp32C6PcntState *s, int u, int d)
++{
++    uint32_t c0 = s->conf0[u];
++    int16_t old = s->cnt[u];
++    int32_t now = old + d;
++    int16_t h_lim = (int16_t) (s->conf2[u] & 0xFFFF);
++    int16_t l_lim = (int16_t) (s->conf2[u] >> 16);
++    int16_t t0 = (int16_t) (s->conf1[u] & 0xFFFF);
++    int16_t t1 = (int16_t) (s->conf1[u] >> 16);
++    uint32_t ev = 0;
++
++    if (now > INT16_MAX) {
++        now = INT16_MIN;
++    } else if (now < INT16_MIN) {
++        now = INT16_MAX;
++    }
++    if ((c0 >> 14) & 1 && now == t0) {
++        ev |= ST_THRES0;
++    }
++    if ((c0 >> 15) & 1 && now == t1) {
++        ev |= ST_THRES1;
++    }
++    if (h_lim > 0 && now >= h_lim) {
++        if ((c0 >> 12) & 1) {
++            ev |= ST_H_LIM;
++        }
++        now = 0;
++    } else if (l_lim < 0 && now <= l_lim) {
++        if ((c0 >> 13) & 1) {
++            ev |= ST_L_LIM;
++        }
++        now = 0;
++    }
++    s->cnt[u] = now;
++    if (now == 0 && old != 0) {
++        s->status[u] = (s->status[u] & ~3u) | (old > 0 ? 0 : 1);
++        if ((c0 >> 11) & 1) {
++            ev |= ST_ZERO;
++        }
++    } else if (old == 0 && now != 0) {
++        s->status[u] = (s->status[u] & ~3u) | (now < 0 ? 2 : 3);
++    }
++    if (ev) {
++        pcnt_event(s, u, ev);
++    }
++}
++
++static void pcnt_edge(Esp32C6PcntState *s, int u, int ch, int rising)
++{
++    if (s->ctrl & (3u << (2 * u))) {
++        return;                     /* held in reset or paused */
++    }
++    uint32_t c0 = s->conf0[u];
++    int sh = ch ? 24 : 16;
++    int act = (c0 >> (sh + (rising ? 2 : 0))) & 3;
++    int la = (c0 >> (sh + (s->in[u][2 + ch].level ? 4 : 6))) & 3;
++    int d = act == 1 ? 1 : act == 2 ? -1 : 0;
++
++    if (la == 1) {
++        d = -d;
++    } else if (la >= 2) {
++        d = 0;
++    }
++    if (d) {
++        pcnt_step(s, u, d);
++    }
++}
++
++static void pcnt_apply(Esp32C6PcntInput *in, int level)
++{
++    int old = in->level;
++
++    in->level = level;
++    if (in->k < 2 && old != level) {
++        pcnt_edge(in->s, in->unit, in->k, level);
++    }
++}
++
++static void pcnt_filter_cb(void *opaque)
++{
++    Esp32C6PcntInput *in = opaque;
++
++    if (in->raw != in->level) {
++        pcnt_apply(in, in->raw);
++    }
++}
++
++static int64_t pcnt_filter_ns(Esp32C6PcntState *s, int u)
++{
++    uint32_t c0 = s->conf0[u];
++
++    if (!((c0 >> 10) & 1) || !(c0 & 0x3FF)) {
++        return 0;
++    }
++    return (int64_t) (c0 & 0x3FF) * 25;          /* APB cycles: 40 MHz on the C6 */
++}
++
++static void pcnt_input(Esp32C6PcntInput *in, int level)
++{
++    int64_t f = pcnt_filter_ns(in->s, in->unit);
++
++    in->raw = level;
++    if (!f) {
++        timer_del(&in->timer);
++        pcnt_apply(in, level);
++        return;
++    }
++    if (level == in->level) {
++        timer_del(&in->timer);      /* shorter than the filter: dropped */
++    } else if (!timer_pending(&in->timer)) {
++        /* + 1: a pulse exactly f long ends first and is dropped */
++        timer_mod_ns(&in->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + f + 1);
++        if (current_cpu && icount_enabled()) {
++            cpu_exit(current_cpu);
++        }
++    }
++}
++
++void esp32c6_pcnt_pad_changed(Esp32C6PcntState *s, int gpio)
++{
++    if (!s->in_sel) {
++        return;
++    }
++    for (int u = 0; u < ESP32C6_PCNT_UNITS; u++) {
++        for (int k = 0; k < ESP32C6_PCNT_INPUTS; k++) {
++            uint32_t v = s->in_sel[pcnt_sig_of(u, k)];
++            if ((v & 0x80) && (v & 0x3F) == gpio) {
++                int l = pcnt_signal_level(s, pcnt_sig_of(u, k));
++                if (l != s->in[u][k].raw) {
++                    pcnt_input(&s->in[u][k], l);
++                }
++            }
++        }
++    }
++}
++
++/* Take the inputs' current levels without counting (a configuration change) */
++static void pcnt_resample(Esp32C6PcntState *s, int u)
++{
++    for (int k = 0; k < ESP32C6_PCNT_INPUTS; k++) {
++        Esp32C6PcntInput *in = &s->in[u][k];
++        timer_del(&in->timer);
++        in->raw = in->level = pcnt_signal_level(s, pcnt_sig_of(u, k));
++    }
++}
++
++static uint64_t pcnt_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    Esp32C6PcntState *s = ESP32C6_PCNT(opaque);
++
++    if (addr < 0x30) {
++        int u = addr / 12;
++        switch ((addr % 12) / 4) {
++        case 0: return s->conf0[u];
++        case 1: return s->conf1[u];
++        default: return s->conf2[u];
++        }
++    }
++    switch (addr) {
++    case 0x30 ... 0x3C:
++        return (uint16_t) s->cnt[(addr - 0x30) / 4];
++    case 0x40:
++        return s->int_raw;
++    case 0x44:
++        return s->int_raw & s->int_ena;
++    case 0x48:
++        return s->int_ena;
++    case 0x50 ... 0x5C:
++        return s->status[(addr - 0x50) / 4];
++    case 0x60:
++        return s->ctrl;
++    case 0xFC:
++        return 0x19072601;
++    default:
++        return 0;
++    }
++}
++
++static void pcnt_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    Esp32C6PcntState *s = ESP32C6_PCNT(opaque);
++    uint32_t v = value;
++
++    if (addr < 0x30) {
++        int u = addr / 12;
++        switch ((addr % 12) / 4) {
++        case 0:
++            s->conf0[u] = v;
++            break;
++        case 1:
++            s->conf1[u] = v;
++            break;
++        default:
++            s->conf2[u] = v;
++            break;
++        }
++        return;
++    }
++    switch (addr) {
++    case 0x48:
++        s->int_ena = v & 0xF;
++        pcnt_update_irq(s);
++        break;
++    case 0x4C:
++        s->int_raw &= ~(v & 0xF);       /* the event latches stay (see above) */
++        pcnt_update_irq(s);
++        break;
++    case 0x60: {
++        uint32_t old = s->ctrl;
++        s->ctrl = v & 0x100FF;
++        for (int u = 0; u < ESP32C6_PCNT_UNITS; u++) {
++            if (v & (1u << (2 * u))) {
++                s->cnt[u] = 0;
++                s->status[u] &= ~3u;
++            }
++            if ((old ^ v) & (3u << (2 * u))) {
++                pcnt_resample(s, u);
++            }
++        }
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps pcnt_ops = {
++    .read = pcnt_read,
++    .write = pcnt_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void esp32c6_pcnt_reset_hold(Object *obj, ResetType type)
++{
++    Esp32C6PcntState *s = ESP32C6_PCNT(obj);
++
++    for (int u = 0; u < ESP32C6_PCNT_UNITS; u++) {
++        s->conf0[u] = PCNT_CONF0_DEFAULT;
++        s->conf1[u] = 0;
++        s->conf2[u] = 0;
++        s->cnt[u] = 0;
++        s->status[u] = 0;
++        for (int k = 0; k < ESP32C6_PCNT_INPUTS; k++) {
++            timer_del(&s->in[u][k].timer);
++            s->in[u][k].raw = s->in[u][k].level = 0;
++        }
++    }
++    s->int_raw = 0;
++    s->int_ena = 0;
++    s->ctrl = PCNT_CTRL_DEFAULT;
++    qemu_irq_lower(s->irq);
++}
++
++static void esp32c6_pcnt_init(Object *obj)
++{
++    Esp32C6PcntState *s = ESP32C6_PCNT(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &pcnt_ops, s, TYPE_ESP32C6_PCNT, ESP32C6_PCNT_IO_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_irq(sbd, &s->irq);
++    for (int u = 0; u < ESP32C6_PCNT_UNITS; u++) {
++        for (int k = 0; k < ESP32C6_PCNT_INPUTS; k++) {
++            Esp32C6PcntInput *in = &s->in[u][k];
++            in->s = s;
++            in->unit = u;
++            in->k = k;
++            timer_init_ns(&in->timer, QEMU_CLOCK_VIRTUAL, pcnt_filter_cb, in);
++        }
++    }
++    esp32c6_pcnt_reset_hold(obj, RESET_TYPE_COLD);
++}
++
++static void esp32c6_pcnt_class_init(ObjectClass *klass, void *data)
++{
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    rc->phases.hold = esp32c6_pcnt_reset_hold;
++}
++
++static const TypeInfo esp32c6_pcnt_info = {
++    .name = TYPE_ESP32C6_PCNT,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Esp32C6PcntState),
++    .instance_init = esp32c6_pcnt_init,
++    .class_init = esp32c6_pcnt_class_init,
++};
++
++static void esp32c6_pcnt_register_types(void)
++{
++    type_register_static(&esp32c6_pcnt_info);
++}
++
++type_init(esp32c6_pcnt_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 675d7ee..19c2186 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -196,6 +196,7 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
+   'esp32c6_sha.c',
+   'esp32c6_ledc.c',
+   'esp32c6_rmt.c',
++  'esp32c6_pcnt.c',
+ ))
+ 
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 8567981..a8304ee 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -54,6 +54,7 @@
+ #include "hw/misc/esp32c3_saradc.h"
+ #include "hw/misc/esp32c6_ledc.h"
+ #include "hw/misc/esp32c6_rmt.h"
++#include "hw/misc/esp32c6_pcnt.h"
+ #include "hw/i2c/esp32_i2c.h"
+ #include "hw/ssi/esp32c6_gpspi.h"
+ #include "hw/misc/unimp.h"
+@@ -91,6 +92,8 @@
+ #define DR_REG_SPI2_BASE            0x60081000
+ #define DR_REG_RMT_BASE             0x60006000
+ #define C6_ETS_RMT_INTR_SOURCE      49
++#define DR_REG_PCNT_BASE            0x60012000
++#define C6_ETS_PCNT_INTR_SOURCE     62
+ #define ESP32C6_GPIO_COUNT          31
+ 
+ /* Capability marker for the host: this library has the esp32c6-picsimlab
+@@ -100,9 +103,11 @@
+  * qemu_picsimlab_set_ledc_waveform_pads (LEDC PWM on the pads); 4 adds
+  * the UART line decode of same-board relays, the GPIO_EXT flex glitch
+  * filters on host input and get_internals(9) = GPIO_PINn registers (PAD_DRIVER
+- * bit 2: open drain). */
++ * bit 2: open drain); 5 adds PCNT and qemu_picsimlab_set_internal_net /
++ * qemu_picsimlab_clear_internal_nets (same-board nets resolved in QEMU for
++ * peripheral pad waveforms). */
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_c6 = 4;
++const int velxio_cap_c6 = 5;
+ 
+ struct Esp32C6PicsimlabState {
+     MachineState parent;
+@@ -121,6 +126,7 @@ struct Esp32C6PicsimlabState {
+     Esp32I2CState i2c;
+     Esp32C6GpspiState spi2;
+     Esp32C6RmtState rmt;
++    Esp32C6PcntState pcnt;
+     ESP32C6CacheState cache;
+     ESP32C6EfuseState efuse;
+     ESP32C6ClockState clock;
+@@ -246,10 +252,174 @@ static inline uint32_t c6_out_sel(int gpio)
+     return c6_s->gpio.parent.parent.gpio_out_sel[gpio];
+ }
+ 
++/* ------------------------------------------------------------------ */
++/*  Internal (same-board) nets: qemu_picsimlab_set_internal_net         */
++/* ------------------------------------------------------------------ */
++/*
++ * A net of pads of this chip, wired on the board (a jumper). A peripheral
++ * waveform a pad of the net drives (an LEDC channel routed there) reaches
++ * the inputs of the other pads of the net inside QEMU, edge by edge in
++ * virtual time, whether or not the host asked for the waveform on its pins:
++ * a PCNT counting a 1 MHz PWM no longer needs two host callbacks per
++ * period. Plain GPIO output levels still go through the host as before (the
++ * host relays them and settles undriven nets from the pulls).
++ * (Velxio local patch)
++ */
++static int8_t c6_net_of[ESP32C6_GPIO_COUNT];    /* net id + 1, 0 = none */
++
++static bool c6_has_peers(int gpio)
++{
++    if (!c6_net_of[gpio]) {
++        return false;
++    }
++    for (int g = 0; g < ESP32C6_GPIO_COUNT; g++) {
++        if (g != gpio && c6_net_of[g] == c6_net_of[gpio]) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void c6_pad_drive(int gpio, int value);
++
++/* Input signals that sample pads in QEMU: RMT_SIG_IN0/1 (71, 72) and
++ * PCNT_SIG/CTRL_CHn_INu (101-116) */
++static bool c6_pad_sampled(int gpio)
++{
++    const uint32_t *in_sel = c6_s->gpio.parent.parent.gpio_in_sel;
++
++    for (int sig = 71; sig <= 116; sig++) {
++        if (sig == 73) {
++            sig = 101;
++        }
++        if ((in_sel[sig] & 0x80) && (in_sel[sig] & 0x3F) == (uint32_t) gpio) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* Does anything in QEMU look at a waveform on pad `gpio`: other pads of its
++ * net, or an input peripheral sampling the pad itself */
++static bool c6_pad_wave_wanted(int gpio)
++{
++    return c6_has_peers(gpio) || c6_pad_sampled(gpio);
++}
++
++static bool c6_pad_output(int gpio)
++{
++    return (c6_s->gpio.parent.parent.gpio_enable >> gpio) & 1;
++}
++
++/* A peripheral drives `level` on output pad `gpio`: the pad's own input
++ * sees it, and so do the other pads of its net that are not outputs */
++static void c6_net_drive(int gpio, int level)
++{
++    if (!c6_pad_output(gpio)) {
++        return;
++    }
++    esp32c3_gpio_loopback(&c6_s->gpio.parent.parent, gpio, level);
++    for (int g = 0; g < ESP32C6_GPIO_COUNT; g++) {
++        if (g != gpio && c6_net_of[gpio] && c6_net_of[g] == c6_net_of[gpio] &&
++            !c6_pad_output(g)) {
++            c6_pad_drive(g, level);
++        }
++    }
++}
++
++/* Pad `gpio` is a plain GPIO output again (or its net changed): its peers
++ * take its latch, not the last level of a waveform that left it */
++static void c6_net_drive_plain(int gpio)
++{
++    if (c6_pad_output(gpio) && (c6_out_sel(gpio) & 0xFF) == 128 && c6_net_of[gpio]) {
++        c6_net_drive(gpio, (c6_s->gpio.parent.parent.gpio_out >> gpio) & 1);
++    }
++}
++
++void qemu_picsimlab_set_internal_net(int pad_a, int pad_b);
++void qemu_picsimlab_clear_internal_nets(void);
++void qemu_picsimlab_set_internal_nets(const int *pairs, int n);
++
++/* Replace every net at once (BQL held): one waveform re-evaluation, so a
++ * waveform whose net is unchanged keeps its phase */
++static void c6_nets_replace(const int8_t *net_of)
++{
++    memcpy(c6_net_of, net_of, sizeof(c6_net_of));
++    if (!c6_s) {
++        return;     /* taken when the machine starts */
++    }
++    esp32c6_ledc_wave_update(&c6_s->ledc);
++    for (int g = 0; g < ESP32C6_GPIO_COUNT; g++) {
++        c6_net_drive_plain(g);
++    }
++}
++
++static void c6_nets_add(int8_t *net_of, int a, int b)
++{
++    if (a < 0 || b < 0 || a >= ESP32C6_GPIO_COUNT || b >= ESP32C6_GPIO_COUNT || a == b) {
++        return;
++    }
++    int na = net_of[a], nb = net_of[b];
++    if (!na && !nb) {
++        net_of[a] = net_of[b] = MIN(a, b) + 1;
++    } else if (!na) {
++        net_of[a] = nb;
++    } else if (!nb) {
++        net_of[b] = na;
++    } else if (na != nb) {
++        for (int g = 0; g < ESP32C6_GPIO_COUNT; g++) {
++            if (net_of[g] == nb) {
++                net_of[g] = na;
++            }
++        }
++    }
++}
++
++/* The whole set of nets: n pairs (pad_a, pad_b) in `pairs` (2n ints); n = 0
++ * clears them. Takes the BQL if the caller does not hold it. */
++void qemu_picsimlab_set_internal_nets(const int *pairs, int n)
++{
++    int8_t net_of[ESP32C6_GPIO_COUNT] = { 0 };
++    bool locked = bql_locked();
++
++    for (int i = 0; i < n; i++) {
++        c6_nets_add(net_of, pairs[2 * i], pairs[2 * i + 1]);
++    }
++    if (!locked) {
++        bql_lock();
++    }
++    c6_nets_replace(net_of);
++    if (!locked) {
++        bql_unlock();
++    }
++}
++
++void qemu_picsimlab_set_internal_net(int a, int b)
++{
++    int8_t net_of[ESP32C6_GPIO_COUNT];
++    bool locked = bql_locked();
++
++    if (!locked) {
++        bql_lock();
++    }
++    memcpy(net_of, c6_net_of, sizeof(net_of));
++    c6_nets_add(net_of, a, b);
++    c6_nets_replace(net_of);
++    if (!locked) {
++        bql_unlock();
++    }
++}
++
++void qemu_picsimlab_clear_internal_nets(void)
++{
++    qemu_picsimlab_set_internal_nets(NULL, 0);
++}
++
+ static bool c6_ledc_wave_wanted(void *opaque, int ch)
+ {
+     for (int n = 0; n < ESP32C6_GPIO_COUNT; n++) {
+-        if ((c6_ledc_wave_mask & (1u << n)) && (c6_out_sel(n) & 0xFF) == (uint32_t) ch) {
++        if ((c6_out_sel(n) & 0xFF) == (uint32_t) ch &&
++            ((c6_ledc_wave_mask & (1u << n)) || c6_pad_wave_wanted(n))) {
+             return true;
+         }
+     }
+@@ -260,10 +430,15 @@ static void c6_ledc_wave_edge(void *opaque, int ch, int level)
+ {
+     for (int n = 0; n < ESP32C6_GPIO_COUNT; n++) {
+         uint32_t sel = c6_out_sel(n);
+-        if ((c6_ledc_wave_mask & (1u << n)) && (sel & 0xFF) == (uint32_t) ch &&
+-            c6_gpio_slot[n] > 0) {
++        if ((sel & 0xFF) != (uint32_t) ch) {
++            continue;
++        }
++        if ((c6_ledc_wave_mask & (1u << n)) && c6_gpio_slot[n] > 0) {
+             picsimlab_write_pin(c6_gpio_slot[n], level ^ ((sel >> 8) & 1));
+         }
++        if (c6_pad_wave_wanted(n)) {
++            c6_net_drive(n, level ^ ((sel >> 8) & 1));
++        }
+     }
+ }
+ 
+@@ -328,16 +503,25 @@ static int64_t c6_glitch_thres_ns(int gpio)
+     return 0;
+ }
+ 
++static qemu_irq c6_gpio_in_irq[ESP32C6_GPIO_COUNT];
++
++/* Pad `gpio`'s input takes `level` (after the glitch filter): the GPIO model
++ * (matrix, interrupts), which tells the input peripherals (c6_pad_input) */
+ static void c6_pad_apply(int gpio, int level)
+ {
+-    int slot = c6_slot_of_gpio[gpio];
+-
+     c6_pad_out[gpio] = level;
+-    if (slot > 0 && c6_pin_irq[slot]) {
+-        qemu_set_irq(c6_pin_irq[slot], level);
++    if (c6_gpio_in_irq[gpio]) {
++        qemu_set_irq(c6_gpio_in_irq[gpio], level);
+     }
+ }
+ 
++/* The GPIO model's input level of pad n was (re)computed: host level, pull,
++ * peripheral loopback. The input peripherals that sample pads look. */
++static void c6_pad_input(void *opaque, int n, int level)
++{
++    esp32c6_pcnt_pad_changed(&c6_s->pcnt, n);
++}
++
+ static void c6_glitch_timer_cb(void *opaque)
+ {
+     int gpio = (intptr_t) opaque;
+@@ -372,42 +556,44 @@ static const MemoryRegionOps c6_glitch_ops = {
+     .valid.max_access_size = 4,
+ };
+ 
+-static void c6_set_pin(int pin, int value)
++/* A level arrives at pad `gpio` from outside the chip (host or internal net) */
++static void c6_pad_drive(int gpio, int value)
+ {
+-    if (pin < 0 || pin > ESP32C6_GPIO_COUNT || !c6_pin_irq[pin]) {
+-        return;
+-    }
++    int64_t thres = c6_glitch_thres_ns(gpio);
++
+     value = value ? 1 : 0;
+-    int gpio = -1;
+-    for (int g = 0; g < ESP32C6_GPIO_COUNT; g++) {
+-        if (c6_slot_of_gpio[g] == pin) {
+-            gpio = g;
+-            break;
+-        }
+-    }
+-    int64_t thres = gpio >= 0 ? c6_glitch_thres_ns(gpio) : 0;
+-    if (gpio < 0 || !thres || !c6_glitch_timer[gpio]) {
+-        if (gpio >= 0) {
+-            c6_pad_raw[gpio] = value;
+-            if (c6_glitch_timer[gpio]) {
+-                timer_del(c6_glitch_timer[gpio]);
+-            }
+-            c6_pad_out[gpio] = value;
++    c6_pad_raw[gpio] = value;
++    if (!thres || !c6_glitch_timer[gpio]) {
++        if (c6_glitch_timer[gpio]) {
++            timer_del(c6_glitch_timer[gpio]);
+         }
+-        qemu_set_irq(c6_pin_irq[pin], value);
++        c6_pad_apply(gpio, value);
+         return;
+     }
+-    c6_pad_raw[gpio] = value;
+     if (value == c6_pad_out[gpio]) {
+         timer_del(c6_glitch_timer[gpio]);      /* a pulse shorter than the threshold */
+     } else if (!timer_pending(c6_glitch_timer[gpio])) {
+-        timer_mod_ns(c6_glitch_timer[gpio], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + thres);
++        timer_mod_ns(c6_glitch_timer[gpio], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + thres + 1);
+         if (current_cpu && icount_enabled()) {
+             cpu_exit(current_cpu);
+         }
+     }
+ }
+ 
++static void c6_set_pin(int pin, int value)
++{
++    if (pin < 0 || pin > ESP32C6_GPIO_COUNT || !c6_pin_irq[pin]) {
++        return;
++    }
++    for (int g = 0; g < ESP32C6_GPIO_COUNT; g++) {
++        if (c6_slot_of_gpio[g] == pin) {
++            c6_pad_drive(g, value);
++            return;
++        }
++    }
++    qemu_set_irq(c6_pin_irq[pin], value ? 1 : 0);
++}
++
+ static void c6_set_apin(int chn, int value)
+ {
+     if (chn >= 0 && chn < ARRAY_SIZE(c6_s->saradc.ADC_values)) {
+@@ -450,9 +636,14 @@ static void c6_pdir_irq_handler(void *opaque, int n, int dir)
+ 
+ static void c6_psync_irq_handler(void *opaque, int n, int dir)
+ {
+-    /* A FUNC_OUT_SEL write (0x2000 | gpio) may route a pad to or from LEDC */
+-    if (c6_ledc_wave_mask && dir != -1 && (dir & 0xF000) == 0x2000) {
+-        esp32c6_ledc_wave_update(&c6_s->ledc);
++    /* A FUNC_OUT_SEL write (0x2000 | gpio) may route a pad to or from a
++     * waveform; a pad back on its GPIO latch gives its peers the latch */
++    if (dir != -1 && (dir & 0xF000) == 0x2000 && (dir & 0xFF) < ESP32C6_GPIO_COUNT) {
++        int g = dir & 0xFF;
++        if (c6_ledc_wave_mask || c6_pad_wave_wanted(g)) {
++            esp32c6_ledc_wave_update(&c6_s->ledc);
++        }
++        c6_net_drive_plain(g);
+     }
+     picsimlab_dir_pin(-1, dir);
+ }
+@@ -493,6 +684,13 @@ static void c6_pcr_clock_changed(void *opaque)
+     for (int tg = 0; tg < 2; tg++) {
+         esp32c3_timg_clock_changed(&ms->timg[tg].parent);
+     }
++    /* PCR_PCNT_CONF.PCNT_RST_EN (bit 1): the PCNT is held in reset. IDF
++     * pulses it when the first unit of a PCNT group is created after the
++     * last one was deleted, so a new unit starts from the reset values (a
++     * level action a previous unit left in CONF0 is gone). */
++    if (ms->pcr.regs[0x094 / 4] & 2) {
++        device_cold_reset(DEVICE(&ms->pcnt));
++    }
+ }
+ 
+ static void c6_usj_tx(void *opaque, uint8_t byte)
+@@ -713,6 +911,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+     ms->i2c.model = I2C_MODEL_ESP32C3;
+     object_initialize_child(OBJECT(machine), "spi2", &ms->spi2, TYPE_ESP32C6_GPSPI);
+     object_initialize_child(OBJECT(machine), "rmt", &ms->rmt, TYPE_ESP32C6_RMT);
++    object_initialize_child(OBJECT(machine), "pcnt", &ms->pcnt, TYPE_ESP32C6_PCNT);
+     object_initialize_child(OBJECT(machine), "extmem", &ms->cache, TYPE_ESP32C6_CACHE);
+     object_initialize_child(OBJECT(machine), "efuse", &ms->efuse, TYPE_ESP32C6_EFUSE);
+     object_initialize_child(OBJECT(machine), "clock", &ms->clock, TYPE_ESP32C6_CLOCK);
+@@ -877,6 +1076,17 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+                            qdev_get_gpio_in(intmatrix_dev, C6_ETS_RMT_INTR_SOURCE));
+     }
+ 
++    /* PCNT: counts the levels the pads' inputs take (host, internal nets) */
++    {
++        ms->pcnt.in_sel = ms->gpio.parent.parent.gpio_in_sel;
++        ms->pcnt.pad_in = &ms->gpio.parent.parent.gpio_in;
++        sysbus_realize(SYS_BUS_DEVICE(&ms->pcnt), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->pcnt), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_PCNT_BASE, mr, 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->pcnt), 0,
++                           qdev_get_gpio_in(intmatrix_dev, C6_ETS_PCNT_INTR_SOURCE));
++    }
++
+     /* Cache (EXTMEM) */
+     {
+         if (blk) {
+@@ -1070,6 +1280,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+     qdev_connect_gpio_out_named(DEVICE(&ms->iomux), ESP32_IOMUX_SYNC, 0, psync_irq[0]);
+     qdev_connect_gpio_out_named(DEVICE(&ms->ledc), ESP32C6_LEDC_SYNC, 0, psync_irq[0]);
+     ms->ledc.wave_wanted = c6_ledc_wave_wanted;
++    ms->gpio.parent.input_hook = c6_pad_input;
+     ms->ledc.wave_edge = c6_ledc_wave_edge;
+     ms->ledc.wave_opaque = ms;
+ 
+@@ -1091,6 +1302,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+     for (int g = 0; g < ESP32C6_GPIO_COUNT; g++) {
+         c6_glitch_timer[g] = timer_new_ns(QEMU_CLOCK_VIRTUAL, c6_glitch_timer_cb,
+                                           (void *) (intptr_t) g);
++        c6_gpio_in_irq[g] = qdev_get_gpio_in_named(DEVICE(&ms->gpio), ESP32_GPIOS_IN, g);
+     }
+     {
+         MemoryRegion *glitch = g_new(MemoryRegion, 1);
+diff --git a/include/hw/gpio/esp32c3_gpio.h b/include/hw/gpio/esp32c3_gpio.h
+index af193d2..8df4c49 100644
+--- a/include/hw/gpio/esp32c3_gpio.h
++++ b/include/hw/gpio/esp32c3_gpio.h
+@@ -26,8 +26,17 @@ typedef struct ESP32C3State {
+     uint8_t pad_pull[32];
+     /* Pad count, copied from ESP32C3GPIOClass.npins at instance init */
+     int npins;
++    /* Called whenever a pad's input level is (re)computed, whatever drove
++     * it (host, pull, loopback): the machine's input peripherals sample
++     * pads from here. NULL (the default, the C3) = nothing. */
++    void (*input_hook)(void *opaque, int n, int level);
++    void *input_hook_opaque;
+ } ESP32C3GPIOState;
+ 
++/* A peripheral output drives pad n: its own input sees the level (not a
++ * host level: the pad's ownership is not changed) */
++void esp32c3_gpio_loopback(Esp32GpioState *s, int n, int val);
++
+ typedef struct ESP32C3GPIOClass {
+     Esp32GpioClass parent;
+     /* The ESP32 GPIO class's reset phases, chained from ours */
+diff --git a/include/hw/misc/esp32c6_pcnt.h b/include/hw/misc/esp32c6_pcnt.h
+new file mode 100644
+index 0000000..7b42fd8
+--- /dev/null
++++ b/include/hw/misc/esp32c6_pcnt.h
+@@ -0,0 +1,58 @@
++/*
++ * ESP32-C6 Pulse Counter (PCNT)
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ * Copyright (c) 2026 Velxio local patch
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++#include "qemu/timer.h"
++
++#define TYPE_ESP32C6_PCNT "misc.esp32c6.pcnt"
++#define ESP32C6_PCNT(obj) OBJECT_CHECK(Esp32C6PcntState, (obj), TYPE_ESP32C6_PCNT)
++
++#define ESP32C6_PCNT_UNITS      4
++#define ESP32C6_PCNT_INPUTS     4   /* per unit: SIG_CH0, SIG_CH1, CTRL_CH0, CTRL_CH1 */
++#define ESP32C6_PCNT_SIG_BASE   101 /* PCNT_SIG_CH0_IN0_IDX; unit u at 101 + 4u */
++#define ESP32C6_PCNT_IO_SIZE    0x100
++
++typedef struct Esp32C6PcntState Esp32C6PcntState;
++
++typedef struct Esp32C6PcntInput {
++    Esp32C6PcntState *s;
++    int unit;
++    int k;                  /* 0 SIG_CH0, 1 SIG_CH1, 2 CTRL_CH0, 3 CTRL_CH1 */
++    uint8_t raw;            /* level at the input */
++    uint8_t level;          /* level after the glitch filter */
++    QEMUTimer timer;        /* filter: the new level lasts long enough */
++} Esp32C6PcntInput;
++
++struct Esp32C6PcntState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    qemu_irq irq;
++
++    uint32_t conf0[ESP32C6_PCNT_UNITS];
++    uint32_t conf1[ESP32C6_PCNT_UNITS];
++    uint32_t conf2[ESP32C6_PCNT_UNITS];
++    int16_t cnt[ESP32C6_PCNT_UNITS];
++    uint32_t status[ESP32C6_PCNT_UNITS];
++    uint32_t int_raw;
++    uint32_t int_ena;
++    uint32_t ctrl;
++
++    Esp32C6PcntInput in[ESP32C6_PCNT_UNITS][ESP32C6_PCNT_INPUTS];
++
++    /* Set by the machine: the GPIO matrix input selects (GPIO_FUNCn_IN_SEL,
++     * by signal) and the pads' input levels (GPIO_IN) */
++    const uint32_t *in_sel;
++    const uint32_t *pad_in;
++};
++
++/* The input level of pad `gpio` changed (BQL held) */
++void esp32c6_pcnt_pad_changed(Esp32C6PcntState *s, int gpio);
+-- 
+2.34.1
+

@@ -21,7 +21,8 @@
       "runAll": "Run all boards",
       "libraries": {
         "title": "Search and install Arduino libraries",
-        "label": "Libraries"
+        "label": "Libraries",
+        "rustDisabled": "Rust crates are managed in Cargo.toml"
       },
       "import": "Import project (.vlx Velxio or .zip Wokwi)",
       "export": "Export the current project as a .zip file",
@@ -138,7 +139,15 @@
       "privateWarning": "This project is private. Others will see a 403 error when opening this link.",
       "close": "Close"
     },
+    "schematic": {
+      "legend": "Dots mark junctions. Gaps mark crossings. Matching net labels connect separate runs.",
+      "scope": "Project wiring only. Connected pins are shown on module blocks.",
+      "export": "Export SVG",
+      "close": "Close",
+      "noConnections": "No connected pins"
+    },
     "canvas": {
+      "schematic": "Schematic",
       "status": {
         "running": "Running",
         "stopped": "Stopped"
@@ -535,7 +544,8 @@
       },
       "revision": "Real board revision",
       "saveToDrive": "Copy to the board's drive",
-      "savedToDrive": "Copied {{file}} onto {{drive}}. The board reboots into your sketch."
+      "savedToDrive": "Copied {{file}} onto {{drive}}. The board reboots into your sketch.",
+      "rustImageNote": "This Rust image is built for the simulated ESP32-C3. A different chip (for example the ESP32-C6) needs its own build before flashing real hardware."
     }
   },
   "about": {

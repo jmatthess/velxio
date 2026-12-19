@@ -24,6 +24,8 @@ const KEYWORDS: Record<string, string> = {
   // ── Sensors ─────────────────────────────────────────────────────────────
   dht22: 'temperature humidity sensor dht11 dht weather climate am2302',
   bmp280: 'pressure temperature barometer altitude weather sensor i2c bosch',
+  max17048:
+    'fuel gauge battery monitor lipo charge state of charge soc voltage i2c adafruit 5580 max17049 maxim analog devices',
   'hc-sr04': 'ultrasonic distance sensor sonar ranging proximity obstacle echo trigger',
   'pir-motion-sensor': 'pir motion sensor presence movement infrared hc-sr501',
   'ntc-temperature-sensor': 'thermistor temperature sensor ntc analog',
@@ -65,6 +67,10 @@ const KEYWORDS: Record<string, string> = {
   // ── Input ───────────────────────────────────────────────────────────────
   pushbutton: 'push button switch tactile momentary input',
   'pushbutton-6mm': 'push button switch tactile momentary small input',
+  'illuminated-pushbutton-16mm':
+    'push button switch momentary illuminated lit led light panel mount 16mm arcade adafruit 1477 input',
+  'illuminated-pushbutton-mini-power':
+    'push button switch momentary illuminated lit led light power symbol on off mini tactile adafruit 3105 input',
   'slide-switch': 'slide switch toggle spdt on off',
   'dip-switch-8': 'dip switch toggle settings 8 way',
   potentiometer: 'potentiometer pot knob dial variable resistor analog input trimmer volume',
@@ -80,6 +86,8 @@ const KEYWORDS: Record<string, string> = {
   led: 'led light diode indicator lamp',
   'rgb-led': 'rgb led color light multicolor',
   neopixel: 'neopixel ws2812 rgb led addressable strip pixel',
+  'neopixel-strip':
+    'neopixel strip ws2812b strip ws2812 led strip light strip tape ribbon addressable rgb pixel 5050 sk6812 cut segment piece chain daisy',
   buzzer: 'buzzer speaker piezo sound beep tone audio alarm music',
 
   // ── Motors and drivers ──────────────────────────────────────────────────
@@ -128,12 +136,18 @@ const KEYWORDS: Record<string, string> = {
   'battery-9v': 'battery power source 9v',
   'battery-aa': 'battery power source aa cell 1.5v',
   'battery-coin-cell': 'battery power source coin cell cr2032 3v',
+  'lipo-battery':
+    'battery lipo li-po lithium polymer pouch cell 1s 3.7v 4.2v rechargeable power source jst charge',
   'opamp-ideal': 'op amp operational amplifier ideal',
   'opamp-lm324': 'op amp operational amplifier quad',
   'opamp-lm358': 'op amp operational amplifier dual',
   'opamp-lm741': 'op amp operational amplifier',
   'opamp-tl072': 'op amp operational amplifier jfet audio',
   'power-supply': 'power supply psu bench voltage source dc',
+  'mosfet-driver':
+    'mosfet driver adafruit 5648 stemma jst ph low side switch n channel ao3406 motor solenoid led strip power switch module',
+  'boost-converter':
+    'boost converter dc-dc step-up mt3608 adjustable power supply module regulator 5v 9v 12v lipo',
   'signal-generator': 'signal function generator waveform sine square oscillator source',
 
   // ── Logic ───────────────────────────────────────────────────────────────
@@ -180,6 +194,7 @@ const BOARD_KEYWORDS: Record<string, string> = {
   'arduino-nano-esp32': 'arduino nano esp32 s3 espressif wifi bluetooth',
   'esp32-c3': 'esp32 c3 espressif wifi bluetooth riscv risc-v',
   'xiao-esp32-c3': 'esp32 c3 seeed xiao espressif wifi bluetooth riscv small',
+  'xiao-esp32c6': 'esp32 c6 seeed xiao espressif wifi6 wifi 6 bluetooth ble riscv zigbee thread small',
   'aitewinrobot-esp32c3-supermini': 'esp32 c3 supermini espressif wifi bluetooth riscv small',
   'stm32-bluepill': 'stm32 arm cortex m3 f103 blue pill stmicro',
   'stm32-blackpill': 'stm32 arm cortex m4 f401 f411 black pill stmicro',

@@ -1,0 +1,913 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32).
+Base: Velxio's qemu-source-98580369 archive plus docs/qemu-patches/0001-0035.
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file> (see docs/BUILD-QEMU.md section 7)
+
+Add C3 GP-SPI2 using the shared RISC-V SPI engine, and correct GDMA
+register banks, active-channel selection, TX prefetch visibility, RX EOF
+and interrupt aggregation. Route watched clocks and hardware chip selects
+through the pad matrix on both chips, including held and active-high CS.
+The exact TX FIFO occupancy cap remains unverified on hardware.
+
+diff --git a/hw/dma/esp32c3_gdma.c b/hw/dma/esp32c3_gdma.c
+index 20bee36..311486e 100644
+--- a/hw/dma/esp32c3_gdma.c
++++ b/hw/dma/esp32c3_gdma.c
+@@ -27,6 +27,8 @@ typedef struct {
+  * interrupt register bitmap.
+  */
+ 
++enum { C3_RX_INTERRUPT_COUNT = 5 };
++
+ const ESP32C3IntMapping int_mapping[] = {
+     { .specific = R_DMA_INT_RAW_IN_DSCR_EMPTY_MASK, .generic = R_GDMA_INTERRUPT_IN_DSCR_EMPTY_MASK },
+     { .specific = R_DMA_INT_RAW_IN_DSCR_ERR_MASK,   .generic = R_GDMA_INTERRUPT_IN_DSCR_ERR_MASK   },
+@@ -51,7 +53,7 @@ static void esp32c3_to_int_bitmask(uint32_t value, uint32_t *in_value, uint32_t
+     int i = 0;
+ 
+     /* IN bitmasks are first in the mapping */
+-    for (i = 0; i < DIM(int_mapping) / 2; i++) {
++    for (i = 0; i < C3_RX_INTERRUPT_COUNT; i++) {
+         if (value & int_mapping[i].specific) {
+             *in_value |= int_mapping[i].generic;
+         }
+@@ -75,7 +77,7 @@ static uint32_t esp32c3_from_int_bitmask(uint32_t in_value, uint32_t out_value)
+     int i = 0;
+     uint32_t r = 0;
+ 
+-    for (i = 0; i < DIM(int_mapping) / 2; i++) {
++    for (i = 0; i < C3_RX_INTERRUPT_COUNT; i++) {
+         if (in_value & int_mapping[i].generic) {
+             r |= int_mapping[i].specific;
+         }
+@@ -145,8 +147,8 @@ static DmaRegister esp32c3_generic_reg(uint32_t reg)
+ static uint32_t esp32c3_read_int_register(ESP32C3GdmaState *s, hwaddr addr)
+ {
+     /* Check which channel and which direction is being written to */
+-    const uint32_t chan = addr / DMA_DIR_REGS_SIZE;
+-    const uint32_t reg  = addr % DMA_DIR_REGS_SIZE;
++    const uint32_t chan = addr / DMA_INT_CHAN_REGS_SIZE;
++    const uint32_t reg  = addr % DMA_INT_CHAN_REGS_SIZE;
+     const uint32_t generic_reg = esp32c3_generic_int_reg(reg);
+ 
+     uint32_t in_value  = esp_gdma_read_chan_register(&s->parent, ESP_GDMA_IN_IDX, chan, generic_reg);
+@@ -205,8 +207,8 @@ static uint64_t esp32c3_gdma_read(void *opaque, hwaddr addr, unsigned int size)
+ static void esp32c3_write_int_register(ESP32C3GdmaState *s, hwaddr addr, uint32_t value)
+ {
+     /* Check which channel and which direction is being written to */
+-    const uint32_t chan = addr / DMA_DIR_REGS_SIZE;
+-    const uint32_t reg  = addr % DMA_DIR_REGS_SIZE;
++    const uint32_t chan = addr / DMA_INT_CHAN_REGS_SIZE;
++    const uint32_t reg  = addr % DMA_INT_CHAN_REGS_SIZE;
+     uint32_t in_value = 0;
+     uint32_t out_value = 0;
+ 
+diff --git a/hw/dma/esp32c6_gdma.c b/hw/dma/esp32c6_gdma.c
+index d9045d9..b360b31 100644
+--- a/hw/dma/esp32c6_gdma.c
++++ b/hw/dma/esp32c6_gdma.c
+@@ -10,18 +10,100 @@
+ #include "qemu/osdep.h"
+ #include "hw/dma/esp32c6_gdma.h"
+ 
++/* C6 keeps the C3 channel layout, but splits RX and TX interrupts into
++ * independent banks at 0x00 and 0x30; MISC_CONF is at 0x64. */
++static DmaRegister c6_channel_reg(unsigned offset)
++{
++    static const DmaRegister regs[] = {
++        GDMA_CONF0_REG, GDMA_CONF1_REG, GDMA_FIFO_ST_REG, GDMA_POP_REG,
++        GDMA_LINK_REG, GDMA_STATE_REG, GDMA_SUC_EOF_DESC_REG,
++        GDMA_ERR_EOF_DESC_REG, GDMA_DESC_ADDR_REG, GDMA_BF0_DESC_ADDR_REG,
++        GDMA_BF1_DESC_ADDR_REG, GDMA_PRIORITY_REG, GDMA_PERI_SEL_REG,
++    };
++    return offset / 4 < ARRAY_SIZE(regs) ? regs[offset / 4] : GDMA_UNKNOWN;
++}
++
++static bool c6_decode(hwaddr addr, unsigned *dir, unsigned *chan,
++                      DmaRegister *reg)
++{
++    if (addr < 0x60) {
++        static const DmaRegister ints[] = {
++            GDMA_INT_RAW_REG, GDMA_INT_ST_REG, GDMA_INT_ENA_REG, GDMA_INT_CLR_REG,
++        };
++        *dir = addr >= 0x30 ? ESP_GDMA_OUT_IDX : ESP_GDMA_IN_IDX;
++        *chan = (addr % 0x30) / 0x10;
++        *reg = ints[(addr % 0x10) / 4];
++        return true;
++    }
++    if (addr >= 0x70 && addr < 0x2b0) {
++        unsigned pair = (addr - 0x70) / 0x60;
++        *dir = pair & 1;
++        *chan = pair / 2;
++        *reg = c6_channel_reg((addr - 0x70) % 0x60);
++        return *reg != GDMA_UNKNOWN;
++    }
++    return false;
++}
++
++static uint64_t esp32c6_gdma_read(void *opaque, hwaddr addr, unsigned size)
++{
++    ESPGdmaState *s = ESP_GDMA(opaque);
++    unsigned dir, chan;
++    DmaRegister reg;
++    if (addr == 0x64) {
++        return esp_gdma_read_register(s, GDMA_MISC_REG);
++    }
++    if (c6_decode(addr, &dir, &chan, &reg)) {
++        return esp_gdma_read_chan_register(s, dir, chan, reg);
++    }
++    return 0;
++}
++
++static void esp32c6_gdma_write(void *opaque, hwaddr addr, uint64_t value,
++                               unsigned size)
++{
++    ESPGdmaState *s = ESP_GDMA(opaque);
++    unsigned dir, chan;
++    DmaRegister reg;
++    if (addr == 0x64) {
++        esp_gdma_write_register(s, GDMA_MISC_REG, value);
++    } else if (c6_decode(addr, &dir, &chan, &reg)) {
++        esp_gdma_write_chan_register(s, dir, chan, reg, value);
++    }
++}
++
++static const MemoryRegionOps c6_gdma_ops = {
++    .read = esp32c6_gdma_read,
++    .write = esp32c6_gdma_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
+ static void esp32c6_gdma_init(Object *obj)
+ {
++    ESP32C6GdmaState *s = ESP32C6_GDMA(obj);
++    memory_region_init_io(&s->iomem, obj, &c6_gdma_ops, s,
++                          TYPE_ESP32C6_GDMA, 0x300);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++}
++
++static bool c6_invalid_peripheral(ESPGdmaState *s, GdmaPeripheral per)
++{
++    return per == GDMA_SPI3 || per == GDMA_I2S1 || per == GDMA_LCDCAM;
+ }
+ 
+ static void esp32c6_gdma_class_init(ObjectClass *klass, void *data)
+ {
+-    ESP_GDMA_CLASS(klass)->ram_addr = 0x40800000;
++    ESPGdmaClass *c = ESP_GDMA_CLASS(klass);
++    c->ram_addr = 0x40800000;
++    c->m_channel_count = ESP32C6_GDMA_CHANNEL_COUNT;
++    c->is_periph_invalid = c6_invalid_peripheral;
+ }
+ 
+ static const TypeInfo esp32c6_gdma_info = {
+     .name = TYPE_ESP32C6_GDMA,
+-    .parent = TYPE_ESP32C3_GDMA,
++    .parent = TYPE_ESP_GDMA,
+     .instance_size = sizeof(ESP32C6GdmaState),
+     .instance_init = esp32c6_gdma_init,
+     .class_init = esp32c6_gdma_class_init,
+diff --git a/hw/dma/esp_gdma.c b/hw/dma/esp_gdma.c
+index 9dd53b5..616778e 100644
+--- a/hw/dma/esp_gdma.c
++++ b/hw/dma/esp_gdma.c
+@@ -277,8 +277,11 @@ bool esp_gdma_get_channel_periph(ESPGdmaState *s, GdmaPeripheral periph, int dir
+     for (int i = 0; i < class->m_channel_count; i++) {
+         /* IN/OUT PERI registers have the same organization, can use any macro.
+          * Look for the channel that was configured with the given peripheral. It must be marked as "started" too */
+-        if ( FIELD_EX32(s->ch_conf[dir][i].peripheral, GDMA_PERI_SEL, PERI_SEL) == periph ||
+-             FIELD_EX32(s->ch_conf[dir][i].link, GDMA_OUT_LINK, START)) {
++        uint32_t active = dir == ESP_GDMA_IN_IDX ?
++            (R_GDMA_IN_LINK_START_MASK | R_GDMA_IN_LINK_RESTART_MASK) :
++            (R_GDMA_OUT_LINK_START_MASK | R_GDMA_OUT_LINK_RESTART_MASK);
++        if (FIELD_EX32(s->ch_conf[dir][i].peripheral, GDMA_PERI_SEL, PERI_SEL) == periph &&
++            (s->ch_conf[dir][i].link & active)) {
+ 
+             *chan = i;
+             return true;
+@@ -521,8 +524,9 @@ bool esp_gdma_write_channel(ESPGdmaState *s, uint32_t chan, uint8_t* buffer, uin
+          * This can be used in the ISR to know which buffer has just been processed. */
+         state->suc_eof_desc_addr = in_addr;
+ 
+-        /* Set the transfer as completed for both the IN and OUT link */
+-        esp_gdma_set_status(&state->int_state, R_GDMA_INTERRUPT_IN_DONE_MASK);
++        /* Signal descriptor completion and the successful peripheral EOF. */
++        esp_gdma_set_status(&state->int_state, R_GDMA_INTERRUPT_IN_DONE_MASK |
++                                                 R_GDMA_INTERRUPT_IN_SUC_EOF_MASK);
+     }
+ 
+     return !error;
+@@ -878,6 +882,29 @@ void esp_gdma_write_register(ESPGdmaState* s, DmaRegister reg, uint32_t value)
+ /**
+  * @brief Read a virtual register of a channel. This function can be called by the child classes.
+  */
++/* Fetching the first TX descriptor makes data available before a peripheral
++ * starts consuming it. The shared engine transfers whole buffers on demand;
++ * expose the prefetched FIFO occupancy without consuming the descriptor twice. */
++static uint32_t esp_gdma_tx_fifo_status(ESPGdmaState *s, unsigned chan)
++{
++    DmaConfigState *c = &s->ch_conf[ESP_GDMA_OUT_IDX][chan];
++    if (c->link & (R_GDMA_OUT_LINK_START_MASK | R_GDMA_OUT_LINK_RESTART_MASK)) {
++        uint32_t words[3];
++        uint32_t addr = (ESP_GDMA_GET_CLASS(s)->ram_addr & 0xfff00000) | (c->link & R_GDMA_OUT_LINK_ADDR_MASK);
++        if (dma_memory_read(&s->dma_as, addr, words, sizeof(words),
++                            MEMTXATTRS_UNSPECIFIED) == MEMTX_OK) {
++            unsigned length = (le32_to_cpu(words[0]) >> 12) & 0xfff;
++            bool owner = le32_to_cpu(words[0]) >> 31;
++            if (length && (owner || !(c->conf1 & R_GDMA_OUT_CONF1_CHECK_OWNER_MASK))) {
++                /* OUTFIFO_CNT counts bytes, not AHB words. The prefetch
++                 * occupancy cap still needs a physical FIFO-depth check. */
++                return MIN(length, 32) << 2;
++            }
++        }
++    }
++    return R_GDMA_INFIFO_STATUS_FIFO_EMPTY_MASK;
++}
++
+ uint64_t esp_gdma_read_chan_register(ESPGdmaState* state, uint32_t dir, uint32_t chan, DmaRegister reg)
+ {
+     ESPGdmaClass *class = ESP_GDMA_GET_CLASS(state);
+@@ -895,7 +922,8 @@ uint64_t esp_gdma_read_chan_register(ESPGdmaState* state, uint32_t dir, uint32_t
+         /* Configuration related */
+         case GDMA_CONF0_REG:            return s->conf0;
+         case GDMA_CONF1_REG:            return s->conf1;
+-        case GDMA_FIFO_ST_REG:          return s->status;
++        case GDMA_FIFO_ST_REG:
++            return dir == ESP_GDMA_OUT_IDX ? esp_gdma_tx_fifo_status(state, chan) : s->status;
+         case GDMA_POP_REG:              return s->push_pop;
+         case GDMA_LINK_REG:             return s->link;
+         case GDMA_STATE_REG:            return s->state;
+diff --git a/hw/riscv/esp32c3_picsimlab.c b/hw/riscv/esp32c3_picsimlab.c
+index b5e13d2..c4d9333 100644
+--- a/hw/riscv/esp32c3_picsimlab.c
++++ b/hw/riscv/esp32c3_picsimlab.c
+@@ -41,6 +41,7 @@
+ #include "hw/timer/esp32c3_timg.h"
+ #include "hw/timer/esp32c3_systimer.h"
+ #include "hw/ssi/esp32c3_spi.h"
++#include "hw/ssi/esp32c6_gpspi.h"
+ #include "hw/misc/esp32c3_rtc_cntl.h"
+ #include "hw/misc/esp32c3_aes.h"
+ #include "hw/misc/esp32c3_rsa.h"
+@@ -98,6 +99,7 @@ struct Esp32C3MachineState {
+     ESP32C3EfuseState efuse;
+     ESP32C3ClockState clock;
+     ESP32C3GdmaState gdma;
++    uint8_t gdma_irq_level[ESP32C3_GDMA_CHANNEL_COUNT];
+     ESP32C3AesState aes;
+     ESP32C3ShaState sha;
+     ESP32C3RsaState rsa;
+@@ -107,6 +109,7 @@ struct Esp32C3MachineState {
+     ESP32C3TimgState timg[2];
+     ESP32C3SysTimerState systimer;
+     ESP32C3SpiState spi1;
++    Esp32C6GpspiState spi2;
+     ESP32C3RtcCntlState rtccntl;
+     ESP32C3UsbJtagState jtag;
+     ESPRgbState rgb;
+@@ -169,6 +172,7 @@ static const struct MemmapEntry {
+ };
+ 
+ static Esp32C3MachineState *global_s = NULL;
++static uint32_t c3_spi_waveform_pads;
+ 
+ static qemu_irq *pout_irq; //TODO alloc this in object state
+ static qemu_irq *pdir_irq; //TODO alloc this in object state
+@@ -336,8 +340,8 @@ void (*picsimlab_gpio_matrix_cb)(int gpio, int signal_id) = place_holder6;
+ void (*picsimlab_spi_event_batch)(const uint8_t id, const uint8_t *mosi, const int len) = NULL;
+ /* Forward SPI chip-select edges to the host (default on); the host turns them
+  * off when nothing it runs tracks CS (qemu_picsimlab_enable_spi_cs_events,
+- * the Xtensa library's API). Only machines with an SPI host shim (the C6)
+- * raise CS events; the C3 has none. */
++ * the Xtensa library's API). Both C3 and C6 GPSPI2 host shims
++ * raise these events. */
+ int picsimlab_spi_cs_events = 1;
+ 
+ void qemu_picsimlab_enable_spi_cs_events(int enabled)
+@@ -352,6 +356,10 @@ void qemu_picsimlab_enable_spi_cs_events(int enabled)
+ __attribute__((used, visibility("default")))
+ const int velxio_cap_c3_intr_status = 1;
+ 
++/* GP-SPI2 register/FIFO/DMA engine with the host SPI responder bus. */
++__attribute__((used, visibility("default")))
++const int velxio_cap_c3_spi = 1;
++
+ void qemu_picsimlab_register_callbacks(void * arg)
+ {
+   const callbacks_t * callbacks = (const callbacks_t *) arg;
+@@ -436,12 +444,16 @@ static void
+ pdir_irq_handler(void *opaque, int n, int dir)
+ {
+    picsimlab_dir_pin(n, dir);
++   esp32c6_gpspi_pad_resync(&global_s->spi2);
+ }
+ 
+ static void
+ psync_irq_handler(void *opaque, int n, int dir)
+ {
+    picsimlab_dir_pin(-1, dir);
++   if (dir != -1 && ((dir & 0xf000) == 0x2000 || (dir & 0xf000) == 0x4000)) {
++       esp32c6_gpspi_pad_resync(&global_s->spi2);
++   }
+ }
+ /*
+ static void
+@@ -451,6 +463,79 @@ spi_cs_irq_handler(void *opaque, int n, int level)
+ }
+ */
+ 
++/* C3 shares one interrupt source between the two directions. Combine
++ * their levels: clearing one direction must not lower a pending peer. */
++static void c3_gdma_irq_handler(void *opaque, int n, int level)
++{
++    Esp32C3MachineState *s = opaque;
++    unsigned chan = n / 2;
++    uint8_t mask = 1u << (n & 1);
++    s->gdma_irq_level[chan] = (s->gdma_irq_level[chan] & ~mask) |
++                             (level ? mask : 0);
++    qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->intmatrix), ETS_DMA_CH0_INTR_SOURCE + chan),
++                 s->gdma_irq_level[chan] != 0);
++}
++
++/* C3 nets are relayed synchronously by the host. Only watched pads need
++ * per-edge callbacks; an unconnected fast SPI bus stays on the byte path. */
++void qemu_picsimlab_set_spi_waveform_pads(uint32_t mask)
++{
++    c3_spi_waveform_pads = mask & ((1u << 22) - 1);
++}
++
++static bool c3_spi_pad_watched(Esp32GpioState *g, int n)
++{
++    return ((c3_spi_waveform_pads >> n) & 1) ||
++           ((g->gpio_pin[n] & (0x1fu << 13)) && ((g->gpio_pin[n] >> 7) & 7));
++}
++
++static bool c3_spi_pad_routed(void *opaque, int sig)
++{
++    Esp32C3MachineState *s = opaque;
++    Esp32GpioState *g = &s->gpio.parent;
++    for (int n = 0; n < 22; n++) {
++        if ((g->gpio_enable & (1u << n)) && (g->gpio_out_sel[n] & 0xff) == sig) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool c3_spi_pad_wanted(void *opaque, int sig)
++{
++    Esp32C3MachineState *s = opaque;
++    Esp32GpioState *g = &s->gpio.parent;
++    for (int n = 0; n < 22; n++) {
++        if ((g->gpio_enable & (1u << n)) &&
++            (g->gpio_out_sel[n] & 0xff) == sig && c3_spi_pad_watched(g, n)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void c3_spi_pad_out(void *opaque, int sig, int level)
++{
++    Esp32C3MachineState *s = opaque;
++    Esp32GpioState *g = &s->gpio.parent;
++    for (int n = 0; n < 22; n++) {
++        uint32_t sel = g->gpio_out_sel[n];
++        if ((g->gpio_enable & (1u << n)) && (sel & 0xff) == sig &&
++            c3_spi_pad_watched(g, n)) {
++            int value = level ^ ((sel >> 8) & 1);
++            esp32c3_gpio_loopback(g, n, value);
++            qemu_set_irq(g->gpios[n], value);
++        }
++    }
++}
++
++static void c3_spi_cs_irq_handler(void *opaque, int n, int level)
++{
++    if (picsimlab_spi_cs_events) {
++        picsimlab_spi_event(0, (((n << 1) | !!level) << 8) | 0x01);
++    }
++}
++
+ static void esp32c3_iomux_pad_written(void *opaque, int n, uint32_t value)
+ {
+     esp32c3_gpio_pad_config(opaque, n, value);
+@@ -854,6 +939,7 @@ static void esp32c3_machine_init(MachineState *machine)
+     object_initialize_child(OBJECT(machine), "timg1", &ms->timg[1], TYPE_ESP32C3_TIMG);
+     object_initialize_child(OBJECT(machine), "systimer", &ms->systimer, TYPE_ESP32C3_SYSTIMER);
+     object_initialize_child(OBJECT(machine), "spi1", &ms->spi1, TYPE_ESP32C3_SPI);
++    object_initialize_child(OBJECT(machine), "spi2", &ms->spi2, TYPE_ESP32C3_GPSPI);
+     object_initialize_child(OBJECT(machine), "rtccntl", &ms->rtccntl, TYPE_ESP32C3_RTC_CNTL);
+     object_initialize_child(OBJECT(machine), "jtag", &ms->jtag, TYPE_ESP32C3_JTAG);
+     object_initialize_child(OBJECT(machine), "rgb", &ms->rgb, TYPE_ESP_RGB);
+@@ -1035,12 +1121,13 @@ static void esp32c3_machine_init(MachineState *machine)
+         sysbus_realize(SYS_BUS_DEVICE(&ms->gdma), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->gdma), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_GDMA_BASE, mr, 0);
+-        /* On the ESP32-C3, both IN and OUT channels are connected to the same Connect the IRQs to the Interrupt Matrix */
++        qemu_irq *gdma_irq = qemu_allocate_irqs(c3_gdma_irq_handler, ms,
++                                               2 * ESP32C3_GDMA_CHANNEL_COUNT);
+         for (int i = 0; i < ESP32C3_GDMA_CHANNEL_COUNT; i++) {
+             qdev_connect_gpio_out_named(DEVICE(&ms->gdma), ESP_GDMA_IRQ_IN_NAME, i,
+-                                        qdev_get_gpio_in(intmatrix_dev, ETS_DMA_CH0_INTR_SOURCE + i));
++                                        gdma_irq[2 * i]);
+             qdev_connect_gpio_out_named(DEVICE(&ms->gdma), ESP_GDMA_IRQ_OUT_NAME, i,
+-                                        qdev_get_gpio_in(intmatrix_dev, ETS_DMA_CH0_INTR_SOURCE + i));
++                                        gdma_irq[2 * i + 1]);
+         }
+ 
+     }
+@@ -1187,7 +1274,23 @@ static void esp32c3_machine_init(MachineState *machine)
+     esp32c3_add_unimp_device(sys_mem, "esp32c3.uhci0", DR_REG_UHCI0_BASE, 0x1000,0);
+     esp32c3_add_unimp_device(sys_mem, "esp32c3.rmt", DR_REG_RMT_BASE, 0x1000,0);
+     esp32c3_add_unimp_device(sys_mem, "esp32c3.ledc", DR_REG_LEDC_BASE, 0x1000,0);
+-    esp32c3_add_unimp_device(sys_mem, "esp32c3.spi2", DR_REG_SPI2_BASE, 0x1000,0);
++    /* General-purpose SPI2: real register/FIFO/DMA engine and host devices. */
++    ms->spi2.gdma = ESP_GDMA(&ms->gdma);
++    ms->spi2.pad_out = c3_spi_pad_out;
++    ms->spi2.pad_routed = c3_spi_pad_routed;
++    ms->spi2.pad_wanted = c3_spi_pad_wanted;
++    ms->spi2.pad_opaque = ms;
++    sysbus_realize(SYS_BUS_DEVICE(&ms->spi2), &error_fatal);
++    memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI2_BASE,
++        sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi2), 0), 0);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&ms->spi2), 0,
++                       qdev_get_gpio_in(intmatrix_dev, ETS_SPI2_INTR_SOURCE));
++    ssi_create_peripheral(esp32c6_gpspi_bus(&ms->spi2), "picsimlab_spi");
++    qemu_irq *spi2_cs_irq = qemu_allocate_irqs(c3_spi_cs_irq_handler, NULL,
++                                             ESP32C6_GPSPI_CS_COUNT);
++    for (int i = 0; i < ESP32C6_GPSPI_CS_COUNT; i++) {
++        qdev_connect_gpio_out_named(DEVICE(&ms->spi2), SSI_GPIO_CS, i, spi2_cs_irq[i]);
++    }
+     esp32c3_add_unimp_device(sys_mem, "esp32c3.twai", DR_REG_TWAI_BASE, 0x1000,0);
+     esp32c3_add_unimp_device(sys_mem, "esp32c3.i2s0", DR_REG_I2S0_BASE, 0x1000,0);
+ 
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 9676208..61f77c9 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -550,6 +550,16 @@ static void c6_pad_input(void *opaque, int n, int level)
+ 
+ /* Is a peripheral output signal (RMT TX 71 + ch) looked at on any pad the
+  * matrix routes it to (a peer on a net, or an input peripheral)? */
++static bool c6_sig_routed(void *opaque, int sig)
++{
++    for (int n = 0; n < ESP32C6_GPIO_COUNT; n++) {
++        if ((c6_out_sel(n) & 0xff) == sig && c6_pad_output(n)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static bool c6_sig_wanted(void *opaque, int sig)
+ {
+     for (int n = 0; n < ESP32C6_GPIO_COUNT; n++) {
+@@ -573,6 +583,11 @@ static void c6_rmt_pad_out(void *opaque, int sig, int level)
+     }
+ }
+ 
++static uint32_t c6_spi_clock_hz(void *opaque)
++{
++    return esp32c6_pcr_get_clock_hz(opaque, ESP32C6_PCR_CLK_SPI2);
++}
++
+ static void c6_spi_pad_out_at(void *opaque, int sig, int level, int64_t ns)
+ {
+     int64_t previous = c6_pad_event_ns;
+@@ -795,6 +810,7 @@ static void c6_pdir_irq_handler(void *opaque, int n, int dir)
+         }
+     }
+     picsimlab_dir_pin(n, dir);
++    esp32c6_gpspi_pad_resync(&c6_s->spi2);
+     /* The host may relay the GPIO latch from the direction callback. The
+      * peripheral owns this pad: restore its level after that relay. */
+     if (uart >= 0) {
+@@ -826,6 +842,9 @@ static void c6_psync_irq_handler(void *opaque, int n, int dir)
+         }
+     }
+     picsimlab_dir_pin(-1, dir);
++    if (dir != -1 && ((dir & 0xf000) == 0x2000 || (dir & 0xf000) == 0x4000)) {
++        esp32c6_gpspi_pad_resync(&c6_s->spi2);
++    }
+ }
+ 
+ /* GPSPI2 CS0-5 edges, the classic ESP32's event shape: controller id 0 (the
+@@ -1243,10 +1262,12 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+      * mosi << 8) per byte (MISO from the host), picsimlab_spi_event_batch(0,
+      * buf, len) for write-only transfers, and its CS0-2 edges below. */
+     {
+-        ms->spi2.pcr = &ms->pcr;
++        ms->spi2.clock_hz = c6_spi_clock_hz;
++        ms->spi2.clock_opaque = &ms->pcr;
+         ms->spi2.gdma = ESP_GDMA(&ms->gdma);
+         ms->spi2.pad_out = c6_rmt_pad_out;
+         ms->spi2.pad_out_at = c6_spi_pad_out_at;
++        ms->spi2.pad_routed = c6_sig_routed;
+         ms->spi2.pad_wanted = c6_sig_wanted;
+         sysbus_realize(SYS_BUS_DEVICE(&ms->spi2), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi2), 0);
+diff --git a/hw/ssi/esp32c6_gpspi.c b/hw/ssi/esp32c6_gpspi.c
+index 34a2d32..406e8fd 100644
+--- a/hw/ssi/esp32c6_gpspi.c
++++ b/hw/ssi/esp32c6_gpspi.c
+@@ -91,6 +91,39 @@ REG32(C6SPI_MISC, 0x20)
+ #define C6SPI_W0              0x98
+ #define C6SPI_W_WORDS         16
+ 
++static int esp32c6_gpspi_cs_signal(Esp32C6GpspiState *s, int cs)
++{
++    return cs == 0 ? C6SPI_SIG_CS0 : (s->c3_variant ? 68 + cs : 100 + cs);
++}
++
++static int esp32c6_gpspi_cs_level(Esp32C6GpspiState *s, int cs, bool active)
++{
++    int polarity = (s->misc >> (7 + cs)) & 1;
++    return active ? polarity : !polarity;
++}
++
++void esp32c6_gpspi_pad_resync(Esp32C6GpspiState *s)
++{
++    if (!DEVICE(s)->realized) {
++        return;
++    }
++    for (int cs = 0; cs < ESP32C6_GPSPI_CS_COUNT; cs++) {
++        int sig = esp32c6_gpspi_cs_signal(s, cs);
++        if (!s->pad_routed || !s->pad_routed(s->pad_opaque, sig)) {
++            continue;
++        }
++        int level = esp32c6_gpspi_cs_level(s, cs, s->cs_active_mask & (1u << cs));
++        qemu_set_irq(s->cs[cs], level);
++        if (s->pad_out) {
++            s->pad_out(s->pad_opaque, sig, level);
++        }
++    }
++    if (s->pad_out && s->pad_wanted && s->pad_wanted(s->pad_opaque, C6SPI_SIG_CLK)) {
++        int level = s->sclk_edges ? s->sclk_level : ((s->misc >> 29) & 1);
++        s->pad_out(s->pad_opaque, C6SPI_SIG_CLK, level);
++    }
++}
++
+ static void esp32c6_gpspi_update_irq(Esp32C6GpspiState *s)
+ {
+     qemu_set_irq(s->irq, (s->int_raw & s->int_ena) != 0);
+@@ -120,11 +153,15 @@ static void esp32c6_gpspi_done_cb(void *opaque)
+         s->int_raw |= C6SPI_INT_TRANS_DONE;
+         esp32c6_gpspi_update_irq(s);
+     }
+-    if (s->cs0_low) {
+-        s->cs0_low = false;
+-        if (s->pad_out) {
+-            s->pad_out(s->pad_opaque, C6SPI_SIG_CS0, 1);
++    /* KEEP_ACTIVE spans user transactions, not merely the SSI byte call. */
++    if (!(s->misc & (1u << 30))) {
++        for (int cs = 0; cs < ESP32C6_GPSPI_CS_COUNT; cs++) {
++            if ((s->cs_active_mask & (1u << cs)) && s->pad_out) {
++                s->pad_out(s->pad_opaque, esp32c6_gpspi_cs_signal(s, cs),
++                           esp32c6_gpspi_cs_level(s, cs, false));
++            }
+         }
++        s->cs_active_mask = 0;
+     }
+ }
+ 
+@@ -159,7 +196,10 @@ static uint32_t esp32c6_gpspi_inner_read(Esp32C6GpspiState *s, hwaddr addr);
+ static void esp32c6_gpspi_wire(Esp32C6GpspiState *s, uint32_t bits)
+ {
+     uint32_t clk = esp32c6_gpspi_inner_read(s, C6SPI_CLOCK);
+-    double src = s->pcr ? esp32c6_pcr_get_clock_hz(s->pcr, ESP32C6_PCR_CLK_SPI2) : 40000000.0;
++    double src = s->clock_hz ? s->clock_hz(s->clock_opaque) : 40000000.0;
++    if (s->c3_variant) {
++        src = (esp32c6_gpspi_inner_read(s, 0xe8) & 4) ? 80000000.0 : 40000000.0;
++    }
+     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     double bit_ns, low_ns;
+ 
+@@ -186,15 +226,30 @@ static void esp32c6_gpspi_wire(Esp32C6GpspiState *s, uint32_t bits)
+     int64_t dur = (int64_t) (bits * bit_ns);
+     s->busy_until = now + dur;
+     timer_mod_ns(&s->done_timer, s->busy_until);
+-    /* SCLK / CS0 edges only while a net peer or an input peripheral looks */
+-    if (s->pad_out && s->pad_wanted &&
+-        (s->pad_wanted(s->pad_opaque, C6SPI_SIG_CLK) ||
+-         s->pad_wanted(s->pad_opaque, C6SPI_SIG_CS0))) {
+-        int idle = (s->misc >> 29) & 1;
+-        if (!(s->misc & 1)) {
+-            s->cs0_low = true;
+-            s->pad_out(s->pad_opaque, C6SPI_SIG_CS0, 0);
++    uint8_t selected = ~s->misc & 0x3f;
++    /* A held select that the next frame deselects must be released too. */
++    for (int cs = 0; cs < ESP32C6_GPSPI_CS_COUNT; cs++) {
++        if ((s->cs_active_mask & ~selected) & (1u << cs)) {
++            int idle = esp32c6_gpspi_cs_level(s, cs, false);
++            qemu_set_irq(s->cs[cs], idle);
++            if (s->pad_out) {
++                s->pad_out(s->pad_opaque, esp32c6_gpspi_cs_signal(s, cs), idle);
++            }
+         }
++    }
++    s->cs_active_mask = selected;
++    /* Selected CS pads follow their polarity for the whole wire interval. */
++    if (s->pad_out && s->pad_wanted) {
++        for (int cs = 0; cs < ESP32C6_GPSPI_CS_COUNT; cs++) {
++            int sig = esp32c6_gpspi_cs_signal(s, cs);
++            if ((selected & (1u << cs)) && s->pad_wanted(s->pad_opaque, sig)) {
++                s->pad_out(s->pad_opaque, sig, esp32c6_gpspi_cs_level(s, cs, true));
++            }
++        }
++    }
++    /* Do not schedule per-bit clock events for an unwatched SCLK pad. */
++    if (s->pad_out && s->pad_wanted && s->pad_wanted(s->pad_opaque, C6SPI_SIG_CLK)) {
++        int idle = (s->misc >> 29) & 1;
+         s->sclk_level = idle;
+         s->pad_out(s->pad_opaque, C6SPI_SIG_CLK, idle);
+         s->sclk_edges = 2 * bits;
+@@ -235,11 +290,21 @@ static void esp32c6_gpspi_int_write(void *opaque, hwaddr addr, uint64_t value,
+         s->int_ena = v;
+         break;
+     case A_C6SPI_DMA_INT_CLR:
+-    case A_C6SPI_DMA_INT_RAW:       /* R/WTC: writing 1 clears */
+         s->int_raw &= ~v;
+         break;
++    case A_C6SPI_DMA_INT_RAW:
++        /* C3 RAW is R/W: IDF writes TRANS_DONE to kick/clear its queue.
++         * C6 instead has W1C RAW and a separate SET register. */
++        if (s->c3_variant) {
++            s->int_raw = v;
++        } else {
++            s->int_raw &= ~v;
++        }
++        break;
+     case A_C6SPI_DMA_INT_SET:
+-        s->int_raw |= v;
++        if (!s->c3_variant) {
++            s->int_raw |= v;
++        }
+         break;
+     default:
+         return;
+@@ -284,8 +349,10 @@ static void esp32c6_gpspi_reverse_w(Esp32C6GpspiState *s)
+ static void esp32c6_gpspi_dma_transaction(Esp32C6GpspiState *s, uint32_t dma_conf,
+                                           uint32_t bits)
+ {
+-    bool wr_lsb = FIELD_EX32(s->ctrl, C6SPI_CTRL, WR_BIT_ORDER) != 0;
+-    bool rd_lsb = FIELD_EX32(s->ctrl, C6SPI_CTRL, RD_BIT_ORDER) != 0;
++    bool wr_lsb = s->c3_variant ? ((s->ctrl >> 26) & 1) :
++                  FIELD_EX32(s->ctrl, C6SPI_CTRL, WR_BIT_ORDER) != 0;
++    bool rd_lsb = s->c3_variant ? ((s->ctrl >> 25) & 1) :
++                  FIELD_EX32(s->ctrl, C6SPI_CTRL, RD_BIT_ORDER) != 0;
+     bool mosi = (s->user >> 27) & 1;
+     bool miso = FIELD_EX32(s->user, C6SPI_USER, USR_MISO);
+     uint32_t n = (bits + 7) / 8;
+@@ -298,7 +365,7 @@ static void esp32c6_gpspi_dma_transaction(Esp32C6GpspiState *s, uint32_t dma_con
+     }
+     for (int i = 0; i < ESP32C6_GPSPI_CS_COUNT; i++) {
+         if (!(s->misc & (1u << i))) {
+-            qemu_set_irq(s->cs[i], 0);
++            qemu_set_irq(s->cs[i], esp32c6_gpspi_cs_level(s, i, true));
+         }
+     }
+     for (uint32_t i = 0; i < n; i++) {
+@@ -307,8 +374,8 @@ static void esp32c6_gpspi_dma_transaction(Esp32C6GpspiState *s, uint32_t dma_con
+         buf[i] = rd_lsb ? revbit8(r) : r;
+     }
+     for (int i = 0; i < ESP32C6_GPSPI_CS_COUNT; i++) {
+-        if (!(s->misc & (1u << i))) {
+-            qemu_set_irq(s->cs[i], 1);
++        if (!(s->misc & (1u << i)) && !(s->misc & (1u << 30))) {
++            qemu_set_irq(s->cs[i], esp32c6_gpspi_cs_level(s, i, false));
+         }
+     }
+     if (miso && (dma_conf & (1u << 27)) && s->gdma &&
+@@ -321,8 +388,10 @@ static void esp32c6_gpspi_dma_transaction(Esp32C6GpspiState *s, uint32_t dma_con
+ /* CMD.USR: one transaction, with CS1-5 and the bit order around the S3 model */
+ static void esp32c6_gpspi_transaction(Esp32C6GpspiState *s, uint32_t cmd)
+ {
+-    bool wr_lsb = FIELD_EX32(s->ctrl, C6SPI_CTRL, WR_BIT_ORDER) != 0;
+-    bool rd_lsb = FIELD_EX32(s->ctrl, C6SPI_CTRL, RD_BIT_ORDER) != 0;
++    bool wr_lsb = s->c3_variant ? ((s->ctrl >> 26) & 1) :
++                  FIELD_EX32(s->ctrl, C6SPI_CTRL, WR_BIT_ORDER) != 0;
++    bool rd_lsb = s->c3_variant ? ((s->ctrl >> 25) & 1) :
++                  FIELD_EX32(s->ctrl, C6SPI_CTRL, RD_BIT_ORDER) != 0;
+     bool miso = FIELD_EX32(s->user, C6SPI_USER, USR_MISO);
+     uint32_t bits = (esp32c6_gpspi_inner_read(s, C6SPI_MS_DLEN) & 0x3FFFF) + 1;
+     uint32_t dma_conf = esp32c6_gpspi_inner_read(s, C6SPI_DMA_CONF);
+@@ -339,13 +408,13 @@ static void esp32c6_gpspi_transaction(Esp32C6GpspiState *s, uint32_t cmd)
+     }
+     for (int n = 1; n < ESP32C6_GPSPI_CS_COUNT; n++) {
+         if (!(s->misc & (1u << n))) {
+-            qemu_set_irq(s->cs[n], 0);
++            qemu_set_irq(s->cs[n], esp32c6_gpspi_cs_level(s, n, true));
+         }
+     }
+     esp32c6_gpspi_inner_write(s, A_C6SPI_CMD, cmd);     /* CS0 and the transfer */
+     for (int n = 1; n < ESP32C6_GPSPI_CS_COUNT; n++) {
+-        if (!(s->misc & (1u << n))) {
+-            qemu_set_irq(s->cs[n], 1);
++        if (!(s->misc & (1u << n)) && !(s->misc & (1u << 30))) {
++            qemu_set_irq(s->cs[n], esp32c6_gpspi_cs_level(s, n, false));
+         }
+     }
+     if (miso ? rd_lsb : wr_lsb) {
+@@ -393,6 +462,9 @@ static void esp32c6_gpspi_ctrl_write(void *opaque, hwaddr addr, uint64_t value,
+         break;
+     }
+     esp32c6_gpspi_inner_write(s, addr, v);
++    if (addr == A_C6SPI_MISC) {
++        esp32c6_gpspi_pad_resync(s);
++    }
+ }
+ 
+ static const MemoryRegionOps esp32c6_gpspi_ctrl_ops = {
+@@ -407,7 +479,9 @@ static const MemoryRegionOps esp32c6_gpspi_ctrl_ops = {
+ static void esp32c6_gpspi_cs0(void *opaque, int n, int level)
+ {
+     Esp32C6GpspiState *s = ESP32C6_GPSPI(opaque);
+-    qemu_set_irq(s->cs[0], level);
++    if (!level || !(s->misc & (1u << 30))) {
++        qemu_set_irq(s->cs[0], esp32c6_gpspi_cs_level(s, 0, !level));
++    }
+ }
+ 
+ static const MemoryRegionOps esp32c6_gpspi_int_ops = {
+@@ -453,7 +527,7 @@ static void esp32c6_gpspi_reset_hold(Object *obj, ResetType type)
+     s->busy_until = 0;
+     s->done_pending = false;
+     s->sclk_edges = 0;
+-    s->cs0_low = false;
++    s->cs_active_mask = 0;
+     qemu_irq_lower(s->irq);
+ }
+ 
+@@ -494,9 +568,23 @@ static const TypeInfo esp32c6_gpspi_info = {
+     .class_init = esp32c6_gpspi_class_init,
+ };
+ 
++/* The C3 shares the GPSPI2 register map. Its function clock selector is
++ * CLK_GATE.MST_CLK_SEL rather than the C6 PCR. */
++static void esp32c3_gpspi_init(Object *obj)
++{
++    ESP32C6_GPSPI(obj)->c3_variant = true;
++}
++
++static const TypeInfo esp32c3_gpspi_info = {
++    .name = TYPE_ESP32C3_GPSPI,
++    .parent = TYPE_ESP32C6_GPSPI,
++    .instance_init = esp32c3_gpspi_init,
++};
++
+ static void esp32c6_gpspi_register_types(void)
+ {
+     type_register_static(&esp32c6_gpspi_info);
++    type_register_static(&esp32c3_gpspi_info);
+ }
+ 
+ type_init(esp32c6_gpspi_register_types)
+diff --git a/hw/ssi/esp32s3_gpspi.c b/hw/ssi/esp32s3_gpspi.c
+index c26320b..6975dad 100644
+--- a/hw/ssi/esp32s3_gpspi.c
++++ b/hw/ssi/esp32s3_gpspi.c
+@@ -31,6 +31,7 @@
+ #define ESP32S3_GPSPI_BUF_WORDS  16          /* W0..W15 */
+ #define ESP32S3_GPSPI_REG_SIZE   0x1000
+ 
++REG32(S3SPI_CLK_GATE, 0xE8)
+ REG32(S3SPI_CMD,   0x00)
+     FIELD(S3SPI_CMD, USR, 24, 1)             /* start user-defined transaction */
+ REG32(S3SPI_ADDR,  0x04)
+@@ -62,6 +63,7 @@ typedef struct Esp32s3GpspiState {
+     uint32_t addr_reg;
+     uint32_t ctrl_reg;
+     uint32_t clock_reg;
++    uint32_t clock_gate_reg;
+     uint32_t user_reg;
+     uint32_t user1_reg;
+     uint32_t user2_reg;
+@@ -163,6 +165,7 @@ static uint64_t esp32s3_gpspi_read(void *opaque, hwaddr addr, unsigned int size)
+     case A_S3SPI_ADDR:     return s->addr_reg;
+     case A_S3SPI_CTRL:     return s->ctrl_reg;
+     case A_S3SPI_CLOCK:    return s->clock_reg;
++    case A_S3SPI_CLK_GATE: return s->clock_gate_reg;
+     case A_S3SPI_USER:     return s->user_reg;
+     case A_S3SPI_USER1:    return s->user1_reg;
+     case A_S3SPI_USER2:    return s->user2_reg;
+@@ -188,6 +191,7 @@ static void esp32s3_gpspi_write(void *opaque, hwaddr addr,
+     case A_S3SPI_ADDR:     s->addr_reg = value; break;
+     case A_S3SPI_CTRL:     s->ctrl_reg = value; break;
+     case A_S3SPI_CLOCK:    s->clock_reg = value; break;
++    case A_S3SPI_CLK_GATE: s->clock_gate_reg = value; break;
+     case A_S3SPI_USER:     s->user_reg = value; break;
+     case A_S3SPI_USER1:    s->user1_reg = value; break;
+     case A_S3SPI_USER2:    s->user2_reg = value; break;
+diff --git a/hw/ssi/meson.build b/hw/ssi/meson.build
+index cf5b307..ceae22d 100644
+--- a/hw/ssi/meson.build
++++ b/hw/ssi/meson.build
+@@ -12,8 +12,8 @@ system_ss.add(when: 'CONFIG_XILINX_SPIPS', if_true: files('xilinx_spips.c'))
+ system_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal-ospi.c'))
+ system_ss.add(when: 'CONFIG_IMX', if_true: files('imx_spi.c'))
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_spi.c','esp32_rmt.c','picsimlab_spi.c'))
+-system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp32c3_spi.c'))
+-system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp32c6_spi.c','esp32c6_gpspi.c','esp32s3_gpspi.c','picsimlab_spi.c'))
++system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp32c3_spi.c','esp32c6_gpspi.c','esp32s3_gpspi.c','picsimlab_spi.c'))
++system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp32c6_spi.c'))
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32s3_spi.c','esp32s3_gpspi.c'))
+ system_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_spi_host.c'))
+ system_ss.add(when: 'CONFIG_BCM2835_SPI', if_true: files('bcm2835_spi.c'))
+diff --git a/include/hw/dma/esp32c6_gdma.h b/include/hw/dma/esp32c6_gdma.h
+index 0461e98..e308b78 100644
+--- a/include/hw/dma/esp32c6_gdma.h
++++ b/include/hw/dma/esp32c6_gdma.h
+@@ -9,19 +9,20 @@
+  */
+ #pragma once
+ 
+-#include "hw/dma/esp32c3_gdma.h"
++#include "hw/dma/esp_gdma.h"
+ 
+ #define TYPE_ESP32C6_GDMA "esp32c6.gdma"
+ #define ESP32C6_GDMA(obj)           OBJECT_CHECK(ESP32C6GdmaState, (obj), TYPE_ESP32C6_GDMA)
+ #define ESP32C6_GDMA_GET_CLASS(obj) OBJECT_GET_CLASS(ESP32C6GdmaClass, obj, TYPE_ESP32C6_GDMA)
+ #define ESP32C6_GDMA_CLASS(klass)   OBJECT_CLASS_CHECK(ESP32C6GdmaClass, klass, TYPE_ESP32C6_GDMA)
+ 
+-#define ESP32C6_GDMA_CHANNEL_COUNT  ESP32C3_GDMA_CHANNEL_COUNT
++#define ESP32C6_GDMA_CHANNEL_COUNT  3
+ 
+ typedef struct ESP32C6GdmaState {
+-    ESP32C3GdmaState parent;
++    ESPGdmaState parent;
++    MemoryRegion iomem;
+ } ESP32C6GdmaState;
+ 
+ typedef struct ESP32C6GdmaClass {
+-    ESP32C3GdmaClass parent_class;
++    ESPGdmaClass parent_class;
+ } ESP32C6GdmaClass;
+diff --git a/include/hw/riscv/esp_picsimlab.h b/include/hw/riscv/esp_picsimlab.h
+index 68107c0..0bc382b 100644
+--- a/include/hw/riscv/esp_picsimlab.h
++++ b/include/hw/riscv/esp_picsimlab.h
+@@ -47,3 +47,6 @@ void esp_picsimlab_set_machine_ops(const EspPicsimlabMachineOps *ops);
+ 
+ /* The host's pinmap (pinmap[0] = count, pinmap[i] = GPIO of host pin i), or NULL */
+ const short int *esp_picsimlab_pinmap(void);
++
++/* C3 GP-SPI2 pads whose waveforms the host relays to same-board peers. */
++void qemu_picsimlab_set_spi_waveform_pads(uint32_t mask);
+diff --git a/include/hw/ssi/esp32c6_gpspi.h b/include/hw/ssi/esp32c6_gpspi.h
+index 8b3948c..4860a63 100644
+--- a/include/hw/ssi/esp32c6_gpspi.h
++++ b/include/hw/ssi/esp32c6_gpspi.h
+@@ -11,9 +11,10 @@
+ 
+ #include "hw/sysbus.h"
+ #include "qemu/timer.h"
+-#include "hw/misc/esp32c6_pcr.h"
+ #include "hw/dma/esp_gdma.h"
+ 
++#define TYPE_ESP32C3_GPSPI "ssi.esp32c3.gpspi"
++
+ #define TYPE_ESP32C6_GPSPI "ssi.esp32c6.gpspi"
+ #define ESP32C6_GPSPI(obj) OBJECT_CHECK(Esp32C6GpspiState, (obj), TYPE_ESP32C6_GPSPI)
+ 
+@@ -41,14 +42,17 @@ typedef struct Esp32C6GpspiState {
+     uint32_t user;
+     uint32_t misc;
+ 
+-    /* Set by the machine: the PCR (PCR_SPI2_CLKM_CONF, the function clock
+-     * the CLOCK divider divides; NULL = 40 MHz), the GDMA (peripheral
+-     * SPI2) and where SCLK / CS0 (signals 63 / 68) go on the pads */
+-    ESP32C6PcrState *pcr;
++    /* The C6 machine supplies the PCR function-clock callback. The C3
++     * subtype instead reads CLK_GATE.MST_CLK_SEL (XTAL40 / PLL80).
++     * Both variants share GPIO signals 63 (SCLK) and 68 (CS0). */
++    uint32_t (*clock_hz)(void *opaque);
++    void *clock_opaque;
++    bool c3_variant;
+     ESPGdmaState *gdma;
+     void (*pad_out)(void *opaque, int sig, int level);
+     /* Captures use the physical edge deadline, not a late vCPU dispatch. */
+     void (*pad_out_at)(void *opaque, int sig, int level, int64_t ns);
++    bool (*pad_routed)(void *opaque, int sig); /* any enabled output pad? */
+     bool (*pad_wanted)(void *opaque, int sig);  /* anything looking at sig? */
+     void *pad_opaque;
+ 
+@@ -63,7 +67,7 @@ typedef struct Esp32C6GpspiState {
+     int64_t sclk_active_ps, sclk_idle_ps;
+     int64_t sclk_phase_ps;
+     int64_t sclk_next;
+-    bool cs0_low;
++    uint8_t cs_active_mask;
+ } Esp32C6GpspiState;
+ 
+ /* The SPI bus the transfers go out on ("spi" of the S3 device) */
+@@ -71,3 +75,6 @@ static inline SSIBus *esp32c6_gpspi_bus(Esp32C6GpspiState *s)
+ {
+     return (SSIBus *) qdev_get_child_bus(s->gpspi, "spi");
+ }
++
++/* Restore the current peripheral levels after GPIO routing/direction changes. */
++void esp32c6_gpspi_pad_resync(Esp32C6GpspiState *s);

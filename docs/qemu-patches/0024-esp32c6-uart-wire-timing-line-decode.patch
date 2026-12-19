@@ -1,0 +1,633 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 49cc752c42b8c79152d180225d1ba965a0b3cee2 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <velxio@localhost>
+Date: Fri, 13 Nov 2026 02:52:10 +0000
+Subject: [PATCH 24/33] esp32c6: UART frames at the wire rate, TX_DONE / break, RX
+ decoded from the line
+
+From the real XIAO ESP32-C6 measurements (characterise/uart):
+
+ - TX at the wire rate. The ESP32 layer handed every byte written to the TX
+   FIFO to the host at once: 100 bytes at 9600 baud were received 45 us
+   after Serial1.write() instead of 104 ms, TXFIFO_CNT never rose, and
+   uart_wait_tx_done() / a break never waited. The C6 layer now shifts the
+   FIFO out one frame at a time in virtual time (start, data, parity and
+   stop bits at the divider's bit time on the PCR clock): a byte leaves the
+   FIFO when its frame starts and reaches the host (chardev,
+   picsimlab_uart_tx_event) when its stop bit ends. FSM_STATUS.ST_UTX_OUT
+   reads busy until the line is idle; TX_DONE rises then and stays until
+   INT_CLR.
+ - Break: CONF0.TXD_BRK sends TXBRK_CONF.TX_BRK_NUM bit times of 0 after
+   the data (TX_BRK_DONE), then IDLE_CONF.TX_IDLE_NUM idle bits
+   (TX_BRK_IDLE_DONE). uart_write_bytes_with_break() used to hang.
+ - Receive from a same-board net. When the host relays the byte a C6 UART is
+   putting on the line (qemu_picsimlab_uart_receive from inside
+   picsimlab_uart_tx_event, as the Velxio worker does for a jumper), the
+   receiving UART decodes the frame's waveform at its own bit time and
+   format: a parity mismatch raises PARITY_ERR, a break arrives as 0x00 with
+   BRK_DET, a stop bit read as 0 raises FRM_ERR, and a baud mismatch gives
+   garbage bytes. A full RX FIFO raises RXFIFO_OVF. Other host input is
+   received as before.
+ - The shared ESP32 UART gains tx_done_latch (default off: every other UART
+   keeps "TX_DONE raw = the TX FIFO is not empty"); the C6 sets it.
+
+Measured (uart-c6.bin through the worker, D6-D7 jumper; board in brackets):
+115200 8N1 100 bytes all readable at 8803 us (8809), 9600 8N1 104197 us
+(104171-104243), 2 M 540 us (558); available() of 1 / 10 / 100 bytes at
+188 / 967 / 8784 us (198 / 962 / 8782), setRxFIFOFull(1) 99 / 100 / 101
+(120 / 100 / 100); break "AB" + 'C': 41 42 00 43 with one BREAK error
+(same); 8O1 -> 8E1: 16 bytes unchanged, 16 parity errors (same); 115200 ->
+57600: 8 garbage bytes, no error events (same count; the bytes differ, as
+every sample falls on a TX bit edge there).
+---
+ hw/char/esp32_uart.c           |   3 +-
+ hw/char/esp32c6_uart.c         | 399 ++++++++++++++++++++++++++++++++-
+ hw/riscv/esp32c6_picsimlab.c   |   5 +
+ include/hw/char/esp32_uart.h   |   7 +
+ include/hw/char/esp32c6_uart.h |  43 ++++
+ 5 files changed, 455 insertions(+), 2 deletions(-)
+
+diff --git a/hw/char/esp32_uart.c b/hw/char/esp32_uart.c
+index 5373907..6b52a5b 100644
+--- a/hw/char/esp32_uart.c
++++ b/hw/char/esp32_uart.c
+@@ -37,7 +37,8 @@ void esp32_uart_update_irq(ESP32UARTState *s)
+ 
+     uint32_t tx_empty_raw = (fifo8_num_used(&s->tx_fifo) <= s->tx_empty_threshold);
+     uint32_t rx_full_raw = (fifo8_num_used(&s->rx_fifo) >= s->rx_full_threshold);
+-    uint32_t tx_done_raw = (fifo8_num_used(&s->tx_fifo) != 0);
++    uint32_t tx_done_raw = s->tx_done_latch ? (s->tx_done ? 1 : 0)
++                                            : (fifo8_num_used(&s->tx_fifo) != 0);
+     uint32_t rxfifo_tout_raw = (s->rxfifo_tout) ? 1 : 0;
+ 
+     uint32_t int_raw = s->reg[R_UART_INT_RAW];
+diff --git a/hw/char/esp32c6_uart.c b/hw/char/esp32c6_uart.c
+index e9d4da4..7cbf44d 100644
+--- a/hw/char/esp32c6_uart.c
++++ b/hw/char/esp32c6_uart.c
+@@ -10,8 +10,340 @@
+ #include "qemu/osdep.h"
+ #include "qemu/module.h"
+ #include "qemu/fifo8.h"
++#include "qemu/timer.h"
++#include "qemu/host-utils.h"
++#include "qemu/error-report.h"
++#include "hw/core/cpu.h"
++#include "sysemu/cpu-timers.h"
++#include "chardev/char-fe.h"
+ #include "hw/char/esp32c6_uart.h"
+ 
++/* INT_RAW bits the C6 layer latches (cleared by INT_CLR) */
++#define C6_INT_PARITY_ERR       (1u << 2)
++#define C6_INT_FRM_ERR          (1u << 3)
++#define C6_INT_RXFIFO_OVF       (1u << 4)
++#define C6_INT_BRK_DET          (1u << 7)
++#define C6_INT_TX_BRK_DONE      (1u << 12)
++#define C6_INT_TX_BRK_IDLE_DONE (1u << 13)
++#define C6_INT_TX_DONE          (1u << 14)
++#define C6_INT_LATCHED  (C6_INT_PARITY_ERR | C6_INT_FRM_ERR | C6_INT_RXFIFO_OVF | \
++                         C6_INT_BRK_DET | C6_INT_TX_BRK_DONE | C6_INT_TX_BRK_IDLE_DONE)
++
++#define C6_CONF0_TXD_BRK        (1u << 6)
++
++extern void (*picsimlab_uart_tx_event)(const uint8_t id, const uint8_t val);
++void uart_receive(void *opaque, const uint8_t *buf, int size);
++
++/*
++ * Wire timing (Velxio local patch). The ESP32 layer hands every byte written
++ * to the TX FIFO to the host at once, so a 100-byte write at 9600 baud was
++ * "on the wire" in microseconds instead of 104 ms, TXFIFO_CNT never rose and
++ * the driver's TX-empty / TX-done waits never waited. The C6 layer shifts the
++ * FIFO out one frame (start, data, parity, stop bits at the configured baud)
++ * at a time in virtual time: a byte leaves the FIFO when its frame starts and
++ * reaches the host (chardev, picsimlab_uart_tx_event) when its stop bit ends;
++ * TX_DONE rises when the last frame has left the line and ST_UTX_OUT reads
++ * busy until then. CONF0.TXD_BRK sends a break of TXBRK_CONF bit times after
++ * the data (TX_BRK_DONE), then TX_IDLE_NUM idle bits (TX_BRK_IDLE_DONE).
++ *
++ * A receiver fed by a same-board net (the host relays the byte from inside
++ * picsimlab_uart_tx_event) decodes the frame's waveform at its own baud rate
++ * and format, so a parity mismatch raises PARITY_ERR, a break arrives as 0x00
++ * with BRK_DET, and a baud mismatch gives the garbage the chip receives.
++ */
++
++typedef struct C6UartFmt {
++    int dbits;
++    bool pen;
++    bool podd;
++    int stop_half;      /* stop length in half bits: 2, 3 or 4 */
++} C6UartFmt;
++
++static void c6_fmt(ESP32UARTState *s, C6UartFmt *f)
++{
++    uint32_t c = s->reg[ESP32C6_UART_CONF0_SYNC / 4];
++    int sb = (c >> 4) & 3;
++
++    f->dbits = 5 + ((c >> 2) & 3);
++    f->pen = (c >> 1) & 1;
++    f->podd = c & 1;
++    f->stop_half = sb == 2 ? 3 : (sb == 3 ? 4 : 2);
++}
++
++/* One bit time in ps, from the divider and the PCR clock (the baud the guest
++ * reads back is the rounded rate of the same divider) */
++static int64_t c6_bit_ps(ESP32C6UARTState *c6)
++{
++    ESP32UARTState *s = ESP32_UART(c6);
++    uint32_t clkdiv = s->reg[A_ESP32C3_UART_CLKDIV / 4];
++    uint64_t div16 = ((uint64_t) FIELD_EX32(clkdiv, ESP32C3_UART_CLKDIV, CLKDIV) << 4) +
++                     FIELD_EX32(clkdiv, ESP32C3_UART_CLKDIV, CLKDIV_FRAG);
++    uint64_t sclk = c6->pcr ? esp32c6_pcr_get_clock_hz(c6->pcr, c6->pcr_clk) : 80000000;
++
++    if (div16 && sclk) {
++        return (int64_t) (div16 * 1000000000000ULL / (sclk * 16));
++    }
++    return 1000000000000LL / (s->baud_rate ? s->baud_rate : 115200);
++}
++
++static int64_t c6_now_ps(void)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) * 1000;
++}
++
++/* The frame being relayed while picsimlab_uart_tx_event runs */
++static struct {
++    ESP32C6UARTState *src;
++    uint8_t byte;
++    int n;
++    ESP32C6UARTRun run[16];
++} c6_line;
++
++static void c6_line_add(int64_t t0, int64_t t1, uint8_t level)
++{
++    if (c6_line.n && c6_line.run[c6_line.n - 1].level == level) {
++        c6_line.run[c6_line.n - 1].t1 = t1;
++    } else if (c6_line.n < ARRAY_SIZE(c6_line.run)) {
++        c6_line.run[c6_line.n++] = (ESP32C6UARTRun) { t0, t1, level };
++    }
++}
++
++static void c6_tx_arm(ESP32C6UARTState *c6)
++{
++    timer_mod_ns(&c6->tx_timer, (c6->tx_end_ps + 999) / 1000);
++    /* Under -icount a deadline set from a guest write is only seen when the
++     * vCPU recomputes its budget: leave the execution loop */
++    if (current_cpu && icount_enabled()) {
++        cpu_exit(current_cpu);
++    }
++}
++
++/* The line is free from start_ps: start the next frame, a pending break, or
++ * go idle (TX_DONE) */
++static void c6_tx_next(ESP32C6UARTState *c6, int64_t start_ps)
++{
++    ESP32UARTState *s = ESP32_UART(c6);
++    int64_t bit = c6_bit_ps(c6);
++
++    if (fifo8_num_used(&s->tx_fifo) > 0) {
++        C6UartFmt f;
++        c6_fmt(s, &f);
++        c6->tx_cur = fifo8_pop(&s->tx_fifo);
++        c6->tx_cur_break = false;
++        c6->tx_busy = true;
++        c6->tx_start_ps = start_ps;
++        c6->tx_end_ps = start_ps + (2 * (1 + f.dbits + f.pen) + f.stop_half) * bit / 2;
++        c6_tx_arm(c6);
++    } else if (c6->brk_armed && (s->reg[ESP32C6_UART_CONF0_SYNC / 4] & C6_CONF0_TXD_BRK)) {
++        c6->brk_armed = false;
++        c6->tx_cur_break = true;
++        c6->tx_busy = true;
++        c6->tx_start_ps = start_ps;
++        c6->tx_end_ps = start_ps + (s->reg[ESP32C6_UART_TXBRK_CONF / 4] & 0xFF) * bit;
++        c6_tx_arm(c6);
++    } else {
++        c6->tx_busy = false;
++        s->tx_done = true;
++    }
++    esp32_uart_update_irq(s);
++}
++
++static void c6_tx_emit(ESP32C6UARTState *c6, bool is_break)
++{
++    ESP32UARTState *s = ESP32_UART(c6);
++    C6UartFmt f;
++    int64_t bit = c6_bit_ps(c6);
++    int64_t t = c6->tx_start_ps;
++    uint8_t b = is_break ? 0 : c6->tx_cur;
++
++    c6_fmt(s, &f);
++    c6_line.n = 0;
++    if (is_break) {
++        c6_line_add(t, c6->tx_end_ps, 0);
++    } else {
++        c6_line_add(t, t + bit, 0);
++        t += bit;
++        for (int i = 0; i < f.dbits; i++, t += bit) {
++            c6_line_add(t, t + bit, (b >> i) & 1);
++        }
++        if (f.pen) {
++            c6_line_add(t, t + bit, (ctpop32(b & ((1u << f.dbits) - 1)) & 1) ^ f.podd);
++            t += bit;
++        }
++        c6_line_add(t, c6->tx_end_ps, 1);
++        if (qemu_chr_fe_backend_open(&s->chr)) {
++            qemu_chr_fe_write(&s->chr, &b, 1);
++        }
++    }
++    c6_line.src = c6;
++    c6_line.byte = b;
++    picsimlab_uart_tx_event(s->id, b);
++    c6_line.src = NULL;
++}
++
++static void c6_tx_timer_cb(void *opaque)
++{
++    ESP32C6UARTState *c6 = ESP32C6_UART(opaque);
++    ESP32UARTState *s = ESP32_UART(c6);
++    int64_t end = c6->tx_end_ps;
++
++    if (c6->tx_cur_break) {
++        c6->tx_cur_break = false;
++        c6_tx_emit(c6, true);
++        s->reg[R_UART_INT_RAW] |= C6_INT_TX_BRK_DONE;
++        c6->tx_brk_idle = true;
++        c6->tx_start_ps = end;
++        c6->tx_end_ps = end + ((s->reg[ESP32C6_UART_IDLE_CONF / 4] >> 10) & 0x3FF) * c6_bit_ps(c6);
++        esp32_uart_update_irq(s);
++        c6_tx_arm(c6);
++        return;
++    }
++    if (c6->tx_brk_idle) {
++        c6->tx_brk_idle = false;
++        s->reg[R_UART_INT_RAW] |= C6_INT_TX_BRK_IDLE_DONE;
++    } else {
++        c6_tx_emit(c6, false);
++    }
++    c6_tx_next(c6, end);
++}
++
++/* ---- RX line decoder ---- */
++
++static int c6_level_at(ESP32C6UARTState *c6, int64_t x)
++{
++    for (int i = 0; i < c6->nruns; i++) {
++        if (c6->runs[i].t0 <= x && x < c6->runs[i].t1) {
++            return c6->runs[i].level;
++        }
++    }
++    return 1;   /* idle line */
++}
++
++static void c6_rx_push(ESP32C6UARTState *c6, uint8_t v, uint32_t err)
++{
++    ESP32UARTState *s = ESP32_UART(c6);
++
++    s->reg[R_UART_INT_RAW] |= err;
++    if (fifo8_num_free(&s->rx_fifo) == 0) {
++        s->reg[R_UART_INT_RAW] |= C6_INT_RXFIFO_OVF;
++        esp32_uart_update_irq(s);
++        return;
++    }
++    uart_receive(s, &v, 1);
++}
++
++static void c6_rx_decode(ESP32C6UARTState *c6)
++{
++    ESP32UARTState *s = ESP32_UART(c6);
++
++    for (;;) {
++        int64_t ts = -1;
++        for (int i = 0; i < c6->nruns; i++) {
++            if (c6->runs[i].level == 0 && c6->runs[i].t0 >= c6->search_ps) {
++                ts = c6->runs[i].t0;
++                break;
++            }
++        }
++        if (ts < 0) {
++            break;
++        }
++        C6UartFmt f;
++        c6_fmt(s, &f);
++        int64_t bit = c6_bit_ps(c6);
++        int nbits = 1 + f.dbits + f.pen + 1;
++        int64_t last = ts + (nbits - 1) * bit + bit / 2;
++        if (last > c6->horizon_ps) {
++            /* Wait for the rest of the line: the next relayed frame, or a
++             * frame's length past the last sample (any frame that started
++             * by then has been relayed, so the line was idle) */
++            timer_mod_ns(&c6->rx_timer, (last + c6->max_frame_ps) / 1000 + 1);
++            break;
++        }
++        if (c6_level_at(c6, ts + bit / 2)) {
++            c6->search_ps = ts + 1;     /* a glitch, not a start bit */
++            continue;
++        }
++        uint8_t v = 0;
++        for (int i = 0; i < f.dbits; i++) {
++            v |= c6_level_at(c6, ts + (1 + i) * bit + bit / 2) << i;
++        }
++        uint32_t err = 0;
++        bool par_ok = true;
++        int par = 0;
++        if (f.pen) {
++            par = c6_level_at(c6, ts + (1 + f.dbits) * bit + bit / 2);
++            par_ok = par == ((ctpop32(v) & 1) ^ f.podd);
++        }
++        int stop = c6_level_at(c6, last);
++        if (!stop && v == 0 && par == 0) {
++            err |= C6_INT_BRK_DET;
++        } else {
++            if (!stop) {
++                err |= C6_INT_FRM_ERR;
++            }
++            if (!par_ok) {
++                err |= C6_INT_PARITY_ERR;
++            }
++        }
++        c6->search_ps = last;
++        c6_rx_push(c6, v, err);
++    }
++    /* Drop what the decoder will not look at again */
++    int keep = 0;
++    for (int i = 0; i < c6->nruns; i++) {
++        if (c6->runs[i].t1 > c6->search_ps) {
++            c6->runs[keep++] = c6->runs[i];
++        }
++    }
++    c6->nruns = keep;
++}
++
++static void c6_rx_timer_cb(void *opaque)
++{
++    ESP32C6UARTState *c6 = ESP32C6_UART(opaque);
++    int64_t known = c6_now_ps() - c6->max_frame_ps;
++
++    if (known > c6->horizon_ps) {
++        c6->horizon_ps = known;
++    }
++    c6_rx_decode(c6);
++}
++
++bool esp32c6_uart_line_relay(ESP32C6UARTState *rx, uint8_t byte)
++{
++    if (!c6_line.src || byte != c6_line.byte || !c6_line.n) {
++        return false;
++    }
++    for (int i = 0; i < c6_line.n; i++) {
++        ESP32C6UARTRun r = c6_line.run[i];
++        if (r.t0 < rx->horizon_ps) {
++            r.t0 = rx->horizon_ps;      /* never rewrite the known line */
++        }
++        if (r.t1 <= r.t0) {
++            continue;
++        }
++        if (rx->nruns && rx->runs[rx->nruns - 1].t1 == r.t0 &&
++            rx->runs[rx->nruns - 1].level == r.level) {
++            rx->runs[rx->nruns - 1].t1 = r.t1;
++            continue;
++        }
++        if (rx->nruns == ESP32C6_UART_LINE_RUNS) {
++            memmove(&rx->runs[0], &rx->runs[1], sizeof(rx->runs[0]) * (rx->nruns - 1));
++            rx->nruns--;
++        }
++        rx->runs[rx->nruns++] = r;
++    }
++    int64_t t0 = c6_line.run[0].t0, t1 = c6_line.run[c6_line.n - 1].t1;
++    if (t1 - t0 > rx->max_frame_ps) {
++        rx->max_frame_ps = t1 - t0;
++    }
++    if (t1 > rx->horizon_ps) {
++        rx->horizon_ps = t1;
++    }
++    c6_rx_decode(rx);
++    return true;
++}
++
+ /*
+  * The C6 moved fields the C3 layer decodes by the C3 layout: CONF1 holds
+  * only the two FIFO thresholds (8 bits each), the RX timeout enable and
+@@ -43,12 +375,34 @@ void esp32c6_uart_clock_changed(ESP32C6UARTState *c6)
+ static void esp32c6_uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
+ {
+     ESP32C6UARTClass *class = ESP32C6_UART_GET_CLASS(opaque);
++    ESP32C6UARTState *c6 = ESP32C6_UART(opaque);
+     ESP32C3UARTState *c3 = ESP32C3_UART(opaque);
+     ESP32UARTState *s = ESP32_UART(opaque);
+     uint32_t v = value;
+ 
+     switch (addr) {
+-    case ESP32C6_UART_CONF0_SYNC:
++    case ESP32C6_UART_FIFO:
++        if (fifo8_num_free(&s->tx_fifo) == 0) {
++            error_report("esp_uart: write to UART FIFO while it is full");
++            return;
++        }
++        fifo8_push(&s->tx_fifo, (uint8_t) v);
++        s->tx_done = false;
++        if (!c6->tx_busy) {
++            c6_tx_next(c6, c6_now_ps());
++        } else {
++            esp32_uart_update_irq(s);
++        }
++        return;
++    case ESP32C6_UART_INT_CLR:
++        s->reg[R_UART_INT_RAW] &= ~(v & C6_INT_LATCHED);
++        if (v & C6_INT_TX_DONE) {
++            s->tx_done = false;
++        }
++        class->c3_uart_write(opaque, addr, v, size);
++        return;
++    case ESP32C6_UART_CONF0_SYNC: {
++        bool brk_was = s->reg[addr / 4] & C6_CONF0_TXD_BRK;
+         if (v & (1u << 22)) {
+             fifo8_reset(&s->rx_fifo);
+             s->rxfifo_tout = false;
+@@ -57,8 +411,18 @@ static void esp32c6_uart_write(void *opaque, hwaddr addr, uint64_t value, unsign
+             fifo8_reset(&s->tx_fifo);
+         }
+         class->c3_uart_write(opaque, addr, v, size);
++        if ((v & C6_CONF0_TXD_BRK) && !brk_was) {
++            c6->brk_armed = true;
++            s->tx_done = false;
++            if (!c6->tx_busy) {
++                c6_tx_next(c6, c6_now_ps());
++            }
++        } else if (!(v & C6_CONF0_TXD_BRK)) {
++            c6->brk_armed = false;
++        }
+         esp32_uart_update_irq(s);
+         return;
++    }
+     case ESP32C6_UART_CONF1:
+         c3->conf1 = v;      /* the C3 layer reads CONF1 back from here */
+         s->reg[addr / 4] = v;
+@@ -95,19 +459,52 @@ static uint64_t esp32c6_uart_read(void *opaque, hwaddr addr, unsigned int size)
+     case ESP32C6_UART_MEM_CONF:
+     case ESP32C6_UART_TOUT_CONF_SYNC:
+         return s->reg[addr / 4];
++    case ESP32C6_UART_FSM_STATUS:
++        /* ST_UTX_OUT: the transmitter is busy while a frame is on the line */
++        return ESP32C6_UART(opaque)->tx_busy ? (1u << 4) : 0;
+     default:
+         return class->c3_uart_read(opaque, addr, size);
+     }
+ }
+ 
++static void esp32c6_uart_reset_hold(Object *obj, ResetType type)
++{
++    ESP32C6UARTClass *k = ESP32C6_UART_GET_CLASS(obj);
++    ESP32C6UARTState *c6 = ESP32C6_UART(obj);
++    ESP32UARTState *s = ESP32_UART(obj);
++
++    if (k->parent_phases.hold) {
++        k->parent_phases.hold(obj, type);
++    }
++    timer_del(&c6->tx_timer);
++    timer_del(&c6->rx_timer);
++    c6->tx_busy = false;
++    c6->tx_cur_break = false;
++    c6->tx_brk_idle = false;
++    c6->brk_armed = false;
++    c6->nruns = 0;
++    c6->horizon_ps = 0;
++    c6->search_ps = 0;
++    s->tx_done = false;
++}
++
+ static void esp32c6_uart_init(Object *obj)
+ {
++    ESP32C6UARTState *c6 = ESP32C6_UART(obj);
++
++    ESP32_UART(obj)->tx_done_latch = true;
++    timer_init_ns(&c6->tx_timer, QEMU_CLOCK_VIRTUAL, c6_tx_timer_cb, c6);
++    timer_init_ns(&c6->rx_timer, QEMU_CLOCK_VIRTUAL, c6_rx_timer_cb, c6);
+ }
+ 
+ static void esp32c6_uart_class_init(ObjectClass *klass, void *data)
+ {
+     ESP32UARTClass *esp32 = ESP32_UART_CLASS(klass);
+     ESP32C6UARTClass *c6 = ESP32C6_UART_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    resettable_class_set_parent_phases(rc, NULL, esp32c6_uart_reset_hold, NULL,
++                                       &c6->parent_phases);
+ 
+     ESP32C3_UART_CLASS(klass)->rxd_cnt_reg = ESP32C6_UART_RXD_CNT_REG;
+     c6->c3_uart_write = esp32->uart_write;
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index a43f418..6eaba89 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -266,6 +266,11 @@ static void c6_uart_receive(int id, const uint8_t *buf, int size)
+     if (id == PICSIMLAB_UART_ID_USB_SERIAL_JTAG) {
+         esp32c6_jtag_receive(&c6_s->jtag, buf, size);
+     } else if (id >= 0 && id < ESP32C6_UART_COUNT) {
++        /* A byte relayed from a C6 UART's TX (same-board net, from inside
++         * picsimlab_uart_tx_event) is decoded from its waveform */
++        if (size == 1 && esp32c6_uart_line_relay(&c6_s->uart[id], buf[0])) {
++            return;
++        }
+         uart_receive((void *) &c6_s->uart[id], buf, size);
+     }
+ }
+diff --git a/include/hw/char/esp32_uart.h b/include/hw/char/esp32_uart.h
+index 1864037..b6ba0bc 100644
+--- a/include/hw/char/esp32_uart.h
++++ b/include/hw/char/esp32_uart.h
+@@ -129,6 +129,13 @@ typedef struct ESPUARTState {
+     /* Threshold, in bytes, for a full RX FIFO and an empty TX FIFO respectively */
+     uint32_t tx_empty_threshold;
+     uint32_t rx_full_threshold;
++    /* A child that shifts the TX FIFO out at the wire rate sets tx_done_latch:
++     * TX_DONE's raw bit is then tx_done (set by the child when the last frame
++     * has left the line, cleared by INT_CLR), not "the TX FIFO is not empty".
++     * Off by default: every other UART keeps the old behaviour.
++     * (Velxio local patch) */
++    bool tx_done_latch;
++    bool tx_done;
+ } ESP32UARTState;
+ 
+ typedef struct ESPUARTClass {
+diff --git a/include/hw/char/esp32c6_uart.h b/include/hw/char/esp32c6_uart.h
+index 388f4e2..ad80d01 100644
+--- a/include/hw/char/esp32c6_uart.h
++++ b/include/hw/char/esp32c6_uart.h
+@@ -17,19 +17,57 @@
+ #define ESP32C6_UART_GET_CLASS(obj) OBJECT_GET_CLASS(ESP32C6UARTClass, obj, TYPE_ESP32C6_UART)
+ #define ESP32C6_UART_CLASS(klass)   OBJECT_CLASS_CHECK(ESP32C6UARTClass, klass, TYPE_ESP32C6_UART)
+ 
++/* A stretch of the RX line at one level, in picoseconds of virtual time */
++typedef struct ESP32C6UARTRun {
++    int64_t t0, t1;
++    uint8_t level;
++} ESP32C6UARTRun;
++
++#define ESP32C6_UART_LINE_RUNS 96
++
+ typedef struct ESP32C6UARTState {
+     ESP32C3UARTState parent;
+     /* The PCR and this UART's clock in it (PCR_UARTn_SCLK_CONF: source and
+      * divider), for the baud rate. NULL: an 80 MHz source, as before. */
+     ESP32C6PcrState *pcr;
+     Esp32c6PcrClock pcr_clk;
++
++    /* TX at the wire rate: the frame (or break, or the idle after a break)
++     * on the line ends at tx_end_ps */
++    QEMUTimer tx_timer;
++    bool tx_busy;
++    bool tx_cur_break;
++    bool tx_brk_idle;
++    bool brk_armed;         /* CONF0.TXD_BRK rose, the break is not sent yet */
++    uint8_t tx_cur;
++    int64_t tx_start_ps;
++    int64_t tx_end_ps;
++
++    /* RX line from same-board UART TX frames (esp32c6_uart_line_relay):
++     * the levels up to horizon_ps are known, the decoder looks for the next
++     * start bit from search_ps */
++    ESP32C6UARTRun runs[ESP32C6_UART_LINE_RUNS];
++    int nruns;
++    int64_t horizon_ps;
++    int64_t search_ps;
++    int64_t max_frame_ps;
++    QEMUTimer rx_timer;
+ } ESP32C6UARTState;
+ 
++/* Called from qemu_picsimlab_uart_receive for one byte: when it is the byte a
++ * C6 UART is putting on the line right now (the host relays a same-board
++ * UART TX -> RX net from inside picsimlab_uart_tx_event), the receiver
++ * decodes that frame's waveform with its own baud rate and format (parity
++ * and framing errors, break, a baud mismatch's garbage) and true is
++ * returned; otherwise false and the byte is received as-is. BQL held. */
++bool esp32c6_uart_line_relay(ESP32C6UARTState *rx, uint8_t byte);
++
+ /* Recompute the baud rate (CLKDIV or the PCR clock changed) */
+ void esp32c6_uart_clock_changed(ESP32C6UARTState *s);
+ 
+ typedef struct ESP32C6UARTClass {
+     ESP32C3UARTClass parent_class;
++    ResettablePhases parent_phases;
+     /* The C3 layer's register access, which the C6 one wraps */
+     void (*c3_uart_write)(void *opaque, hwaddr addr, uint64_t value, unsigned int size);
+     uint64_t (*c3_uart_read)(void *opaque, hwaddr addr, unsigned int size);
+@@ -41,3 +79,8 @@ typedef struct ESP32C6UARTClass {
+ #define ESP32C6_UART_CONF1          0x24    /* RXFIFO_FULL_THRHD 7:0, TXFIFO_EMPTY_THRHD 15:8 */
+ #define ESP32C6_UART_MEM_CONF       0x60
+ #define ESP32C6_UART_TOUT_CONF_SYNC 0x64    /* RX_TOUT_EN 0, RX_TOUT_THRHD 11:2 */
++#define ESP32C6_UART_FIFO           0x00
++#define ESP32C6_UART_INT_CLR        0x10
++#define ESP32C6_UART_TXBRK_CONF     0x44    /* TX_BRK_NUM 7:0 */
++#define ESP32C6_UART_IDLE_CONF      0x48    /* TX_IDLE_NUM 19:10 */
++#define ESP32C6_UART_FSM_STATUS     0x70    /* ST_UTX_OUT 7:4 */
+-- 
+2.34.1
+

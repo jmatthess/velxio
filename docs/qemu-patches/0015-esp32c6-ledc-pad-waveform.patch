@@ -1,0 +1,430 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 1e0a69212042cd847d314e8fc5ea1791fc536bca Mon Sep 17 00:00:00 2001
+From: Velxio local patch <>
+Date: Thu, 12 Nov 2026 23:36:34 +0000
+Subject: [PATCH 15/33] hw/misc/esp32c6_ledc: PWM waveform on the pads for the host
+
+New export qemu_picsimlab_set_ledc_waveform_pads(uint32_t mask), bit n =
+GPIOn, default 0. For a pad in the mask whose FUNC_OUT_SEL carries an LEDC
+channel (LEDC_LS_SIG_OUT0-5 = signals 0-5), the C6 LEDC drives the real PWM
+in virtual time and every edge reaches the host through the normal pin-out
+callback, picsimlab_write_pin(pin, level), with the matrix's OUT_INV_SEL
+(bit 8) applied. With the mask 0 nothing changes: the LEDC reports its duty
+only (ledc_duty / get_internals(6)), as before.
+
+The waveform is a QEMU_CLOCK_VIRTUAL timer per channel: high for
+DUTY_R / 2^DUTY_RES of the timer's period from the start of each period,
+period = CLK_DIV / 256 x 2^DUTY_RES / the PCR_LEDC_SCLK_SEL clock. A duty or
+period change is taken at the next period, as on the chip; the edges are
+anchored on the period start, so they do not drift. Duty 0 and full duty, a
+channel with SIG_OUT_EN clear (its idle level), a timer without a clock and
+a timer held in reset (low) give a constant level; a paused timer holds
+the level it has. The machine re-evaluates which channels drive a wanted pad
+when the mask changes and on every FUNC_OUT_SEL write (the GPIO model's
+0x2000 | n sync line), so ledcAttach() after the mask is set is seen.
+
+The mask may be set before the machine starts or at any time after, from
+any host thread (the call takes the BQL unless the caller holds it).
+
+velxio_cap_c6 becomes 3.
+
+The XIAO ESP32-C6 hardware loopback self-test (D2 -> D3 jumper, 1 kHz 10-bit
+duty 256, pulseIn on D3): the real board measures 249-250 us high, 749 us
+low, 1001-1002 Hz, 24.95-25.03 %; with GPIO2 in the mask and the host
+relaying GPIO2's edges to GPIO21 inside the pin-out callback, the emulator
+measures 249 / 749 us, 1002.0 Hz, 24.95 %.
+---
+ hw/misc/esp32c6_ledc.c         | 174 +++++++++++++++++++++++++++++++++
+ hw/riscv/esp32c6_picsimlab.c   |  70 ++++++++++++-
+ include/hw/misc/esp32c6_ledc.h |  27 +++++
+ 3 files changed, 269 insertions(+), 2 deletions(-)
+
+diff --git a/hw/misc/esp32c6_ledc.c b/hw/misc/esp32c6_ledc.c
+index 1e236cd..a627c00 100644
+--- a/hw/misc/esp32c6_ledc.c
++++ b/hw/misc/esp32c6_ledc.c
+@@ -26,6 +26,17 @@
+  * target reached and stops, so ledcFade() and ledc_set_fade_*() end at once
+  * on the target instead of stepping.
+  *
++ * Pad waveform (off unless the machine asks for it, see esp32c6-picsimlab's
++ * qemu_picsimlab_set_ledc_waveform_pads): for a channel that drives a pad
++ * the host wants the waveform on, a QEMU_CLOCK_VIRTUAL timer runs the PWM,
++ * high for DUTY / 2^DUTY_RES of the timer's period from the start of each
++ * period, and every output level change goes to the machine (wave_edge),
++ * which puts it on the pads. A duty or period change takes effect at the
++ * next period, as on the chip. Duty 0 and full duty, a channel with
++ * SIG_OUT_EN clear (its idle level) and a timer without a clock give a
++ * constant level, as does a timer held in reset (low); a paused timer
++ * holds the level it has.
++ *
+  * Copyright (c) 2026 Velxio local patch
+  *
+  * This program is free software; you can redistribute it and/or modify
+@@ -108,6 +119,157 @@ static float esp32c6_ledc_effective_duty(Esp32C6LEDCState *s, int ch)
+     return pct > 100.0 ? 100.0f : (float) pct;
+ }
+ 
++/* ---- pad waveform ---- */
++
++enum { C6LEDC_WAVE_CONST, C6LEDC_WAVE_HOLD, C6LEDC_WAVE_PWM };
++
++/* The channel output now: a constant level, held, or a PWM of high/period ns */
++static int esp32c6_ledc_wave_shape(Esp32C6LEDCState *s, int ch, int *level,
++                                   int64_t *high_ns, int64_t *period_ns)
++{
++    hwaddr base = ch * ESP32C6_LEDC_CH_STRIDE;
++    uint32_t conf0 = ledc_reg(s, base + A_C6LEDC_CH0_CONF0);
++
++    *level = 0;
++    if (!FIELD_EX32(conf0, C6LEDC_CH0_CONF0, SIG_OUT_EN)) {
++        *level = FIELD_EX32(conf0, C6LEDC_CH0_CONF0, IDLE_LV);
++        return C6LEDC_WAVE_CONST;
++    }
++    int t = FIELD_EX32(conf0, C6LEDC_CH0_CONF0, TIMER_SEL);
++    uint32_t tconf = ledc_reg(s, A_C6LEDC_TIMER0_CONF + 8 * t);
++    if (FIELD_EX32(tconf, C6LEDC_TIMER0_CONF, RST)) {
++        return C6LEDC_WAVE_CONST;       /* counter held at 0: low */
++    }
++    if (FIELD_EX32(tconf, C6LEDC_TIMER0_CONF, PAUSE)) {
++        return C6LEDC_WAVE_HOLD;
++    }
++    uint32_t res = FIELD_EX32(tconf, C6LEDC_TIMER0_CONF, DUTY_RES);
++    uint32_t div = FIELD_EX32(tconf, C6LEDC_TIMER0_CONF, CLK_DIV);
++    uint32_t hz = esp32c6_ledc_sclk_hz(s);
++    if (res == 0 || res > 20 || div == 0 || hz == 0) {
++        return C6LEDC_WAVE_CONST;
++    }
++    uint64_t full = 16ull << res;
++    uint64_t duty = s->cur_duty[ch];
++    if (duty == 0) {
++        return C6LEDC_WAVE_CONST;
++    }
++    if (duty >= full) {
++        *level = 1;
++        return C6LEDC_WAVE_CONST;
++    }
++    double period = 1e9 * (div / 256.0) * (double) (1u << res) / hz;
++    *period_ns = MAX((int64_t) (period + 0.5), 2);
++    *high_ns = (int64_t) (period * (double) duty / (double) full + 0.5);
++    *high_ns = MIN(MAX(*high_ns, 1), *period_ns - 1);
++    return C6LEDC_WAVE_PWM;
++}
++
++static void esp32c6_ledc_wave_level(Esp32C6LEDCState *s, int ch, int level)
++{
++    Esp32C6LedcWave *w = &s->wave[ch];
++    if (w->level != level) {
++        w->level = level;
++        s->wave_edge(s->wave_opaque, ch, level);
++    }
++}
++
++static void esp32c6_ledc_wave_start_period(Esp32C6LEDCState *s, int ch,
++                                           int64_t start, int64_t high, int64_t period)
++{
++    Esp32C6LedcWave *w = &s->wave[ch];
++    w->toggling = true;
++    w->high_phase = true;
++    w->period_start_ns = start;
++    w->high_ns = high;
++    w->period_ns = period;
++    esp32c6_ledc_wave_level(s, ch, 1);
++    timer_mod_ns(&w->timer, start + high);
++}
++
++/* Bring channel ch's pad waveform in line with its registers. A running PWM
++ * takes new values at its next period unless `now` is set. */
++static void esp32c6_ledc_wave_eval(Esp32C6LEDCState *s, int ch, bool now)
++{
++    Esp32C6LedcWave *w = &s->wave[ch];
++    int level;
++    int64_t high = 0, period = 0;
++
++    if (!s->wave_edge || !s->wave_wanted || !s->wave_wanted(s->wave_opaque, ch)) {
++        timer_del(&w->timer);
++        w->toggling = false;
++        w->level = -1;
++        return;
++    }
++    switch (esp32c6_ledc_wave_shape(s, ch, &level, &high, &period)) {
++    case C6LEDC_WAVE_HOLD:
++        timer_del(&w->timer);
++        w->toggling = false;
++        break;
++    case C6LEDC_WAVE_CONST:
++        timer_del(&w->timer);
++        w->toggling = false;
++        esp32c6_ledc_wave_level(s, ch, level);
++        break;
++    default:
++        if (w->toggling && !now) {
++            break;
++        }
++        esp32c6_ledc_wave_start_period(s, ch, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
++                                       high, period);
++        break;
++    }
++}
++
++static void esp32c6_ledc_wave_timer(Esp32C6LEDCState *s, int ch)
++{
++    Esp32C6LedcWave *w = &s->wave[ch];
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int level;
++    int64_t high = 0, period = 0;
++
++    if (!w->toggling) {
++        return;
++    }
++    if (w->high_phase) {
++        w->high_phase = false;
++        esp32c6_ledc_wave_level(s, ch, 0);
++        timer_mod_ns(&w->timer, w->period_start_ns + w->period_ns);
++        return;
++    }
++    /* A period ends: the next one takes the current registers */
++    if (!s->wave_wanted(s->wave_opaque, ch) ||
++        esp32c6_ledc_wave_shape(s, ch, &level, &high, &period) != C6LEDC_WAVE_PWM) {
++        w->toggling = false;
++        esp32c6_ledc_wave_eval(s, ch, true);
++        return;
++    }
++    int64_t start = w->period_start_ns + w->period_ns;
++    if (now - start > 16 * period) {
++        start = now;    /* far behind (the clock was stopped): restart from now */
++    }
++    esp32c6_ledc_wave_start_period(s, ch, start, high, period);
++}
++
++static void esp32c6_ledc_wave_cb0(void *o) { esp32c6_ledc_wave_timer(o, 0); }
++static void esp32c6_ledc_wave_cb1(void *o) { esp32c6_ledc_wave_timer(o, 1); }
++static void esp32c6_ledc_wave_cb2(void *o) { esp32c6_ledc_wave_timer(o, 2); }
++static void esp32c6_ledc_wave_cb3(void *o) { esp32c6_ledc_wave_timer(o, 3); }
++static void esp32c6_ledc_wave_cb4(void *o) { esp32c6_ledc_wave_timer(o, 4); }
++static void esp32c6_ledc_wave_cb5(void *o) { esp32c6_ledc_wave_timer(o, 5); }
++static QEMUTimerCB *const esp32c6_ledc_wave_cbs[ESP32C6_LEDC_CHANNEL_CNT] = {
++    esp32c6_ledc_wave_cb0, esp32c6_ledc_wave_cb1, esp32c6_ledc_wave_cb2,
++    esp32c6_ledc_wave_cb3, esp32c6_ledc_wave_cb4, esp32c6_ledc_wave_cb5,
++};
++
++void esp32c6_ledc_wave_update(Esp32C6LEDCState *s)
++{
++    for (int ch = 0; ch < ESP32C6_LEDC_CHANNEL_CNT; ch++) {
++        /* A channel that just became wanted starts at once */
++        esp32c6_ledc_wave_eval(s, ch, !s->wave[ch].toggling);
++    }
++}
++
+ static void esp32c6_ledc_refresh(Esp32C6LEDCState *s)
+ {
+     for (int ch = 0; ch < ESP32C6_LEDC_CHANNEL_CNT; ch++) {
+@@ -117,6 +279,9 @@ static void esp32c6_ledc_refresh(Esp32C6LEDCState *s)
+             int pct = (int) d;
+             qemu_set_irq(s->ledc_sync[0], 0x5000 | (ch << 8) | (pct & 0xFF));
+         }
++        if (s->wave_edge) {
++            esp32c6_ledc_wave_eval(s, ch, false);
++        }
+     }
+ }
+ 
+@@ -318,6 +483,11 @@ static void esp32c6_ledc_reset_hold(Object *obj, ResetType type)
+     memset(s->freq, 0, sizeof(s->freq));
+     memset(s->duty, 0, sizeof(s->duty));
+     memset(s->cur_duty, 0, sizeof(s->cur_duty));
++    for (int ch = 0; ch < ESP32C6_LEDC_CHANNEL_CNT; ch++) {
++        timer_del(&s->wave[ch].timer);
++        s->wave[ch].toggling = false;
++        s->wave[ch].level = -1;
++    }
+     s->regs[A_C6LEDC_DATE / 4] = ESP32C6_LEDC_DATE_DEFAULT;
+     s->sclk_conf = ESP32C6_PCR_LEDC_SCLK_RESET;
+     qemu_irq_lower(s->irq);
+@@ -339,6 +509,10 @@ static void esp32c6_ledc_init(Object *obj)
+ 
+     s->regs[A_C6LEDC_DATE / 4] = ESP32C6_LEDC_DATE_DEFAULT;
+     s->sclk_conf = ESP32C6_PCR_LEDC_SCLK_RESET;
++    for (int ch = 0; ch < ESP32C6_LEDC_CHANNEL_CNT; ch++) {
++        timer_init_ns(&s->wave[ch].timer, QEMU_CLOCK_VIRTUAL, esp32c6_ledc_wave_cbs[ch], s);
++        s->wave[ch].level = -1;
++    }
+ }
+ 
+ static void esp32c6_ledc_class_init(ObjectClass *klass, void *data)
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index 9147b87..fe0e70c 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -94,9 +94,10 @@
+ /* Capability marker for the host: this library has the esp32c6-picsimlab
+  * machine (GPIO with interrupts and pad pulls, INTR_STATUS, the USB-Serial-
+  * JTAG CDC port on uart id 0x10). The value is the marker's revision:
+- * 2 adds LEDC, I2C_EXT0, GPSPI2 and the RMT transmit channels. */
++ * 2 adds LEDC, I2C_EXT0, GPSPI2 and the RMT transmit channels; 3 adds
++ * qemu_picsimlab_set_ledc_waveform_pads (LEDC PWM on the pads). */
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_c6 = 2;
++const int velxio_cap_c6 = 3;
+ 
+ struct Esp32C6PicsimlabState {
+     MachineState parent;
+@@ -199,6 +200,63 @@ static uint32_t *c6_get_internals(int cfg)
+     }
+ }
+ 
++/* ------------------------------------------------------------------ */
++/*  LEDC pad waveform (qemu_picsimlab_set_ledc_waveform_pads)          */
++/* ------------------------------------------------------------------ */
++
++/* Bit n = GPIOn: pads on which an LEDC channel routed to them through the
++ * GPIO matrix drives its real PWM waveform, edge by edge, through the
++ * host's pin-out callback (picsimlab_write_pin). 0 (the default) = no pad,
++ * the LEDC reports its duty only, as before. */
++static uint32_t c6_ledc_wave_mask;
++/* The host's pin (pinmap slot) of each GPIO, 0 = not mapped */
++static short c6_gpio_slot[ESP32C6_GPIO_COUNT];
++
++void qemu_picsimlab_set_ledc_waveform_pads(uint32_t mask);
++
++void qemu_picsimlab_set_ledc_waveform_pads(uint32_t mask)
++{
++    c6_ledc_wave_mask = mask & ((1u << ESP32C6_GPIO_COUNT) - 1);
++    if (!c6_s) {
++        return;     /* taken when the machine starts */
++    }
++    bool locked = bql_locked();
++    if (!locked) {
++        bql_lock();
++    }
++    esp32c6_ledc_wave_update(&c6_s->ledc);
++    if (!locked) {
++        bql_unlock();
++    }
++}
++
++/* FUNC_OUT_SEL: OUT_SEL [7:0] (LEDC_LS_SIG_OUT0-5 = 0-5), INV_SEL bit 8 */
++static inline uint32_t c6_out_sel(int gpio)
++{
++    return c6_s->gpio.parent.parent.gpio_out_sel[gpio];
++}
++
++static bool c6_ledc_wave_wanted(void *opaque, int ch)
++{
++    for (int n = 0; n < ESP32C6_GPIO_COUNT; n++) {
++        if ((c6_ledc_wave_mask & (1u << n)) && (c6_out_sel(n) & 0xFF) == (uint32_t) ch) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void c6_ledc_wave_edge(void *opaque, int ch, int level)
++{
++    for (int n = 0; n < ESP32C6_GPIO_COUNT; n++) {
++        uint32_t sel = c6_out_sel(n);
++        if ((c6_ledc_wave_mask & (1u << n)) && (sel & 0xFF) == (uint32_t) ch &&
++            c6_gpio_slot[n] > 0) {
++            picsimlab_write_pin(c6_gpio_slot[n], level ^ ((sel >> 8) & 1));
++        }
++    }
++}
++
+ void uart_receive(void *opaque, const uint8_t *buf, int size);
+ 
+ /* Called with the BQL held (qemu_picsimlab_uart_receive takes it) */
+@@ -269,6 +327,10 @@ static void c6_pdir_irq_handler(void *opaque, int n, int dir)
+ 
+ static void c6_psync_irq_handler(void *opaque, int n, int dir)
+ {
++    /* A FUNC_OUT_SEL write (0x2000 | gpio) may route a pad to or from LEDC */
++    if (c6_ledc_wave_mask && dir != -1 && (dir & 0xF000) == 0x2000) {
++        esp32c6_ledc_wave_update(&c6_s->ledc);
++    }
+     picsimlab_dir_pin(-1, dir);
+ }
+ 
+@@ -846,6 +908,9 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+     qdev_connect_gpio_out_named(DEVICE(&ms->gpio), ESP32_GPIOS_SYNC, 0, psync_irq[0]);
+     qdev_connect_gpio_out_named(DEVICE(&ms->iomux), ESP32_IOMUX_SYNC, 0, psync_irq[0]);
+     qdev_connect_gpio_out_named(DEVICE(&ms->ledc), ESP32C6_LEDC_SYNC, 0, psync_irq[0]);
++    ms->ledc.wave_wanted = c6_ledc_wave_wanted;
++    ms->ledc.wave_edge = c6_ledc_wave_edge;
++    ms->ledc.wave_opaque = ms;
+ 
+     const short int *pinmap = esp_picsimlab_pinmap();
+     if (pinmap) {
+@@ -857,6 +922,7 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+                 qdev_connect_gpio_out_named(DEVICE(&ms->gpio), ESP32_GPIOS, pinmap[pin], pout_irq[pin]);
+                 qdev_connect_gpio_out_named(DEVICE(&ms->gpio), ESP32_GPIOS_DIR, pinmap[pin], pdir_irq[pin]);
+                 c6_pin_irq[pin] = qdev_get_gpio_in_named(DEVICE(&ms->gpio), ESP32_GPIOS_IN, pinmap[pin]);
++                c6_gpio_slot[pinmap[pin]] = pin;
+             }
+         }
+     }
+diff --git a/include/hw/misc/esp32c6_ledc.h b/include/hw/misc/esp32c6_ledc.h
+index 19c33cd..121ae36 100644
+--- a/include/hw/misc/esp32c6_ledc.h
++++ b/include/hw/misc/esp32c6_ledc.h
+@@ -11,6 +11,7 @@
+ 
+ #include "hw/sysbus.h"
+ #include "hw/registerfields.h"
++#include "qemu/timer.h"
+ 
+ #define TYPE_ESP32C6_LEDC "misc.esp32c6.ledc"
+ #define ESP32C6_LEDC(obj) OBJECT_CHECK(Esp32C6LEDCState, (obj), TYPE_ESP32C6_LEDC)
+@@ -33,6 +34,22 @@
+  * the PCR at a higher priority by the machine). */
+ #define ESP32C6_PCR_LEDC_SCLK_CONF_OFFSET 0x38
+ 
++/* Pad waveform (qemu_picsimlab_set_ledc_waveform_pads): the machine says
++ * which channels drive a pad that wants the waveform (wanted) and puts each
++ * output level change on those pads (edge). */
++typedef bool (*Esp32C6LedcWantedFn)(void *opaque, int ch);
++typedef void (*Esp32C6LedcEdgeFn)(void *opaque, int ch, int level);
++
++typedef struct Esp32C6LedcWave {
++    QEMUTimer timer;
++    bool toggling;          /* the timer runs the PWM */
++    bool high_phase;        /* in the high part of the period */
++    int level;              /* level last put on the pads, -1 none */
++    int64_t period_start_ns;
++    int64_t high_ns;
++    int64_t period_ns;
++} Esp32C6LedcWave;
++
+ typedef struct Esp32C6LEDCState {
+     SysBusDevice parent_obj;
+     MemoryRegion iomem;
+@@ -51,8 +68,18 @@ typedef struct Esp32C6LEDCState {
+     uint32_t channel_conf0_reg[ESP32C6_LEDC_CHANNEL_CNT];
+     uint32_t freq[ESP32C6_LEDC_TIMER_CNT];
+     float duty[ESP32C6_LEDC_DUTY_SLOTS];
++
++    /* Pad waveform, off until the machine sets the hooks and asks for it */
++    Esp32C6LedcWave wave[ESP32C6_LEDC_CHANNEL_CNT];
++    Esp32C6LedcWantedFn wave_wanted;
++    Esp32C6LedcEdgeFn wave_edge;
++    void *wave_opaque;
+ } Esp32C6LEDCState;
+ 
++/* Re-evaluate the pad waveform of every channel (the wanted pads or the
++ * GPIO matrix changed) */
++void esp32c6_ledc_wave_update(Esp32C6LEDCState *s);
++
+ /* Channel n: CONF0 0x00, HPOINT 0x04, DUTY 0x08, CONF1 0x0C, DUTY_R 0x10 */
+ #define ESP32C6_LEDC_CH_STRIDE      0x14
+ REG32(C6LEDC_CH0_CONF0, 0x00)
+-- 
+2.34.1
+

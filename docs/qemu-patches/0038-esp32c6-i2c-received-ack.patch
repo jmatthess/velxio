@@ -1,0 +1,70 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32).
+Base: Velxio's qemu-source-98580369 archive plus docs/qemu-patches/0001-0037.
+
+Latch SR.RESP_REC at the write ACK clock. Physical XIAO ESP32-C6
+captures show bit 0 set after successful address and data ACKs and
+clear on observed NACKs. esp-hal checks the bit on transaction complete.
+
+diff --git a/hw/i2c/esp32_i2c.c b/hw/i2c/esp32_i2c.c
+index 96bb30f..7a88aa7 100644
+--- a/hw/i2c/esp32_i2c.c
++++ b/hw/i2c/esp32_i2c.c
+@@ -40,7 +40,7 @@ static void esp32_i2c_reset_hold(Object *obj, ResetType type)
+ 
+ static uint32_t esp32_i2c_get_status_reg(Esp32I2CState* s)
+ {
+-    uint32_t res = 0;
++    uint32_t res = s->wire_received_ack;
+     res = FIELD_DP32(res, I2C_STATUS, BUS_BUSY, s->trans_ongoing || s->wire_busy);
+     res = FIELD_DP32(res, I2C_STATUS, RXFIFO_CNT, fifo8_num_used(&s->rx_fifo));
+     res = FIELD_DP32(res, I2C_STATUS, TXFIFO_CNT, fifo8_num_used(&s->tx_fifo));
+diff --git a/hw/i2c/esp32c6_i2c_wire.c b/hw/i2c/esp32c6_i2c_wire.c
+index 6975f33..4028358 100644
+--- a/hw/i2c/esp32c6_i2c_wire.c
++++ b/hw/i2c/esp32c6_i2c_wire.c
+@@ -175,6 +175,11 @@ static void tick(void *opaque)
+         break;
+     }
+     case BIT_HIGH:
++        /* C6 reports a received ACK as SR.RESP_REC=1. Only a write
++         * samples a slave response; reads drive the master's ACK. */
++        if (w->bit == 8 && !w->reading) {
++            s->wire_received_ack = !w->sda;
++        }
+         lines(w, 1, w->sda);
+         after(w, BIT_LOW, w->high_cycles);
+         break;
+@@ -227,6 +232,7 @@ static void reset(void *opaque)
+     timer_del(&w->timer);
+     w->busy = w->bus->wire_busy = false;
+     w->clock_remainder = 0;
++    w->bus->wire_received_ack = false;
+     w->bus->trans_ongoing = false;
+     i2c_end_transfer(w->bus->bus);
+     lines(w, 1, 1);
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index d5753d8..53d6477 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -110,7 +110,7 @@
+  * resolved in QEMU for peripheral pad waveforms; 6 adds the RMT TX waveform
+  * on the pads and the RMT RX channels. */
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_c6 = 9;
++const int velxio_cap_c6 = 10;
+ 
+ struct Esp32C6PicsimlabState {
+     MachineState parent;
+diff --git a/include/hw/i2c/esp32_i2c.h b/include/hw/i2c/esp32_i2c.h
+index 24e3c78..8764907 100644
+--- a/include/hw/i2c/esp32_i2c.h
++++ b/include/hw/i2c/esp32_i2c.h
+@@ -27,6 +27,7 @@ typedef struct Esp32I2CState {
+     /* Optional asynchronous wire engine. Other machines keep the existing
+      * synchronous command interpreter. */
+     bool wire_busy;
++    bool wire_received_ack;
+     void (*wire_start)(void *opaque);
+     void (*wire_reset)(void *opaque);
+     void *wire_opaque;

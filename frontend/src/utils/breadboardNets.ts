@@ -37,19 +37,50 @@ export function isBreadboard(metadataId: string): boolean {
 export type InternalNetGroupFn = (pinName: string) => string | null;
 
 const internalNets = new Map<string, InternalNetGroupFn>();
+/** Registrants that are a real part with some joined pins, not pure wiring. */
+const notWiringOnly = new Set<string>();
+
+export interface InternalNetOptions {
+  /**
+   * True (the default) for a part that is nothing but copper: a hub, a
+   * terminal breakout. The circuit checks treat it as wiring and skip its
+   * ratings, ground and supply audits. False for a real part that also joins
+   * some of its pins, such as a fuel-gauge breakout whose two battery
+   * connectors are wired straight through: the joined pins merge into one
+   * net, every other pin stays an ordinary pin, and every check still
+   * applies to the part.
+   */
+  wiringOnly?: boolean;
+}
 
 /**
  * Declare that a part shorts some of its own pins together — a hub, a
- * multiplexer, a terminal breakout. Registered at load time by whoever owns
- * the part (overlays included); calling twice for one id replaces the entry.
+ * multiplexer, a terminal breakout, a pass-through connector. Registered at
+ * load time by whoever owns the part (overlays included); calling twice for
+ * one id replaces the entry.
  */
-export function registerInternalNetGroups(metadataId: string, fn: InternalNetGroupFn): void {
+export function registerInternalNetGroups(
+  metadataId: string,
+  fn: InternalNetGroupFn,
+  opts: InternalNetOptions = {},
+): void {
   internalNets.set(metadataId, fn);
+  if (opts.wiringOnly === false) notWiringOnly.add(metadataId);
+  else notWiringOnly.delete(metadataId);
 }
 
 /** True when a part has internal nets at all — a breadboard or a registrant. */
 export function hasInternalNets(metadataId: string): boolean {
   return isBreadboard(metadataId) || internalNets.has(metadataId);
+}
+
+/**
+ * True when a part is nothing but wiring (a breadboard, a hub), so the
+ * circuit audits skip it. A registrant declared with `wiringOnly: false` has
+ * internal nets but is a real part.
+ */
+export function isWiringOnly(metadataId: string): boolean {
+  return hasInternalNets(metadataId) && !notWiringOnly.has(metadataId);
 }
 
 const HOLE_RE = /^(\d+)([tb])\.([a-j])$/;

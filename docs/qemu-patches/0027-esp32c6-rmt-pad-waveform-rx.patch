@@ -1,0 +1,727 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Velxio local patch to QEMU (libqemu-riscv32). QEMU and these changes are
+licensed under the GNU GPL version 2 or (at your option) any later version;
+see COPYING in the QEMU source tree.
+Base: Velxio's qemu-source-98580369 archive (83a944ce until 2026-12-08). Both
+libraries Velxio ships, libqemu-riscv32 and libqemu-xtensa, are built from
+98580369 + docs/qemu-patches (the whole series, in order).
+Origin: Velxio (this repository)
+Apply with: patch -p1 --forward < <this file>   (see docs/BUILD-QEMU.md section 7)
+
+From 687d5832a194bb6810885226ff4a3f7354b358f8 Mon Sep 17 00:00:00 2001
+From: Velxio local patch <velxio@localhost>
+Date: Fri, 13 Nov 2026 11:06:25 +0000
+Subject: [PATCH 27/33] esp32c6: RMT TX waveform on the pad, RMT RX channels
+
+From the real XIAO ESP32-C6 measurements (characterise/rmt). Espressif's
+esp-develop has no RMT model; the C6 RMT here had transmit channels for the
+host only.
+
+ - TX channels 0-1 also play their symbols as levels on their output signal
+   (RMT_SIG_OUT0/1) in virtual time; the pads the matrix routes it to drive
+   their internal nets. CARRIER_EN modulates the CARRIER_OUT_LV level with
+   CHnCARRIER_DUTY (high / low function-clock cycles); after the
+   transmission the pad takes IDLE_OUT_LV if IDLE_OUT_EN, else low; TX_STOP,
+   a loop count's stop and a memory error idle it; loop passes are played,
+   an endless TX_CONTI loop too. The symbols are played only while a peer
+   on a net or an input peripheral sampling the pad looks; a FUNC_OUT_SEL
+   write routing the signal to a pad puts its current level there.
+ - RX channels 2-3 record RMT_SIG_IN0/1 (a pad through the matrix) while
+   RX_EN and MEM_OWNER = receiver: the first edge starts a frame; each later
+   edge stores the level that ended and its duration in channel ticks as half
+   a RAM word; IDLE_THRES ticks without an edge end the frame with a
+   zero-duration end marker and RX_END. An end marker in the lower half of
+   a word goes out with the previous word's upper half, as on the chip
+   (IDF then reports that half as one more symbol). RX_FILTER_EN drops pulses shorter
+   than RX_FILTER_THRES function-clock cycles (one exactly that long too). A frame beyond the channel's
+   memory raises RX_ERR, or wraps with RX_THR every RX_LIM words when
+   MEM_RX_WRAP_EN. STATUS reports MEM_WADDR_EX and the receiving state. The
+   carrier demodulator is not modelled.
+ - RMT TX and RX pads are seen through the GPIO input hook of the previous
+   patch (pulls, loopback), RMT_SIG_IN0/1 from the matrix.
+ - velxio_cap_c6 = 6.
+
+Measured (rmt-c6.bin, TX on D2, RX on D3, the jumper as an internal net),
+as on the chip: pattern H10..L3000 at 1 MHz received exactly, ending
+H0,L7; WS2812 24 bits decoded
+A50FF0; idle thresholds 3 / 10 / 30 / 100 / 1000 us split 5 / 20 / 50 us
+gaps into 1 / 2 / 3 / 4 / 4 frames; min_ns 100 / 300 / 700 / 1500 keep 4 /
+3 / 2 / 1 symbols, 3000 times out; a 38 kHz 33 % carrier received as
+H87,L176 x 12; loop count 3 received as H40,L60,H40,L60,H40.
+---
+ hw/misc/esp32c6_rmt.c         | 420 +++++++++++++++++++++++++++++++++-
+ hw/riscv/esp32c6_picsimlab.c  |  38 ++-
+ include/hw/misc/esp32c6_rmt.h |  43 ++++
+ 3 files changed, 497 insertions(+), 4 deletions(-)
+
+diff --git a/hw/misc/esp32c6_rmt.c b/hw/misc/esp32c6_rmt.c
+index c1ae386..652a5de 100644
+--- a/hw/misc/esp32c6_rmt.c
++++ b/hw/misc/esp32c6_rmt.c
+@@ -43,6 +43,9 @@
+  * (at your option) any later version.
+  */
+ #include "qemu/osdep.h"
++#include <math.h>
++#include "sysemu/cpu-timers.h"
++#include "hw/core/cpu.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+ #include "qapi/error.h"
+@@ -113,6 +116,128 @@ static inline uint32_t esp32c6_rmt_word(Esp32C6RmtState *s, int ch, uint32_t off
+     return s->ram[(ch * ESP32C6_RMT_WORDS_PER_CH + off) % ESP32C6_RMT_RAM_WORDS];
+ }
+ 
++/* ------------------------------------------------------------------ */
++/*  TX waveform on the pad (Velxio local patch)                        */
++/* ------------------------------------------------------------------ */
++/*
++ * A TX channel's symbols are also played as levels on its output signal
++ * (RMT_SIG_OUT0/1, 71 + ch) in virtual time, for the pads the GPIO matrix
++ * routes it to: the machine hands them to the inputs of the pads they are
++ * wired to (internal nets), where an RMT RX channel, a PCNT or a GPIO
++ * interrupt sees them. CONF0.CARRIER_EN modulates the CARRIER_OUT_LV level
++ * with CHnCARRIER_DUTY (HIGH / LOW periods in function-clock cycles). After
++ * the transmission the pad goes to IDLE_OUT_LV if IDLE_OUT_EN, else low;
++ * TX_STOP, a loop count's stop and a memory error idle it too. An endless
++ * TX_CONTI loop keeps playing. The symbols are played only while something
++ * looks at the signal (pad_wanted: a peer on a net, an input peripheral).
++ */
++#define C6RMT_CONF0_IDLE_OUT_LV     (1u << 5)
++#define C6RMT_CONF0_IDLE_OUT_EN     (1u << 6)
++#define C6RMT_CONF0_CARRIER_EN      (1u << 21)
++#define C6RMT_CONF0_CARRIER_OUT_LV  (1u << 22)
++
++static double esp32c6_rmt_src_hz(Esp32C6RmtState *s)
++{
++    return s->pcr ? esp32c6_pcr_get_clock_hz(s->pcr, ESP32C6_PCR_CLK_RMT)
++                  : ESP32C6_CLK_PLL_F80M_HZ;
++}
++
++static void esp32c6_rmt_pad_put(Esp32C6RmtState *s, int ch, int level)
++{
++    Esp32C6RmtTxChannel *c = &s->tx[ch];
++
++    if (c->pad_level != level) {
++        c->pad_level = level;
++        if (s->pad_out) {
++            s->pad_out(s->pad_opaque, ESP32C6_RMT_SIG_BASE + ch, level);
++        }
++    }
++}
++
++static void esp32c6_rmt_pad_step(Esp32C6RmtState *s, int ch)
++{
++    Esp32C6RmtTxChannel *c = &s->tx[ch];
++    uint32_t conf0 = rmt_conf0(s, ch);
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    while (c->seg_head != c->seg_tail && c->seg[c->seg_head % ESP32C6_RMT_SEGS].t1 <= now) {
++        c->seg_head++;
++    }
++    if (c->seg_head == c->seg_tail) {
++        if (!c->running) {
++            esp32c6_rmt_pad_put(s, ch, (conf0 & C6RMT_CONF0_IDLE_OUT_EN) &&
++                                       (conf0 & C6RMT_CONF0_IDLE_OUT_LV) ? 1 : 0);
++        }
++        return;
++    }
++    int64_t t0 = c->seg[c->seg_head % ESP32C6_RMT_SEGS].t0;
++    int64_t t1 = c->seg[c->seg_head % ESP32C6_RMT_SEGS].t1;
++    int level = c->seg[c->seg_head % ESP32C6_RMT_SEGS].level;
++    if (t0 > now) {
++        timer_mod_ns(&c->pad_timer, t0);
++        return;
++    }
++    uint32_t duty = rmt_reg(s, A_C6RMT_CH0CARRIER_DUTY + 4 * ch);
++    double hz = esp32c6_rmt_src_hz(s);
++    int64_t lo = hz > 0 ? llround((duty & 0xFFFF) * 1e9 / hz) : 0;
++    int64_t hi = hz > 0 ? llround((duty >> 16) * 1e9 / hz) : 0;
++    bool carrier = (conf0 & C6RMT_CONF0_CARRIER_EN) && hi > 0 && lo > 0 &&
++                   level == !!(conf0 & C6RMT_CONF0_CARRIER_OUT_LV);
++    int64_t next = t1;
++    if (carrier) {
++        int64_t ph = (now - t0) % (hi + lo);
++        if (ph < hi) {
++            esp32c6_rmt_pad_put(s, ch, 1);
++            next = MIN(t1, now + hi - ph);
++        } else {
++            esp32c6_rmt_pad_put(s, ch, 0);
++            next = MIN(t1, now + hi + lo - ph);
++        }
++    } else {
++        esp32c6_rmt_pad_put(s, ch, level);
++    }
++    timer_mod_ns(&c->pad_timer, next);
++}
++
++static void esp32c6_rmt_pad_timer0(void *opaque)
++{
++    esp32c6_rmt_pad_step(opaque, 0);
++}
++
++static void esp32c6_rmt_pad_timer1(void *opaque)
++{
++    esp32c6_rmt_pad_step(opaque, 1);
++}
++
++static void esp32c6_rmt_pad_queue(Esp32C6RmtState *s, int ch, uint32_t ticks, int level,
++                                  double tick_ns)
++{
++    Esp32C6RmtTxChannel *c = &s->tx[ch];
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (!ticks || !s->pad_wanted ||
++        !s->pad_wanted(s->pad_opaque, ESP32C6_RMT_SIG_BASE + ch)) {
++        return;
++    }
++    if (c->seg_tail - c->seg_head >= ESP32C6_RMT_SEGS) {
++        qemu_log_mask(LOG_UNIMP, "esp32c6_rmt: channel %d pad waveform queue full, "
++                      "symbols dropped from the pad\n", ch);
++        return;
++    }
++    if (c->q_end_ns < now) {
++        c->q_end_ns = now;
++    }
++    double t1 = c->q_end_ns + ticks * tick_ns;
++    c->seg[c->seg_tail % ESP32C6_RMT_SEGS].t0 = (int64_t) c->q_end_ns;
++    c->seg[c->seg_tail % ESP32C6_RMT_SEGS].t1 = (int64_t) t1;
++    c->seg[c->seg_tail % ESP32C6_RMT_SEGS].level = level;
++    c->seg_tail++;
++    c->q_end_ns = t1;
++    if (!timer_pending(&c->pad_timer)) {
++        esp32c6_rmt_pad_step(s, ch);
++    }
++}
++
+ /* Send one chunk to the host and time its end */
+ static void esp32c6_rmt_send_chunk(Esp32C6RmtState *s, int ch)
+ {
+@@ -147,6 +272,10 @@ static void esp32c6_rmt_send_chunk(Esp32C6RmtState *s, int ch)
+         if (c->emit) {
+             picsimlab_rmt_event(ch, conf0, w);
+         }
++        esp32c6_rmt_pad_queue(s, ch, d0, (w >> 15) & 1, tick_ns);
++        if (d0) {
++            esp32c6_rmt_pad_queue(s, ch, d1, (w >> 31) & 1, tick_ns);
++        }
+         ticks += d0 + d1;
+         if (d0 == 0 || d1 == 0) {
+             /* The end marker. The host's decoder ends a frame on a word whose
+@@ -167,6 +296,10 @@ static void esp32c6_rmt_stop(Esp32C6RmtState *s, int ch)
+ {
+     Esp32C6RmtTxChannel *c = &s->tx[ch];
+     timer_del(&c->timer);
++    /* TX_STOP: the pad goes idle now */
++    c->seg_head = c->seg_tail;
++    c->q_end_ns = 0;
++    timer_del(&c->pad_timer);
+     c->running = false;
+     c->waiting = false;
+     c->stalled = false;
+@@ -178,6 +311,7 @@ static void esp32c6_rmt_tx_stop(Esp32C6RmtState *s, int ch)
+ {
+     bool was_running = s->tx[ch].running;
+     esp32c6_rmt_stop(s, ch);
++    esp32c6_rmt_pad_step(s, ch);        /* the pad goes idle now */
+     if (was_running) {
+         esp32c6_rmt_raise(s, C6RMT_INT_TX_END(ch));
+     }
+@@ -209,6 +343,9 @@ static void esp32c6_rmt_end(Esp32C6RmtState *s, int ch)
+     if (!FIELD_EX32(conf0, C6RMT_CH0CONF0, TX_CONTI_MODE)) {
+         c->running = false;
+         esp32c6_rmt_raise(s, C6RMT_INT_TX_END(ch));
++        if (!timer_pending(&c->pad_timer)) {
++            esp32c6_rmt_pad_step(s, ch);    /* idle level */
++        }
+         return;
+     }
+     c->emit = false;
+@@ -220,7 +357,10 @@ static void esp32c6_rmt_end(Esp32C6RmtState *s, int ch)
+     c->pass_ticks = 0;
+     if (!FIELD_EX32(lim, C6RMT_CH0_TX_LIM, TX_LOOP_CNT_EN)) {
+         /* Endless loop: the host has seen the pattern once; the channel stays
+-         * busy, silently, until TX_STOP */
++         * busy until TX_STOP, playing it on the pad while anything looks */
++        if (s->pad_wanted && s->pad_wanted(s->pad_opaque, ESP32C6_RMT_SIG_BASE + ch)) {
++            esp32c6_rmt_send_chunk(s, ch);
++        }
+         return;
+     }
+     c->loops++;
+@@ -230,6 +370,9 @@ static void esp32c6_rmt_end(Esp32C6RmtState *s, int ch)
+         if (FIELD_EX32(lim, C6RMT_CH0_TX_LIM, LOOP_STOP_EN)) {
+             c->running = false;
+             esp32c6_rmt_raise(s, C6RMT_INT_TX_END(ch));
++            if (!timer_pending(&c->pad_timer)) {
++                esp32c6_rmt_pad_step(s, ch);    /* idle level */
++            }
+             return;
+         }
+     }
+@@ -248,6 +391,9 @@ static void esp32c6_rmt_chunk_done(Esp32C6RmtState *s, int ch)
+         c->running = false;
+         c->rd = 0;
+         esp32c6_rmt_raise(s, C6RMT_INT_TX_ERR(ch));
++        if (!timer_pending(&c->pad_timer)) {
++            esp32c6_rmt_pad_step(s, ch);    /* idle level */
++        }
+         return;
+     }
+     if (c->chunk_ended) {
+@@ -312,6 +458,253 @@ static void esp32c6_rmt_int_cleared(Esp32C6RmtState *s, uint32_t bits)
+     }
+ }
+ 
++/* ------------------------------------------------------------------ */
++/*  RX channels 2-3 (Velxio local patch)                               */
++/* ------------------------------------------------------------------ */
++/*
++ * Channel 2 / 3 records its input signal (RMT_SIG_IN0/1: a pad through the
++ * GPIO matrix, IN_SEL with IN_INV_SEL) while CONF1.RX_EN is set and the
++ * memory belongs to the receiver (MEM_OWNER = 1). The first edge starts a
++ * frame; every later edge stores the level that ended and its duration in
++ * channel clock ticks (CONF0 DIV_CNT of the function clock) as one half of a
++ * RAM word (bit 15 level, 14:0 duration). No edge for CONF0.IDLE_THRES ticks
++ * ends the frame: the current level is stored with duration 0 (the end
++ * marker) and RX_END is raised. RX_FILTER_EN drops pulses shorter than
++ * RX_FILTER_THRES function-clock cycles. A frame larger than the channel's
++ * memory (MEM_SIZE blocks) raises RX_ERR, unless MEM_RX_WRAP_EN, where the
++ * writer wraps and RX_THR is raised every RX_LIM words. STATUS reports
++ * MEM_WADDR_EX (the absolute word the writer is at). The carrier
++ * demodulator is not modelled (CH2_RX_CARRIER_RM).
++ */
++#define C6RMT_RX_CONF0(r)   (0x18 + 8 * (r))
++#define C6RMT_RX_CONF1(r)   (0x1C + 8 * (r))
++#define C6RMT_INT_RX_END(r) (1u << (2 + (r)))
++#define C6RMT_INT_RX_ERR(r) (1u << (6 + (r)))
++#define C6RMT_INT_RX_THR(r) (1u << (10 + (r)))
++
++static double esp32c6_rmt_rx_tick_ns(Esp32C6RmtState *s, int r)
++{
++    double hz = esp32c6_rmt_src_hz(s);
++    uint32_t div = rmt_reg(s, C6RMT_RX_CONF0(r)) & 0xFF;
++    return hz > 0 ? 1e9 * (div ? div : 256) / hz : 0;
++}
++
++static bool esp32c6_rmt_rx_on(Esp32C6RmtState *s, int r)
++{
++    uint32_t c1 = rmt_reg(s, C6RMT_RX_CONF1(r));
++    return (c1 & 1) && (c1 & (1u << 3));
++}
++
++static int esp32c6_rmt_rx_input(Esp32C6RmtState *s, int r)
++{
++    if (!s->in_sel || !s->pad_in) {
++        return 0;
++    }
++    uint32_t v = s->in_sel[ESP32C6_RMT_SIG_BASE + r];   /* RMT_SIG_IN0/1 */
++    int pad = v & 0x3F, l;
++    if (!(v & 0x80)) {
++        l = 0;
++    } else if (pad == 0x38) {
++        l = 1;
++    } else if (pad >= 32) {
++        l = 0;
++    } else {
++        l = (*s->pad_in >> pad) & 1;
++    }
++    return l ^ ((v >> 6) & 1);
++}
++
++static void esp32c6_rmt_rx_half(Esp32C6RmtState *s, int r, int level, uint32_t ticks)
++{
++    Esp32C6RmtRxChannel *x = &s->rx[r];
++    int ch = 2 + r;
++    uint32_t c0 = rmt_reg(s, C6RMT_RX_CONF0(r));
++    uint32_t blocks = MAX(1, MIN((c0 >> 23) & 7, ESP32C6_RMT_CHANNELS - ch));
++    uint32_t block = blocks * ESP32C6_RMT_WORDS_PER_CH;
++    uint32_t w = x->wr / 2;
++    bool wrap = rmt_reg(s, C6RMT_RX_CONF1(r)) & (1u << 13);
++
++    if (w >= block) {
++        if (!wrap) {
++            x->active = false;
++            timer_del(&x->idle_timer);
++            esp32c6_rmt_raise(s, C6RMT_INT_RX_ERR(r));
++            return;
++        }
++        x->wr = 0;
++        w = 0;
++    }
++    uint32_t *p = &s->ram[(ch * ESP32C6_RMT_WORDS_PER_CH + w) % ESP32C6_RMT_RAM_WORDS];
++    uint32_t half = ((uint32_t) (level & 1) << 15) | MIN(ticks, 0x7FFF);
++    if (x->wr & 1) {
++        *p = (*p & 0xFFFF) | (half << 16);
++    } else {
++        /* the writer stores whole words from a holding register: an end
++         * marker in a lower half goes out with the previous word's upper
++         * half, which ESP-IDF reports as one more symbol (the chip's
++         * "...,H3,L7,H0,L7") */
++        *p = (x->last_word & 0xFFFF0000u) | half;
++    }
++    x->last_word = *p;
++    x->wr++;
++    if (!(x->wr & 1) && wrap) {
++        uint32_t lim = rmt_reg(s, A_C6RMT_CH2_RX_LIM + 4 * r) & 0x1FF;
++        if (lim && (x->wr / 2) % lim == 0) {
++            esp32c6_rmt_raise(s, C6RMT_INT_RX_THR(r));
++        }
++    }
++}
++
++static void esp32c6_rmt_rx_edge(Esp32C6RmtState *s, int r, int level, int64_t t)
++{
++    Esp32C6RmtRxChannel *x = &s->rx[r];
++    double tick = esp32c6_rmt_rx_tick_ns(s, r);
++    uint32_t idle = (rmt_reg(s, C6RMT_RX_CONF0(r)) >> 8) & 0x7FFF;
++
++    if (tick <= 0) {
++        return;
++    }
++    if (x->active) {
++        uint32_t ticks = (uint32_t) ((t - x->last_ns) / tick + 0.5);
++        esp32c6_rmt_rx_half(s, r, x->level, ticks);
++        if (!x->active) {
++            x->level = level;
++            return;     /* memory full */
++        }
++    }
++    x->active = true;
++    x->level = level;
++    x->last_ns = t;
++    timer_mod_ns(&x->idle_timer, t + (int64_t) (idle * tick));
++    if (current_cpu && icount_enabled()) {
++        cpu_exit(current_cpu);
++    }
++}
++
++static void esp32c6_rmt_rx_idle(Esp32C6RmtState *s, int r)
++{
++    Esp32C6RmtRxChannel *x = &s->rx[r];
++
++    if (!x->active || !esp32c6_rmt_rx_on(s, r)) {
++        return;
++    }
++    esp32c6_rmt_rx_half(s, r, x->level, 0);     /* the end marker */
++    if (!x->active) {
++        return;
++    }
++    x->active = false;
++    esp32c6_rmt_raise(s, C6RMT_INT_RX_END(r));
++}
++
++static void esp32c6_rmt_rx_idle2(void *opaque)
++{
++    esp32c6_rmt_rx_idle(opaque, 0);
++}
++
++static void esp32c6_rmt_rx_idle3(void *opaque)
++{
++    esp32c6_rmt_rx_idle(opaque, 1);
++}
++
++static int64_t esp32c6_rmt_rx_filter_ns(Esp32C6RmtState *s, int r)
++{
++    uint32_t c1 = rmt_reg(s, C6RMT_RX_CONF1(r));
++    double hz = esp32c6_rmt_src_hz(s);
++
++    if (!(c1 & (1u << 4)) || hz <= 0) {
++        return 0;
++    }
++    return (int64_t) (((c1 >> 5) & 0xFF) * 1e9 / hz);
++}
++
++static void esp32c6_rmt_rx_accept(Esp32C6RmtState *s, int r, int64_t t)
++{
++    Esp32C6RmtRxChannel *x = &s->rx[r];
++
++    if (x->raw == x->level && x->active) {
++        return;
++    }
++    if (esp32c6_rmt_rx_on(s, r)) {
++        esp32c6_rmt_rx_edge(s, r, x->raw, t);
++    } else {
++        x->level = x->raw;
++    }
++}
++
++static void esp32c6_rmt_rx_filt(Esp32C6RmtState *s, int r)
++{
++    Esp32C6RmtRxChannel *x = &s->rx[r];
++    esp32c6_rmt_rx_accept(s, r, x->raw_ns);
++}
++
++static void esp32c6_rmt_rx_filt2(void *opaque)
++{
++    esp32c6_rmt_rx_filt(opaque, 0);
++}
++
++static void esp32c6_rmt_rx_filt3(void *opaque)
++{
++    esp32c6_rmt_rx_filt(opaque, 1);
++}
++
++void esp32c6_rmt_pad_changed(Esp32C6RmtState *s, int gpio)
++{
++    if (!s->in_sel) {
++        return;
++    }
++    for (int r = 0; r < ESP32C6_RMT_RX_CHANNELS; r++) {
++        uint32_t v = s->in_sel[ESP32C6_RMT_SIG_BASE + r];
++        if (!(v & 0x80) || (v & 0x3F) != gpio) {
++            continue;
++        }
++        Esp32C6RmtRxChannel *x = &s->rx[r];
++        int l = esp32c6_rmt_rx_input(s, r);
++        if (l == x->raw) {
++            continue;
++        }
++        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        int64_t f = esp32c6_rmt_rx_filter_ns(s, r);
++        x->raw = l;
++        x->raw_ns = now;
++        if (!f) {
++            esp32c6_rmt_rx_accept(s, r, now);
++        } else if (l == x->level) {
++            timer_del(&x->filt_timer);      /* shorter than the filter */
++        } else if (!timer_pending(&x->filt_timer)) {
++            timer_mod_ns(&x->filt_timer, now + f + 1);  /* == f: dropped */
++        }
++    }
++}
++
++void esp32c6_rmt_pad_resync(Esp32C6RmtState *s, int ch)
++{
++    if (ch >= 0 && ch < ESP32C6_RMT_TX_CHANNELS) {
++        s->tx[ch].pad_level = -1;
++        if (!timer_pending(&s->tx[ch].pad_timer)) {
++            esp32c6_rmt_pad_step(s, ch);
++        }
++    }
++}
++
++static void esp32c6_rmt_write_rx_conf1(Esp32C6RmtState *s, int r, uint32_t v)
++{
++    Esp32C6RmtRxChannel *x = &s->rx[r];
++    bool was_on = esp32c6_rmt_rx_on(s, r);
++
++    /* MEM_WR_RST, APB_MEM_RST, AFIFO_RST, CONF_UPDATE are write-only */
++    s->regs[C6RMT_RX_CONF1(r) / 4] = v & ~((1u << 1) | (1u << 2) | (1u << 14) | (1u << 15));
++    if (v & (1u << 1)) {
++        x->wr = 0;
++    }
++    bool on = esp32c6_rmt_rx_on(s, r);
++    if (on != was_on) {
++        timer_del(&x->idle_timer);
++        timer_del(&x->filt_timer);
++        x->active = false;
++        x->raw = x->level = esp32c6_rmt_rx_input(s, r);
++    }
++}
++
+ static uint64_t esp32c6_rmt_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     Esp32C6RmtState *s = ESP32C6_RMT(opaque);
+@@ -336,7 +729,12 @@ static uint64_t esp32c6_rmt_read(void *opaque, hwaddr addr, unsigned int size)
+             return ((base + c->rd) & 0x1FF) | ((c->running ? 2 : 0) << 9) |
+                    (((base + c->apb_wr) & 0x1FF) << 12);
+         }
+-        return 0;
++        {
++            /* RX: MEM_WADDR_EX [8:0], STATE [24:22] (4 receiving) */
++            Esp32C6RmtRxChannel *x = &s->rx[ch - 2];
++            uint32_t base = ch * ESP32C6_RMT_WORDS_PER_CH;
++            return ((base + (x->wr + 1) / 2) & 0x1FF) | ((x->active ? 4u : 0u) << 22);
++        }
+     }
+     case A_C6RMT_INT_ST:
+         return rmt_reg(s, A_C6RMT_INT_RAW) & rmt_reg(s, A_C6RMT_INT_ENA);
+@@ -394,6 +792,10 @@ static void esp32c6_rmt_write(void *opaque, hwaddr addr, uint64_t value, unsigne
+     case A_C6RMT_CH1CONF0:
+         esp32c6_rmt_write_tx_conf0(s, (addr - A_C6RMT_CH0CONF0) / 4, v);
+         break;
++    case A_C6RMT_CH2CONF1:
++    case A_C6RMT_CH3CONF1:
++        esp32c6_rmt_write_rx_conf1(s, (addr - A_C6RMT_CH2CONF1) / 8, v);
++        break;
+     case A_C6RMT_CH0STATUS ... A_C6RMT_CH3STATUS:
+     case A_C6RMT_INT_ST:
+         break;  /* read-only */
+@@ -451,6 +853,14 @@ static void esp32c6_rmt_reset_hold(Object *obj, ResetType type)
+         s->tx[ch].apb_wr = 0;
+         s->tx[ch].loops = 0;
+         s->tx[ch].emit = true;
++        s->tx[ch].pad_level = -1;
++    }
++    for (int r = 0; r < ESP32C6_RMT_RX_CHANNELS; r++) {
++        timer_del(&s->rx[r].idle_timer);
++        timer_del(&s->rx[r].filt_timer);
++        s->rx[r].active = false;
++        s->rx[r].raw = s->rx[r].level = 0;
++        s->rx[r].wr = 0;
+     }
+     memset(s->regs, 0, sizeof(s->regs));
+     memset(s->ram, 0, sizeof(s->ram));
+@@ -481,6 +891,12 @@ static void esp32c6_rmt_init(Object *obj)
+     sysbus_init_irq(sbd, &s->irq);
+     timer_init_ns(&s->tx[0].timer, QEMU_CLOCK_VIRTUAL, esp32c6_rmt_timer0, s);
+     timer_init_ns(&s->tx[1].timer, QEMU_CLOCK_VIRTUAL, esp32c6_rmt_timer1, s);
++    timer_init_ns(&s->tx[0].pad_timer, QEMU_CLOCK_VIRTUAL, esp32c6_rmt_pad_timer0, s);
++    timer_init_ns(&s->tx[1].pad_timer, QEMU_CLOCK_VIRTUAL, esp32c6_rmt_pad_timer1, s);
++    timer_init_ns(&s->rx[0].idle_timer, QEMU_CLOCK_VIRTUAL, esp32c6_rmt_rx_idle2, s);
++    timer_init_ns(&s->rx[1].idle_timer, QEMU_CLOCK_VIRTUAL, esp32c6_rmt_rx_idle3, s);
++    timer_init_ns(&s->rx[0].filt_timer, QEMU_CLOCK_VIRTUAL, esp32c6_rmt_rx_filt2, s);
++    timer_init_ns(&s->rx[1].filt_timer, QEMU_CLOCK_VIRTUAL, esp32c6_rmt_rx_filt3, s);
+     esp32c6_rmt_reset_hold(obj, RESET_TYPE_COLD);
+ }
+ 
+diff --git a/hw/riscv/esp32c6_picsimlab.c b/hw/riscv/esp32c6_picsimlab.c
+index a8304ee..ffcda36 100644
+--- a/hw/riscv/esp32c6_picsimlab.c
++++ b/hw/riscv/esp32c6_picsimlab.c
+@@ -105,9 +105,10 @@
+  * filters on host input and get_internals(9) = GPIO_PINn registers (PAD_DRIVER
+  * bit 2: open drain); 5 adds PCNT and qemu_picsimlab_set_internal_net /
+  * qemu_picsimlab_clear_internal_nets (same-board nets resolved in QEMU for
+- * peripheral pad waveforms). */
++ * peripheral pad waveforms); 6 adds the RMT TX waveform on the pads and the
++ * RMT RX channels. */
+ __attribute__((used, visibility("default")))
+-const int velxio_cap_c6 = 5;
++const int velxio_cap_c6 = 6;
+ 
+ struct Esp32C6PicsimlabState {
+     MachineState parent;
+@@ -520,6 +521,31 @@ static void c6_pad_apply(int gpio, int level)
+ static void c6_pad_input(void *opaque, int n, int level)
+ {
+     esp32c6_pcnt_pad_changed(&c6_s->pcnt, n);
++    esp32c6_rmt_pad_changed(&c6_s->rmt, n);
++}
++
++/* Is a peripheral output signal (RMT TX 71 + ch) looked at on any pad the
++ * matrix routes it to (a peer on a net, or an input peripheral)? */
++static bool c6_sig_wanted(void *opaque, int sig)
++{
++    for (int n = 0; n < ESP32C6_GPIO_COUNT; n++) {
++        if ((c6_out_sel(n) & 0xFF) == (uint32_t) sig && c6_pad_wave_wanted(n)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* A peripheral output signal (RMT TX 71 + ch) changed level: the pads the
++ * matrix routes it to drive their own inputs and their internal nets */
++static void c6_rmt_pad_out(void *opaque, int sig, int level)
++{
++    for (int n = 0; n < ESP32C6_GPIO_COUNT; n++) {
++        uint32_t sel = c6_out_sel(n);
++        if ((sel & 0xFF) == (uint32_t) sig && c6_pad_wave_wanted(n)) {
++            c6_net_drive(n, level ^ ((sel >> 8) & 1));
++        }
++    }
+ }
+ 
+ static void c6_glitch_timer_cb(void *opaque)
+@@ -644,6 +670,10 @@ static void c6_psync_irq_handler(void *opaque, int n, int dir)
+             esp32c6_ledc_wave_update(&c6_s->ledc);
+         }
+         c6_net_drive_plain(g);
++        uint32_t sig = c6_out_sel(g) & 0xFF;
++        if (sig == 71 || sig == 72) {
++            esp32c6_rmt_pad_resync(&c6_s->rmt, sig - 71);
++        }
+     }
+     picsimlab_dir_pin(-1, dir);
+ }
+@@ -1069,6 +1099,10 @@ static void esp32c6_picsimlab_machine_init(MachineState *machine)
+      * clock from the PCR. */
+     {
+         ms->rmt.pcr = &ms->pcr;
++        ms->rmt.in_sel = ms->gpio.parent.parent.gpio_in_sel;
++        ms->rmt.pad_in = &ms->gpio.parent.parent.gpio_in;
++        ms->rmt.pad_out = c6_rmt_pad_out;
++        ms->rmt.pad_wanted = c6_sig_wanted;
+         sysbus_realize(SYS_BUS_DEVICE(&ms->rmt), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rmt), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_RMT_BASE, mr, 0);
+diff --git a/include/hw/misc/esp32c6_rmt.h b/include/hw/misc/esp32c6_rmt.h
+index 84e4b77..3ecbc0a 100644
+--- a/include/hw/misc/esp32c6_rmt.h
++++ b/include/hw/misc/esp32c6_rmt.h
+@@ -24,6 +24,9 @@
+ #define ESP32C6_RMT_RAM_OFFSET      0x400   /* RMTMEM = 0x60006400 */
+ #define ESP32C6_RMT_REGS_SIZE       0x100
+ #define ESP32C6_RMT_IO_SIZE         0x1000
++#define ESP32C6_RMT_RX_CHANNELS     2
++#define ESP32C6_RMT_SEGS            512
++#define ESP32C6_RMT_SIG_BASE        71      /* RMT_SIG_IN0/OUT0_IDX; channel n at 71 + n */
+ 
+ 
+ typedef struct Esp32C6RmtTxChannel {
+@@ -41,8 +44,31 @@ typedef struct Esp32C6RmtTxChannel {
+     int64_t wait_deadline_ns;
+     uint64_t pass_ticks;    /* ticks sent in this pass (loop mode) */
+     bool stalled;           /* running, but PCR selects no clock */
++
++    /* The waveform on the pad: queued levels (absolute virtual times, ns),
++     * walked by pad_timer; carrier applied on the fly */
++    QEMUTimer pad_timer;
++    struct {
++        int64_t t0, t1;
++        uint8_t level;
++    } seg[ESP32C6_RMT_SEGS];
++    uint32_t seg_head, seg_tail;
++    double q_end_ns;
++    int8_t pad_level;       /* last level put on the pad, -1 none yet */
+ } Esp32C6RmtTxChannel;
+ 
++typedef struct Esp32C6RmtRxChannel {
++    QEMUTimer idle_timer;   /* no edge for IDLE_THRES ticks: the frame ends */
++    QEMUTimer filt_timer;   /* RX filter: the new level lasts long enough */
++    bool active;            /* a frame is being recorded (first edge seen) */
++    uint8_t raw;            /* input level */
++    uint8_t level;          /* level after the filter */
++    int64_t raw_ns;         /* when raw took its value */
++    int64_t last_ns;        /* the last accepted edge */
++    uint32_t wr;            /* halves written into the channel's memory */
++    uint32_t last_word;     /* the last word written (its upper half) */
++} Esp32C6RmtRxChannel;
++
+ typedef struct Esp32C6RmtState {
+     SysBusDevice parent_obj;
+     MemoryRegion iomem;
+@@ -53,11 +79,28 @@ typedef struct Esp32C6RmtState {
+     /* The PCR, for PCR_RMT_SCLK_CONF (the function clock); NULL = 80 MHz */
+     ESP32C6PcrState *pcr;
+     Esp32C6RmtTxChannel tx[ESP32C6_RMT_TX_CHANNELS];
++    Esp32C6RmtRxChannel rx[ESP32C6_RMT_RX_CHANNELS];
++
++    /* Set by the machine: the GPIO matrix input selects (by signal), the
++     * pads' input levels, and where a TX channel's signal (71 + ch) goes */
++    const uint32_t *in_sel;
++    const uint32_t *pad_in;
++    void (*pad_out)(void *opaque, int sig, int level);
++    /* Does anything look at signal `sig` on a pad? No: the symbols are not
++     * played (nothing to see, no timers) */
++    bool (*pad_wanted)(void *opaque, int sig);
++    void *pad_opaque;
+ } Esp32C6RmtState;
+ 
+ /* The PCR changed the function clock: a channel waiting for one goes on */
+ void esp32c6_rmt_clock_changed(Esp32C6RmtState *s);
+ 
++/* The input level of pad `gpio` changed (BQL held) */
++void esp32c6_rmt_pad_changed(Esp32C6RmtState *s, int gpio);
++
++/* TX channel ch's signal was (re)routed to a pad: put its current level there */
++void esp32c6_rmt_pad_resync(Esp32C6RmtState *s, int ch);
++
+ REG32(C6RMT_CH0DATA, 0x00)
+ REG32(C6RMT_CH0CONF0, 0x10)
+     FIELD(C6RMT_CH0CONF0, TX_START, 0, 1)
+-- 
+2.34.1
+

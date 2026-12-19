@@ -125,11 +125,11 @@ class Worker:
     """One esp32_worker.py child process with libqemu stubbed at ctypes."""
 
     def __init__(self, tmp_path: Path, sensors=(), bus_map=None,
-                 firmware: bytes = b'\x00' * 64) -> None:
+                 firmware: bytes = b'\x00' * 64, machine: str = 'esp32-picsimlab') -> None:
         cfg = {
             'lib_path': str(tmp_path / 'libqemu-xtensa.so'),
             'firmware_b64': base64.b64encode(firmware).decode('ascii'),
-            'machine': 'esp32-picsimlab',
+            'machine': machine,
             'sensors': list(sensors),
         }
         if bus_map:

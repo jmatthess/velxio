@@ -34,6 +34,7 @@ import {
   type I2CDevice,
 } from '../simulation/I2CBusManager';
 import { MPU6050_RULES, VirtualMPU6050 } from '../simulation/parts/ProtocolParts';
+import { MAX17048_RULES, VirtualMAX17048 } from '../simulation/parts/max17048Model';
 import { i2cTargetOf } from '../simulation/parts/i2cPart';
 import {
   WasmBMP280,
@@ -132,6 +133,31 @@ const TAB_MODELS: Record<string, TabModel> = {
     }),
     make: () => new VirtualDS3231(),
     replayedBy: 'rtc-vectors.test.ts',
+  },
+  max17048: {
+    rules: () => ({
+      power_on: pairs(MAX17048_RULES.power_on),
+      writable: MAX17048_RULES.writable.map(hex),
+      write_only: MAX17048_RULES.write_only.map(hex),
+      reset_command: MAX17048_RULES.reset_command.map(hex),
+      vcell_register: hex(MAX17048_RULES.vcell_register),
+      soc_register: hex(MAX17048_RULES.soc_register),
+      vcell_uv_per_lsb: MAX17048_RULES.vcell_uv_per_lsb,
+      soc_lsb_per_percent: MAX17048_RULES.soc_lsb_per_percent,
+      crate_percent_per_hour_per_lsb: MAX17048_RULES.crate_percent_per_hour_per_lsb,
+      powered_mv: MAX17048_RULES.powered_mv,
+      ocv_curve: MAX17048_RULES.ocv_curve,
+      valrt_mv_per_lsb: MAX17048_RULES.valrt_mv_per_lsb,
+      status_bits: Object.fromEntries(
+        Object.entries(MAX17048_RULES.status_bits).map(([k, v]) => [k, hex(v)]),
+      ),
+      config_bits: Object.fromEntries(
+        Object.entries(MAX17048_RULES.config_bits).map(([k, v]) => [k, hex(v)]),
+      ),
+      athd_full_percent: MAX17048_RULES.athd_full_percent,
+    }),
+    make: () => new VirtualMAX17048(),
+    replayedBy: 'max17048-vectors.test.ts',
   },
 };
 
