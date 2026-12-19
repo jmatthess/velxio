@@ -15,8 +15,13 @@ if (!existsSync(vsix)) {
   process.exit(1);
 }
 // `code` is a .cmd shim on Windows, which execFile only runs through a shell.
-execFileSync('code', ['--install-extension', vsix, '--force'], {
-  stdio: 'inherit',
-  shell: process.platform === 'win32',
+const code = (args, stdio = 'inherit') => execFileSync('code', args, {
+  stdio, encoding: 'utf8', shell: process.platform === 'win32',
 });
+// Builds before 0.7.0 had another publisher, so VS Code would keep both.
+const OLD_ID = 'your-publisher.velxio-simulator';
+if (code(['--list-extensions'], 'pipe').split(/\r?\n/).includes(OLD_ID)) {
+  code(['--uninstall-extension', OLD_ID]);
+}
+code(['--install-extension', vsix, '--force']);
 console.log(`[install-local] installed ${name} ${version}. Run "Developer: Reload Window" to load it.`);

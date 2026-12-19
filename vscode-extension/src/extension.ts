@@ -18,7 +18,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { SimulatorPanel } from './SimulatorPanel';
-import { BackendManager, toWslPath, type BackendState } from './BackendManager';
+import { BackendManager, type BackendState } from './BackendManager';
 import { runRustSimulation } from './RustSimulationPanel';
 import { exportRustProject, readRustFiles } from './exportRustProject';
 import { ProjectConfig } from './ProjectConfig';
@@ -27,6 +27,7 @@ import { FileWatcher } from './FileWatcher';
 import { WebviewProxy } from './WebviewProxy';
 import { IntelliSense } from './IntelliSense';
 import { newProject } from './newProject';
+import { setUp, setUpWsl } from './setup';
 import { CanvasSession, registerCanvasEditors, VLX_EDITOR, DIAGRAM_EDITOR, type CanvasHost } from './CanvasEditors';
 import { VelxioView } from './VelxioView';
 import {
@@ -137,22 +138,8 @@ export function activate(context: vscode.ExtensionContext): VelxioApi {
       }
     }),
 
-    vscode.commands.registerCommand('velxio.setupWslBackend', () => {
-      const backendDir = backend.resolveBackendDir();
-      if (!backendDir) {
-        void vscode.window.showErrorMessage('Set "velxio.backendPath" to the backend/ folder of your Velxio checkout first.');
-        return;
-      }
-      const distro = BackendManager.configuredDistro();
-      const script = toWslPath(path.join(context.extensionPath, 'scripts', 'setup-wsl.sh'));
-      const terminal = vscode.window.createTerminal({
-        name: `Velxio WSL setup (${distro})`,
-        shellPath: 'wsl.exe',
-        shellArgs: ['-d', distro, '--', 'bash', script, toWslPath(backendDir)],
-        iconPath: new vscode.ThemeIcon('tools'),
-      });
-      terminal.show();
-    }),
+    vscode.commands.registerCommand('velxio.setup', () => setUp(context.extensionPath, backend)),
+    vscode.commands.registerCommand('velxio.setupWslBackend', () => setUpWsl(context.extensionPath, backend)),
 
     vscode.commands.registerCommand('velxio.restartBackend', async () => {
       await backend.stop();
@@ -172,7 +159,7 @@ export function activate(context: vscode.ExtensionContext): VelxioApi {
       const items: Array<vscode.QuickPickItem & { cmd: string }> = [
         { label: '$(debug-restart) Restart Backend', cmd: 'velxio.restartBackend' },
         { label: '$(output) Show Log', cmd: 'velxio.showLog' },
-        { label: '$(tools) Set Up WSL Backend', cmd: 'velxio.setupWslBackend' },
+        { label: '$(tools) Set Up', cmd: 'velxio.setup' },
       ];
       if (backend.state === 'stopped' || backend.state === 'error') {
         items.unshift({ label: '$(play) Start Backend', cmd: 'velxio.startBackend' });

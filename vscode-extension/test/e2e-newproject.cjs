@@ -18,7 +18,7 @@ exports.run = async function run() {
     { name: 'np-rust', kind: 'Rust (esp-hal) for XIAO ESP32-C6' },
   ];
   try {
-    await vscode.extensions.getExtension('your-publisher.velxio-simulator').activate();
+    await vscode.extensions.getExtension('jmatthess.velxio-simulator').activate();
     for (const s of scenarios) {
       w.showQuickPick = async (items) => {
         const list = await items;

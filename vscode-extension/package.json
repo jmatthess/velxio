@@ -2,8 +2,8 @@
   "name": "velxio-simulator",
   "displayName": "Velxio Simulator",
   "description": "Offline Arduino, Raspberry Pi Pico and ESP32 (XIAO ESP32-C6, Arduino and Rust) simulator for VS Code. Compiles with a local Velxio backend (in WSL2 on Windows) and runs the real Velxio canvas in a side panel. No account, no Docker.",
-  "version": "0.6.15",
-  "publisher": "your-publisher",
+  "version": "0.7.0",
+  "publisher": "jmatthess",
   "license": "MIT",
   "icon": "media/icon.png",
   "repository": {
@@ -87,6 +87,12 @@
         "title": "Select Board",
         "category": "Velxio",
         "icon": "$(list-selection)"
+      },
+      {
+        "command": "velxio.setup",
+        "title": "Set Up",
+        "category": "Velxio",
+        "icon": "$(tools)"
       },
       {
         "command": "velxio.setupWslBackend",
@@ -294,9 +300,9 @@
         },
         "velxio.backendPath": {
           "type": "string",
-          "default": "E:\\GitRepos\\velxio\\backend",
+          "default": "",
           "scope": "machine",
-          "description": "Path (Windows path) to the backend/ folder of a Velxio checkout (contains app/main.py). The source is only read; in WSL mode it is reached through /mnt/<drive>. If the path does not exist, the extension looks next to itself and in the workspace."
+          "description": "Path to the backend/ folder of a Velxio checkout (contains app/main.py), for working on Velxio itself. Leave empty to use the backend that ships with the extension."
         },
         "velxio.backendHost": {
           "type": "string",
@@ -309,7 +315,7 @@
           "enumDescriptions": [
             "WSL on Windows, native elsewhere",
             "Run the backend inside a WSL2 distro provisioned by 'Velxio: Set Up WSL Backend' (needed for ESP32/QEMU and Rust)",
-            "Run the backend from its own venv on this OS (AVR/RP2040 only on Windows)"
+            "Run the backend directly on this OS (Arduino and Pico only on Windows), set up by 'Velxio: Set Up'"
           ],
           "description": "Where the Velxio backend runs."
         },
@@ -325,6 +331,29 @@
         }
       }
     },
+    "walkthroughs": [
+      {
+        "id": "velxio.welcome",
+        "title": "Get started with Velxio",
+        "description": "Simulate Arduino, Pico and ESP32 projects in VS Code.",
+        "steps": [
+          {
+            "id": "velxio.setup",
+            "title": "Set up the compiler",
+            "description": "Install the tools that build your sketches. You only do this once.\n[Set Up Velxio](command:velxio.setup)",
+            "media": { "markdown": "media/setup.md" },
+            "completionEvents": ["onCommand:velxio.setup"]
+          },
+          {
+            "id": "velxio.newProject",
+            "title": "Create a project",
+            "description": "Start from a small sketch with its circuit, then press the play button.\n[New Project](command:velxio.newProject)",
+            "media": { "markdown": "media/setup.md" },
+            "completionEvents": ["onCommand:velxio.newProject"]
+          }
+        ]
+      }
+    ],
     "jsonValidation": [
       {
         "fileMatch": "diagram.json",
@@ -406,7 +435,7 @@
     "lint": "eslint src/",
     "typecheck": "tsc --noEmit -p . && cd webview && npm run typecheck",
     "compile": "npm run typecheck && npm run build",
-    "package": "npx --yes @vscode/vsce@3 package --no-dependencies",
+    "package": "node scripts/bundle-backend.mjs && npx --yes @vscode/vsce@3 package --no-dependencies",
     "install:local": "npm run build && npm run package && node scripts/install-local.mjs"
   },
   "devDependencies": {

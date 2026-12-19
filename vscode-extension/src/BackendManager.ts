@@ -11,14 +11,18 @@
  *   to Windows, so the extension host and the webview reach it as usual.
  *   This is the only way to get ESP32 emulation and the Rust lane without
  *   Docker: the QEMU libraries and the toolchains are Linux-only.
- * - "native": uvicorn from the backend's own venv on this OS (AVR/RP2040 via
- *   arduino-cli).
+ * - "native": uvicorn on this OS (AVR/RP2040 via arduino-cli), from the
+ *   checkout's own venv or the one scripts/setup-windows.ps1 makes in ~/.velxio.
+ *
+ * The backend source is a checkout when there is one, else the copy bundled
+ * with the extension.
  */
 
 import * as vscode from 'vscode';
 import { ChildProcess, spawn, spawnSync } from 'child_process';
 import * as net from 'net';
 import * as path from 'path';
+import * as os from 'os';
 import * as fs from 'fs';
 
 export type BackendHost = 'wsl' | 'native';
@@ -90,7 +94,7 @@ export class BackendManager {
 
     const backendDir = this.findBackendDir();
     if (!backendDir) {
-      throw new Error('Velxio backend not found. Set "velxio.backendPath" to the backend/ folder of your Velxio checkout.');
+      throw new Error('Velxio backend not found. Reinstall the extension, or set "velxio.backendPath" to the backend/ folder of a Velxio checkout.');
     }
 
     this._host = BackendManager.configuredHost();
@@ -105,7 +109,12 @@ export class BackendManager {
       this.process = spawn('wsl.exe', args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     } else {
       const python = this.findPython(backendDir);
+      if (!python) {
+        this.offerSetup();
+        throw new Error('Velxio is not set up yet. Run "Velxio: Set Up" first.');
+      }
       const env: NodeJS.ProcessEnv = { ...process.env, PYTHONUNBUFFERED: '1' };
+      env.PATH = `${path.join(velxioHome(), 'bin')}${path.delimiter}${env.PATH ?? ''}`;
       const cliPath = vscode.workspace.getConfiguration('velxio').get<string>('arduinoCliPath');
       if (cliPath) {
         // Put the configured arduino-cli first on PATH for the backend.
@@ -127,6 +136,8 @@ export class BackendManager {
     const proc = this.process;
     proc.on('error', (err) => {
       this.outputChannel.appendLine(`[Backend] Failed to spawn: ${err.message}`);
+      // No 'exit' event follows a failed spawn.
+      if (this.process === proc) this.process = null;
     });
     proc.stdout?.on('data', (data) => {
       this.outputChannel.appendLine(`[Backend] ${data.toString().trim()}`);
@@ -141,20 +152,21 @@ export class BackendManager {
         this.process = null;
         this.setState(code === 0 ? 'stopped' : 'error');
       }
-      if (code === 3) {
-        void vscode.window.showErrorMessage(
-          'The Velxio WSL backend is not set up yet.', 'Set Up WSL Backend',
-        ).then((choice) => {
-          if (choice) void vscode.commands.executeCommand('velxio.setupWslBackend');
-        });
-      }
+      // 3: run-backend-wsl.sh found no setup; 0xffffffff: wsl.exe has no such distro.
+      if (this._host === 'wsl' && (code === 3 || code === 0xffffffff)) this.offerSetup();
     });
 
     // WSL: cold distro start + ESP-IDF export.sh can take a while.
-    await this.waitForReady(this._host === 'wsl' ? 120 : 30);
+    await this.waitForReady(this._host === 'wsl' ? 120 : 90);
     this._ready = true;
     this.outputChannel.appendLine(`[Backend] Ready at ${this.apiBase}`);
     return this._port;
+  }
+
+  private offerSetup(): void {
+    void vscode.window.showErrorMessage('Velxio is not set up yet.', 'Set Up Velxio').then((choice) => {
+      if (choice) void vscode.commands.executeCommand('velxio.setup');
+    });
   }
 
   /** Stop the backend process (and, in WSL, everything it spawned). */
@@ -201,25 +213,27 @@ export class BackendManager {
   private findBackendDir(): string | null {
     // 0. Explicit setting
     const configured = vscode.workspace.getConfiguration('velxio').get<string>('backendPath');
-    if (configured && fs.existsSync(path.join(configured, 'app', 'main.py'))) {
+    if (configured && isBackendDir(configured)) {
       return configured;
     }
 
     // 1. Relative to the extension (monorepo layout, extension development host)
     const monorepoBackend = path.resolve(this.extensionPath, '..', 'backend');
-    if (fs.existsSync(path.join(monorepoBackend, 'app', 'main.py'))) {
+    if (isBackendDir(monorepoBackend)) {
       return monorepoBackend;
     }
 
     // 2. Workspace folders
     for (const folder of vscode.workspace.workspaceFolders ?? []) {
       const wsBackend = path.join(folder.uri.fsPath, 'backend');
-      if (fs.existsSync(path.join(wsBackend, 'app', 'main.py'))) {
+      if (isBackendDir(wsBackend)) {
         return wsBackend;
       }
     }
 
-    return null;
+    // 3. The copy that ships in the .vsix
+    const bundled = path.join(this.extensionPath, 'backend');
+    return isBackendDir(bundled) ? bundled : null;
   }
 
   /** The backend directory the settings resolve to (for the setup command). */
@@ -227,20 +241,23 @@ export class BackendManager {
     return this.findBackendDir();
   }
 
-  /** Find the correct Python executable (venv or system) */
-  private findPython(backendDir: string): string {
+  /** The checkout's venv, else the one Set Up made. Null: not set up. */
+  private findPython(backendDir: string): string | null {
     const venvPaths = [
       path.join(backendDir, 'venv', 'Scripts', 'python.exe'),  // Windows
       path.join(backendDir, 'venv', 'bin', 'python'),          // Unix
       path.join(backendDir, '.venv', 'Scripts', 'python.exe'),
       path.join(backendDir, '.venv', 'bin', 'python'),
+      path.join(velxioHome(), 'venv', 'Scripts', 'python.exe'),
+      path.join(velxioHome(), 'venv', 'bin', 'python'),
     ];
 
     for (const p of venvPaths) {
       if (fs.existsSync(p)) return p;
     }
 
-    return 'python';
+    // Set Up only covers Windows; elsewhere the system Python may have the packages.
+    return process.platform === 'win32' ? null : 'python';
   }
 
   /** Find a free TCP port */
@@ -270,6 +287,17 @@ export class BackendManager {
     }
     throw new Error(`Backend failed to start after ${maxSeconds} seconds`);
   }
+}
+
+/** Where Set Up puts the venv and arduino-cli (VELXIO_HOME overrides). */
+function velxioHome(): string {
+  return process.env.VELXIO_HOME || path.join(os.homedir(), '.velxio');
+}
+
+/** A Velxio backend, not just any FastAPI project with an app/main.py. */
+function isBackendDir(dir: string): boolean {
+  return fs.existsSync(path.join(dir, 'app', 'main.py'))
+    && fs.existsSync(path.join(dir, 'app', 'services', 'arduino_cli.py'));
 }
 
 /** E:\a\b → /mnt/e/a/b ; \\wsl$\Distro\home\x or \\wsl.localhost\Distro\... → /home/x */

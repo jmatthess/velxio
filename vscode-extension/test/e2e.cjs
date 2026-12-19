@@ -21,7 +21,7 @@ exports.run = async function run() {
   const t0 = Date.now();
   const result = { ok: false };
   try {
-    const ext = vscode.extensions.getExtension('your-publisher.velxio-simulator');
+    const ext = vscode.extensions.getExtension('jmatthess.velxio-simulator');
     if (!ext) throw new Error('extension not found');
     const api = await ext.activate();
     await vscode.commands.executeCommand('velxio.run');

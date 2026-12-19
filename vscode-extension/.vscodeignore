@@ -33,3 +33,7 @@ DEVELOPMENT.md
 test/**
 scripts/build-examples-index.mjs
 scripts/install-local.mjs
+scripts/bundle-backend.mjs
+
+# The bundled backend ships whole, dotfiles of the Rust template included.
+!backend/**

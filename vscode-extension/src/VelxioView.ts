@@ -88,7 +88,7 @@ export class VelxioView implements vscode.TreeDataProvider<Node> {
         leaf('Open Simulator', { icon: 'circuit-board', command: { command: 'velxio.openSimulator', title: '' } }),
         leaf('Export Workspace as .vlx…', { icon: 'export', command: { command: 'velxio.exportWorkspaceVlx', title: '' } }),
         leaf('Refresh IntelliSense', { icon: 'refresh', command: { command: 'velxio.refreshIntelliSense', title: '' } }),
-        leaf('Set Up WSL Backend', { icon: 'tools', command: { command: 'velxio.setupWslBackend', title: '' } }),
+        leaf('Set Up…', { icon: 'tools', command: { command: 'velxio.setup', title: '' } }),
       ];
     }
   }

@@ -21,7 +21,7 @@ exports.run = async function run() {
   const t0 = Date.now();
   const result = { ok: false, files: {} };
   try {
-    const ext = vscode.extensions.getExtension('your-publisher.velxio-simulator');
+    const ext = vscode.extensions.getExtension('jmatthess.velxio-simulator');
     await ext.activate();
     if (!process.env.VELXIO_E2E_SKIP_REFRESH) await vscode.commands.executeCommand('velxio.refreshIntelliSense');
     result.generatedAfterS = (Date.now() - t0) / 1000;

@@ -3,6 +3,17 @@
 All notable changes to the **Velxio Simulator** VS Code extension are
 documented here.
 
+## 0.7.0
+
+- The extension includes the backend, so it works without a Velxio checkout.
+  `velxio.backendPath` is now empty by default.
+- **Velxio: Set Up** installs what the backend needs: on Windows for Arduino
+  and Pico, or in an existing WSL distro for ESP32 and Rust. It opens from a
+  walkthrough after install. WSL setup also accepts Ubuntu 24.04.
+- The README lists the QEMU files that ESP32 boards need and where to get them.
+- The publisher is now `jmatthess`. Uninstall `your-publisher.velxio-simulator`
+  first if you have it, or VS Code keeps both.
+
 ## 0.6.12
 
 - Drag or delete multiple selected components as a group. Each action uses one undo step.

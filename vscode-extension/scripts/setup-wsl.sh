@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Velxio backend provisioning for WSL2 (Ubuntu 22.04), the no-Docker
+# Velxio backend provisioning for WSL2 (Ubuntu 22.04 or 24.04), the no-Docker
 # equivalent of Dockerfile.standalone + docker/entrypoint.sh.
 #
 # Everything is installed per-user under $VELXIO_HOME (default ~/.velxio) on
@@ -18,7 +18,8 @@
 #            targets, rust-src, espflash 4.7.0 (sha256-checked)
 #   idf      ESP-IDF v5.5.4 (esp32,esp32s3,esp32c3,esp32c6) + arduino-esp32
 #            3.3.10 + mkspiffs 0.2.3 + ldgen cache, as in the image
-#   qemu     copy libqemu-*.so + ROMs from <checkout>/prebuilt/qemu
+#   qemu     copy libqemu-*.so + ROMs from <checkout>/prebuilt/qemu if it has
+#            them, then list the ones $VELXIO_HOME/qemu still lacks
 #   env      write $VELXIO_HOME/env.sh (sourced by run-backend-wsl.sh)
 #
 # Opt-in (not in the default list, about +750 MB):
@@ -70,7 +71,8 @@ APT_PACKAGES=(
 phase_apt() {
   log "apt: checking ${#APT_PACKAGES[@]} packages"
   local missing=()
-  for p in "${APT_PACKAGES[@]}"; do dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p"); done
+  # Ubuntu 24.04 renamed some of them, such as libglib2.0-0 to libglib2.0-0t64.
+  for p in "${APT_PACKAGES[@]}"; do dpkg -s "$p" >/dev/null 2>&1 || dpkg -s "${p}t64" >/dev/null 2>&1 || missing+=("$p"); done
   if [ ${#missing[@]} -eq 0 ]; then echo "all present"; return; fi
   echo "missing: ${missing[*]}"
   if sudo -n true 2>/dev/null; then
@@ -278,17 +280,26 @@ phase_idf() {
 # ── QEMU libraries ───────────────────────────────────────────────────────────
 phase_qemu() {
   local src="$CHECKOUT_DIR/prebuilt/qemu"
-  log "qemu: copying $src -> $VX/qemu"
+  log "qemu: libraries and ROMs in $VX/qemu"
   mkdir -p "$VX/qemu"
-  local n=0
+  local f
   for f in "$src"/libqemu-*.so "$src"/*.bin; do
-    [ -f "$f" ] || continue
-    cp -u "$f" "$VX/qemu/"; n=$((n + 1))
+    [ ! -f "$f" ] || cp -u "$f" "$VX/qemu/"
   done
-  [ "$n" -gt 0 ] || { warn "no QEMU files in $src — ESP32 simulation will be unavailable"; return; }
   ls -l "$VX/qemu"
+  local missing=()
+  for f in libqemu-xtensa.so esp32-v3-rom.bin esp32-v3-rom-app.bin esp32s3_rev0_rom.bin \
+           libqemu-riscv32.so esp32c3-rom.bin esp32c6-rom.bin; do
+    [ -f "$VX/qemu/$f" ] || missing+=("$f")
+  done
+  if [ ${#missing[@]} -gt 0 ]; then
+    warn "ESP32 boards will not simulate until these files are in $VX/qemu:"
+    printf '    %s\n' "${missing[@]}" >&2
+    warn "Where to get them: https://github.com/jmatthess/velxio/blob/master/vscode-extension/README.md#qemu-files-for-esp32"
+  fi
   # Every shared library the emulator needs must resolve.
   for so in "$VX"/qemu/libqemu-*.so; do
+    [ -f "$so" ] || continue
     if ldd "$so" | grep -q 'not found'; then
       warn "$so has unresolved libraries:"; ldd "$so" | grep 'not found'
     fi

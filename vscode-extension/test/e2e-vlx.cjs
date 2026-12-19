@@ -32,7 +32,7 @@ exports.run = async function run() {
   const step = (name, ok, extra = {}) => { r.steps.push({ name, ok: !!ok, ...extra }); };
   const t0 = Date.now();
   try {
-    const ext = vscode.extensions.getExtension('your-publisher.velxio-simulator');
+    const ext = vscode.extensions.getExtension('jmatthess.velxio-simulator');
     const api = await ext.activate();
     const uri = vscode.Uri.file(vlxPath);
     const original = JSON.parse(fs.readFileSync(vlxPath, 'utf-8'));
