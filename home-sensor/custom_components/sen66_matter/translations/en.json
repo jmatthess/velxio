@@ -1,0 +1,16 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Select a SEN66",
+        "data": {
+          "device": "Matter device"
+        }
+      }
+    },
+    "abort": {
+      "not_found": "No SEN66 extension found. Pair or share the sensor with Home Assistant Matter first.",
+      "already_configured": "This SEN66 is already configured."
+    }
+  }
+}

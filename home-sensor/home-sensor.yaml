@@ -1,0 +1,71 @@
+esphome:
+  name: home-sensor
+  friendly_name: Home Sensor
+
+esp32:
+  board: seeed_xiao_esp32c6
+  framework:
+    type: esp-idf
+
+logger:
+
+network:
+  enable_ipv6: true
+
+openthread:
+  tlv: !secret thread_dataset
+
+api:
+  encryption:
+    key: !secret api_key
+  reboot_timeout: 0s
+
+i2c:
+  sda: GPIO18
+  scl: GPIO20
+  frequency: 100kHz
+
+sensor:
+  - platform: sen6x
+    update_interval: 60s
+    pm_1_0:
+      name: PM1
+      force_update: true
+      filters: &quarter_hour
+        - filter_out: nan
+        - sliding_window_moving_average:
+            window_size: 15
+            send_every: 15
+            send_first_at: 15
+    pm_2_5:
+      name: PM2.5
+      force_update: true
+      filters: *quarter_hour
+    pm_4_0:
+      name: PM4
+      force_update: true
+      filters: *quarter_hour
+    pm_10_0:
+      name: PM10
+      force_update: true
+      filters: *quarter_hour
+    temperature:
+      name: Temperature
+      force_update: true
+      filters: *quarter_hour
+    humidity:
+      name: Humidity
+      force_update: true
+      filters: *quarter_hour
+    voc_index:
+      name: VOC Index
+      force_update: true
+      filters: *quarter_hour
+    nox_index:
+      name: NOx Index
+      force_update: true
+      filters: *quarter_hour
+    co2:
+      name: CO2
+      force_update: true
+      filters: *quarter_hour

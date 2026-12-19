@@ -1,0 +1,12 @@
+{
+  "domain": "sen66_matter",
+  "name": "SEN66 Matter",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": [
+    "matter"
+  ],
+  "documentation": "https://www.home-assistant.io/integrations/matter/",
+  "iot_class": "local_polling",
+  "version": "1.1.0"
+}
